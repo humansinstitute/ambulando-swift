@@ -369,6 +369,26 @@ public final class HostLaunchBridge: @unchecked Sendable {
             return ["v": Self.version, "ok": true, "result": result]
         case "hello":
             return hello(session, store: store)
+        case "quick_data":
+            let key = SHA256Hex.of(token)
+            let valid: @Sendable () -> Bool = { [self] in
+                lock.withLock { sessions[key] === session } && session.authorized()
+            }
+            guard let (bridge, body) = try? DocumentUpdate.quickData(request, session: session, valid: valid) else {
+                return Self.failure("operation_denied", "Invalid Quick Data request.")
+            }
+            let reply = StepReply()
+            let task = Task.detached {
+                defer { reply.done.signal() }
+                reply.data = Data((await bridge.handle(body)).utf8)
+            }
+            guard reply.done.wait(timeout: .now() + 30) == .success, valid(),
+                  let bytes = reply.data, bytes.count < Self.maxFrame - 1024,
+                  let result = try? JSONSerialization.jsonObject(with: bytes) else {
+                task.cancel()
+                return Self.failure("quick_data_unavailable", "Refresh before retrying.")
+            }
+            return ["v": Self.version, "ok": true, "result": result]
         case "doc_update", "content_create":
             let key = SHA256Hex.of(token)
             return DocumentUpdate.run(request, session: session) {
@@ -413,7 +433,7 @@ public final class HostLaunchBridge: @unchecked Sendable {
     private func hello(_ session: Session, store: LocalAgentSecretStore?) -> [String: Any] {
         var response: [String: Any] = ["v": Self.version, "ok": true,
                                        "agent": ["id": session.agentId, "npub": session.agentNpub],
-                                       "operations": Self.operations + (session.noteSigner == nil ? [] : ["nostr_publish", "doc_update", "content_create"]) + (session.sign?.stepExchange == nil ? [] : ["routine_step_data"]), "expires_at": NSNull()]
+                                       "operations": Self.operations + (session.noteSigner == nil ? [] : ["nostr_publish", "doc_update", "content_create", "quick_data"]) + (session.sign?.stepExchange == nil ? [] : ["routine_step_data"]), "expires_at": NSNull()]
         if session.context.job_kind == "chat", session.noteSigner != nil,
            lock.withLock({ reviewRegistry != nil }), var ops = response["operations"] as? [String] {
             ops.append("session_review")

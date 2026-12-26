@@ -2,7 +2,7 @@ import Foundation
 
 public enum NStackSchemaKind: String, Sendable, Equatable {
     case inbox, chiefOfStaff
-    case routines, agents, stepData, remoteAgents
+    case routines, agents, stepData, remoteAgents, localRoutines, quickData
 }
 
 /// One schema version in this build's reviewed chain for Ambulando App Data: the installed base this build starts from, then each
@@ -82,6 +82,8 @@ public enum NStackSchemaCatalog {
             remaining.append(Node(kind: .routines, profile: candidate))
             if let agents = AgentsSchema.profile { remaining.append(Node(kind: .agents, profile: agents)) }
             if let step = StepSchema.profile { remaining.append(Node(kind: .stepData, profile: step)) }
+            if let quick = QuickDataSchema.profile { remaining.append(Node(kind: .quickData, profile: quick)) }
+            if let local = LocalRoutinesSchema.profile { remaining.append(Node(kind: .localRoutines, profile: local)) }
             if let remote = RemoteAgentsSchema.profile { remaining.append(Node(kind: .remoteAgents, profile: remote)) }
         }
         let produced = Set(remaining.map { TypedInboxInstallBase(version: $0.profile.version, sha256: $0.profile.sha256) })
@@ -125,6 +127,8 @@ public enum NStackSchemaCatalog {
             if node.kind == .agents, let routines = RoutinesSchema.profile { summary = RoutinesSchema.summary(node.profile, over: routines) }
             if node.kind == .stepData, let agents = AgentsSchema.profile { summary = RoutinesSchema.summary(node.profile, over: agents) }
             if node.kind == .remoteAgents, let step = StepSchema.profile { summary = RoutinesSchema.summary(node.profile, over: step) }
+            if node.kind == .localRoutines, let remote = RemoteAgentsSchema.profile { summary = RoutinesSchema.summary(node.profile, over: remote) }
+            if node.kind == .quickData, let local = LocalRoutinesSchema.profile { summary = RoutinesSchema.summary(node.profile, over: local) }
             entries.append(NStackSchemaEntry(kind: node.kind, title: title(node.kind, node.profile.version), version: node.profile.version, sha256: node.profile.sha256,
                                              baseVersion: node.profile.base.version, baseSha256: node.profile.base.sha256, status: status(offset + 1),
                                              summary: summary, profile: node.profile))
@@ -136,6 +140,8 @@ public enum NStackSchemaCatalog {
         switch kind {
         case .routines: return "Routines tables (version 6)"
         case .agents: return "Agents tables (version 7)"
+        case .quickData: return "Quick Data for HTML files (version 11)"
+        case .localRoutines: return "Local Routine declarations (version 10)"
         case .remoteAgents: return "Remote agent approvals (version 9)"
         case .stepData: return "Optional Routine step data (version 8)"
         case .inbox: return "Personal Inbox tables (version \(version))"
@@ -193,10 +199,15 @@ extension TypedInboxRuntime {
             let path = "/api/v5/workspaces/\(boundary.workspaceId.lowercased())/apps/\(boundary.appNpub)"
             let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer, typedManifestBase: path)
             try await RoutinesSchema.approve(client: client, path: path, prior: prior)
-        case .stepData, .remoteAgents:
-            let remote = entry.kind == .remoteAgents
-            guard profile == (remote ? RemoteAgentsSchema.profile : StepSchema.profile),
-                  let prior = remote ? StepSchema.profile : AgentsSchema.profile else { throw RoutinesSchema.Failure(code: "unreviewed_profile") }
+        case .stepData, .remoteAgents, .localRoutines, .quickData:
+            let pair: (TypedInboxPackage.Profile?, TypedInboxPackage.Profile?)
+            switch entry.kind {
+            case .quickData: pair = (LocalRoutinesSchema.profile, QuickDataSchema.profile)
+            case .localRoutines: pair = (RemoteAgentsSchema.profile, LocalRoutinesSchema.profile)
+            case .remoteAgents: pair = (StepSchema.profile, RemoteAgentsSchema.profile)
+            default: pair = (AgentsSchema.profile, StepSchema.profile)
+            }
+            guard let prior = pair.0, profile == pair.1 else { throw RoutinesSchema.Failure(code: "unreviewed_profile") }
             let path = "/api/v5/workspaces/\(boundary.workspaceId.lowercased())/apps/\(boundary.appNpub)"
             let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer, typedManifestBase: path)
             try await RoutinesSchema.approve(client: client, path: path, prior: prior, candidate: profile)

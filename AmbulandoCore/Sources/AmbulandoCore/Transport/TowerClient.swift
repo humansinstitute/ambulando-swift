@@ -98,7 +98,7 @@ public struct TowerOrigin: Sendable, Hashable, Codable, CustomStringConvertible 
               NostrKeys.isValidNpub(p[6]) else { return false }
         let rest = Array(p[7...])
         // Remote review history is append-only and separate from the v7 agents profile.
-        if rest.starts(with: ["tables", RemoteReview.table]) {
+        if rest.starts(with: ["tables", RemoteReview.table]) || rest.starts(with: ["tables", "quick_data_values"]) || rest.starts(with: ["tables", "quick_data_responses"]) {
             if rest.count == 3 { return rest[2] == "query" }
             return rest.count == 4 && rest[2] == "rows" && UUID(uuidString: rest[3])?.uuidString.lowercased() == rest[3]
         }
@@ -291,7 +291,16 @@ public struct TowerClient: Sendable {
         let url: URL
         if let base = typedManifestBase, path.hasPrefix(base + "/manifest") {
             guard query.isEmpty else { throw TowerError.unsafePath }
-            url = try origin.manifestURL(path: path, base: base)
+            if path == base + "/manifests", method == "GET", jsonBody == nil {
+                let manifest = try origin.manifestURL(path: base + "/manifest", base: base)
+                guard var parts = URLComponents(url: manifest, resolvingAgainstBaseURL: false) else { throw TowerError.unsafePath }
+                parts.path = path
+                parts.queryItems = [URLQueryItem(name: "status", value: "staged")]
+                guard let staged = parts.url else { throw TowerError.unsafePath }
+                url = staged
+            } else {
+                url = try origin.manifestURL(path: path, base: base)
+            }
         } else {
             url = try origin.url(path: path, query: query)
         }

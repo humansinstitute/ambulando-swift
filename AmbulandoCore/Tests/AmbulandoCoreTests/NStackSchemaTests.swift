@@ -16,8 +16,8 @@ final class NStackSchemaTests: XCTestCase {
         NStackSchemaCatalog.snapshot(installed: installed, inbox: inbox, chiefOfStaff: cos, canApprove: canApprove)
     }
 
-    private let extraVersions: [Int64] = [6, 7, 8, 9]
-    private let extraKinds: [NStackSchemaKind] = [.routines, .agents, .stepData, .remoteAgents]
+    private let extraVersions: [Int64] = [6, 7, 8, 9, 10, 11]
+    private let extraKinds: [NStackSchemaKind] = [.routines, .agents, .stepData, .remoteAgents, .localRoutines, .quickData]
 
 
     func testReviewedChain() {
@@ -229,8 +229,15 @@ extension NStackSchemaTests {
         XCTAssertEqual(entry.baseSha256, StepSchema.storage.sha256)
         XCTAssertEqual(entry.sha256, "3e9873ce354fb553d1c301665ec2d81e663a3fddb7ed1b9e2ef3022932b970b3")
         XCTAssertEqual(entry.summary?.addedTables, ["agent_remote_events"])
-        XCTAssertTrue(snapshot(.installed(RemoteReview.storage)).awaiting.isEmpty)
+        XCTAssertEqual(snapshot(.installed(RemoteReview.storage)).awaiting.map(\.version), [10, 11])
+        let quick = try XCTUnwrap(QuickDataSchema.profile)
+        XCTAssertEqual(snapshot(.installed(quick.base)).pending.first?.summary?.addedTables, ["quick_data_responses", "quick_data_values"])
+        XCTAssertTrue(snapshot(.installed(.init(version: 11, sha256: quick.sha256))).awaiting.isEmpty)
         try await signedApproval(prior: try XCTUnwrap(StepSchema.profile), candidate: try XCTUnwrap(RemoteAgentsSchema.profile))
+    }
+
+    func testQuickDataSignedUpgradeAndIdempotentReadback() async throws {
+        try await signedApproval(prior: XCTUnwrap(LocalRoutinesSchema.profile), candidate: XCTUnwrap(QuickDataSchema.profile))
     }
 
     private func signedApproval(prior: TypedInboxPackage.Profile, candidate: TypedInboxPackage.Profile) async throws {
@@ -239,10 +246,19 @@ extension NStackSchemaTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let identity = try await makeIdentity(directory: directory)
         let next = String(candidate.version), last = String(prior.version)
-        for mode in ["success", "changedBase", "collision", "wrongDigest", "wrongApproval", "badReadback"] {
+        for mode in ["success", "changedBase", "collision", "wrongDigest", "wrongApproval", "badReadback"] + (candidate.version >= 10 ? ["installed", "resume", "foreignStage"] : []) {
+            final class State: @unchecked Sendable { let lock = NSLock(); var read = false }
+            let state = State()
             let transport = StubTransport { request in
                 let signature = try decodeAuthorization(request)
                 if request.url?.lastPathComponent == "sync-encryption" { return (200, ["enabled": false]) }
+                if request.url?.lastPathComponent == "manifests" {
+                    XCTAssertEqual(request.url?.query, "status=staged")
+                    let present = state.lock.withLock { defer { state.read = true }; return state.read || mode == "resume" || mode == "foreignStage" }
+                    let row: [String: Any] = ["manifest_version":candidate.version, "checksum":mode == "foreignStage" ? "other" : candidate.sha256]
+                    return (200, ["approved_head":prior.version, "all_head":present ? candidate.version : prior.version,
+                                  "next_after_version":NSNull(), "staged":present ? [row] : []])
+                }
                 if let data = request.httpBody {
                     XCTAssertTrue(signature.tags.contains(["payload", SHA256Hex.of(data)]))
                     let body = try CoreJSON.parse(data)
@@ -257,6 +273,9 @@ extension NStackSchemaTests {
                     return (200, ["manifest_version": candidate.version, "checksum": mode == "wrongApproval" ? "other" : candidate.sha256, "approved": true])
                 }
                 XCTAssertEqual(request.url?.path, path + "/capabilities")
+                if candidate.version >= 10, request.value(forHTTPHeaderField: AppDataTransport.profileHeader) == nil {
+                    return (200, ["storage_manifest_sha256": mode == "installed" ? candidate.sha256 : prior.sha256])
+                }
                 let read = try XCTUnwrap(request.value(forHTTPHeaderField: AppDataTransport.profileHeader))
                 let p = read == last ? prior : candidate
                 let tables: [[String: Any]] = p.manifest["tables"]!.fields!.keys.map {
@@ -282,11 +301,15 @@ extension NStackSchemaTests {
                 } else {
                     try await RoutinesSchema.approve(client: client, path: path, prior: prior, candidate: candidate)
                 }
-                XCTAssertEqual(mode, "success")
-            } catch is RoutinesSchema.Failure { XCTAssertNotEqual(mode, "success") }
+                XCTAssertTrue(["success","installed","resume"].contains(mode))
+            } catch is RoutinesSchema.Failure { XCTAssertFalse(["success","installed","resume"].contains(mode)) }
             let count = ["changedBase": 1, "collision": 2, "wrongDigest": 2, "wrongApproval": 4][mode] ?? 5
             let schemaRequests = transport.recorded.filter { $0.url?.lastPathComponent != "sync-encryption" }
-            XCTAssertEqual(schemaRequests.compactMap(\.httpMethod), Array(["GET", "PUT", "GET", "POST", "GET"].prefix(count)), mode)
+            let requests = schemaRequests.filter { $0.url?.lastPathComponent != "manifests" }
+            let expected = mode == "installed" || mode == "foreignStage" ? ["GET", "GET"] :
+                mode == "resume" ? ["GET","GET","GET","POST","GET"] :
+                (candidate.version >= 10 ? ["GET"] : []) + Array(["GET", "PUT", "GET", "POST", "GET"].prefix(count))
+            XCTAssertEqual(requests.compactMap(\.httpMethod), expected, mode)
         }
     }
 }

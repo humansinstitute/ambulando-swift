@@ -9,6 +9,7 @@ struct HTMLArtefactReviewView: View {
     let file: FileRecord
     let workspace: WorkspaceRecord
 
+    @State private var loadedBoundary: [String]?
     @State private var payload: HTMLArtefactPayload?
     @State private var selectedVersionId: String?
     @State private var failure: String?
@@ -32,7 +33,7 @@ struct HTMLArtefactReviewView: View {
     @State private var editBodyText = ""
 
     private var boundaryKey: [String] {
-        [file.id, workspace.id, model.connection?.id ?? "", model.connection?.signerNpub ?? "", String(model.canRead)]
+        [file.id, file.channelId, workspace.id, workspace.appNpub, model.connection?.id ?? "", model.connection?.signerNpub ?? "", String(model.canRead)]
     }
 
     private var draftStore: FileCommentDraftStore? {
@@ -83,6 +84,21 @@ struct HTMLArtefactReviewView: View {
         commentList?.permissions ?? FileCommentPermissions()
     }
 
+    private func quickData(_ payload: HTMLArtefactPayload) -> QuickDataBridge? {
+        #if os(macOS)
+        guard loadedBoundary == boundaryKey, model.canRead, isViewingLatest, !file.archived,
+              payload.fileId == file.id, payload.manifestError == nil,
+              payload.digest.count == 64, payload.digest.allSatisfy(\.isHexDigit),
+              payload.versionId == payload.currentVersionId,
+              let target = model.nstackSchemaTarget(), target.entry.workspace.id == file.workspaceId,
+              target.boundary.appNpub == workspace.appNpub, target.boundary.signerNpub == model.connection?.signerNpub,
+              target.boundary.origin == model.connection?.origin else { return nil }
+        return target.typed?.quickData(file: file, revision: payload.versionId, engine: target.runtime.engine)
+        #else
+        return nil
+        #endif
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             controlBar
@@ -95,6 +111,7 @@ struct HTMLArtefactReviewView: View {
                     SandboxedHTMLView(
                         html: payload.html,
                         interactive: true,
+                        quickDataBridge: quickData(payload),
                         anchorSpecs: anchorSpecs,
                         focusThreadNonce: focusThreadNonce,
                         onTargetSelected: { anchor in
@@ -115,7 +132,7 @@ struct HTMLArtefactReviewView: View {
                             showCommentsPanel = true
                         }
                     )
-                    .id("\(file.id):\(payload.versionId):\(reloadNonce)")
+                    .id(boundaryKey + [payload.versionId, String(reloadNonce)])
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     if showCommentsPanel {
@@ -553,6 +570,7 @@ struct HTMLArtefactReviewView: View {
         do {
             let loaded = try await sync.artefactHTMLPayload(c, workspace, fileId: file.id, versionId: capturedSelected)
             guard !Task.isCancelled, boundaryKey == capturedBoundary, selectedVersionId == capturedSelected else { return }
+            loadedBoundary = capturedBoundary
             payload = loaded
         } catch is CancellationError {}
         catch {

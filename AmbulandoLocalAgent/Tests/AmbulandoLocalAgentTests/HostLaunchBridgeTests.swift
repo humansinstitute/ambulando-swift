@@ -158,9 +158,24 @@ struct HostLaunchBridgeTests {
         let context = try #require(hello["context"] as? [String: String])
         #expect(context["origin"] == Self.origin && context["workspace_id"] == Self.workspace)
         #expect(context["channel_id"] == Self.channel && context["thread_id"] == Self.thread)
-        #expect(hello["operations"] as? [String] == ["hello", "sign_nip98", "sign_message", "nostr_publish", "doc_update", "content_create"])
+        #expect(hello["operations"] as? [String] == ["hello", "sign_nip98", "sign_message", "nostr_publish", "doc_update", "content_create", "quick_data"])
         let text = String(decoding: try JSONSerialization.data(withJSONObject: hello), as: UTF8.self)
         #expect(!text.contains("nsec") && !text.contains(env["AMBULANDO_HOST_SESSION"]!))
+    }
+
+    @Test func quickDataRejectsChannelAndScopeInjection() throws {
+        let fixture = try Fixture()
+        let lease = try fixture.lease()
+        lease.attach(pid: getpid())
+        let socket = try #require(lease.environment["AMBULANDO_HOST_SOCKET"])
+        let body = Data(#"{"seq":1,"op":"get","key":"title","actor":"other"}"#.utf8)
+        var input = ["artefact_id":UUID().uuidString.lowercased(),"body_base64":body.base64EncodedString()]
+        let response = try Self.call(socket, Self.request(lease, "quick_data", input))
+        let result = try #require(response["result"] as? [String:Any])
+        #expect(result["error"] as? String == "Quick Data unavailable")
+        input["channel_id"] = UUID().uuidString.lowercased()
+        let denied = try Self.call(socket, Self.request(lease, "quick_data", input))
+        #expect(denied["ok"] as? Bool == false)
     }
 
     @Test func deviceIsTheExistingRoutineKeyCreatedOnceAndNeverRegenerated() throws {
@@ -630,7 +645,7 @@ struct HostLaunchBridgeTests {
         #expect(object["nip98"] as? String == fixture.identity.publicKeyHex)
         #expect(object["message"] as? String == fixture.identity.publicKeyHex)
         #expect(object["denied"] as? String == "operation_denied")
-        #expect(object["ops"] as? [String] == ["hello", "sign_nip98", "sign_message", "nostr_publish", "doc_update", "content_create"])
+        #expect(object["ops"] as? [String] == ["hello", "sign_nip98", "sign_message", "nostr_publish", "doc_update", "content_create", "quick_data"])
         #expect((object["device"] as? [String: String])?["npub"] != nil)
         lease.close()
     }

@@ -9,9 +9,13 @@ public enum LocalRoutineStorage {
     public static let digest = "71223ccae120e5396ac7a42fcb0f9c9d863a4805621a41bad23ea9c0d0dc775a"
 }
 
+public enum QuickDataStorage {
+    public static let digest = "ccc7be8e9782ec933a4e047f4276626a487ac36366bdb63eec60b44a1e974597"
+}
+
 public enum StepChunks {
     public static let digest = "7f490205ddfcfd5a486dda6809de9a965a705f5113cb68ea0e4beefcdaf8dc09"
-    public static let compatibleDigests: Set<String> = [digest, RemoteAgentStorage.digest, LocalRoutineStorage.digest]
+    public static let compatibleDigests: Set<String> = [digest, RemoteAgentStorage.digest, LocalRoutineStorage.digest, QuickDataStorage.digest]
     public static let table = "routine_step_data"
     public enum Failure: Error { case malformed }
     public typealias Row = [String: Any]

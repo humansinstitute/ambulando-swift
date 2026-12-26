@@ -8,7 +8,7 @@ enum RoutinesSchema {
     static let storage = TypedInboxInstallBase(version: 6, sha256: digest)
     static let base = TypedInboxInstallBase(version: 5, sha256: TypedChiefOfStaffPackage.reviewedVersion5Sha256)
     /// Installed storage that keeps every v6 Routine table unchanged behind the v6 read profile: v6 itself and its v7 successor.
-    static var storages: [TypedInboxInstallBase] { [storage, AgentsSchema.storage, StepSchema.storage, RemoteReview.storage, .init(version: 10, sha256: LocalRoutineStorage.digest)] }
+    static var storages: [TypedInboxInstallBase] { [storage, AgentsSchema.storage, StepSchema.storage, RemoteReview.storage, .init(version: 10, sha256: LocalRoutineStorage.digest), .init(version: 11, sha256: QuickDataStorage.digest)] }
     static let profile: TypedInboxPackage.Profile? = {
         guard let url = Bundle.module.url(forResource: "ambulando-routines-v6", withExtension: "json"),
               let manifest = try? CoreJSON.parse(Data(contentsOf: url)),
@@ -37,7 +37,7 @@ enum RoutinesSchema {
     static func approve(client: TowerClient, path: String, prior: TypedInboxPackage.Profile,
                         candidate: TypedInboxPackage.Profile? = profile) async throws {
         guard let profile = candidate, prior.version == profile.base.version, prior.sha256 == profile.base.sha256,
-              profile == RoutinesSchema.profile || profile == AgentsSchema.profile || profile == StepSchema.profile || profile == RemoteAgentsSchema.profile else { throw Failure(code: "unreviewed_base") }
+              profile == RoutinesSchema.profile || profile == AgentsSchema.profile || profile == StepSchema.profile || profile == RemoteAgentsSchema.profile || profile == LocalRoutinesSchema.profile || profile == QuickDataSchema.profile else { throw Failure(code: "unreviewed_base") }
         let digest = profile.sha256
         try await client.withTypedScope {
             func exchange(_ method: String, _ suffix: String, _ body: CoreJSON? = nil, read: String? = nil) async throws -> CoreJSON {
@@ -61,11 +61,36 @@ enum RoutinesSchema {
                 (result["manifest_version"]?.number ?? result["manifest_version"]?.text.flatMap(Int64.init)) == profile.version &&
                     result["checksum"]?.text == digest
             }
+            func stagedCandidate() async throws -> Bool {
+                let result = try await exchange("GET", "/manifests")
+                let present = result["all_head"]?.number == profile.version
+                let head = present ? profile.version : prior.version
+                let expected: CoreJSON = present ? .array([.object([
+                    "manifest_version": .integer(profile.version), "checksum": .string(digest)
+                ])]) : .array([])
+                guard result["approved_head"]?.number == prior.version, result["all_head"]?.number == head,
+                      result["next_after_version"] == .null, result["staged"] == expected else {
+                    throw Failure(code: "staged_manifest_mismatch")
+                }
+                return present
+            }
+            if profile.version >= 10 {
+                let current = try await exchange("GET", "/capabilities")
+                if current["storage_manifest_sha256"]?.text == digest {
+                    try await verify(profile)
+                    return
+                }
+            }
             try await verify(prior)
-            let staged = try await exchange("PUT", "/manifest", TypedInboxApproval.stageBody(profile))
-            guard matches(staged), let approved = staged["approved"]?.flag else { throw Failure(code: "stage_mismatch") }
-            if !approved {
-                try await verify(prior)
+            let resume = profile.version >= 10 ? try await stagedCandidate() : false
+            if !resume {
+                let staged = try await exchange("PUT", "/manifest", TypedInboxApproval.stageBody(profile))
+                guard matches(staged), let approved = staged["approved"]?.flag else { throw Failure(code: "stage_mismatch") }
+                if approved { return try await verify(profile) }
+            }
+            try await verify(prior)
+            if profile.version >= 10, try await !stagedCandidate() { throw Failure(code: "missing_stage") }
+            do {
                 let result = try await exchange("POST", "/manifest/approve",
                     .object(["manifest_version": .integer(profile.version), "manifest_sha256": .string(digest)]))
                 guard matches(result), result["approved"]?.flag == true else { throw Failure(code: "approval_mismatch") }
@@ -97,5 +122,29 @@ enum RemoteAgentsSchema {
               let manifest = release["manifest"], manifest["version"]?.number == 9,
               (try? SHA256Hex.of(manifest.manifestCanonicalData())) == RemoteReview.digest else { return nil }
         return .init(version: 9, sha256: RemoteReview.digest, base: StepSchema.storage, manifest: manifest)
+    }()
+}
+
+enum LocalRoutinesSchema {
+    static let profile: TypedInboxPackage.Profile? = {
+        guard let url = Bundle.module.url(forResource: "ambulando-local-routines-v10", withExtension: "json"),
+              let manifest = try? CoreJSON.parse(Data(contentsOf: url)),
+              manifest["version"]?.number == 10,
+              (try? SHA256Hex.of(manifest.manifestCanonicalData())) == LocalRoutineStorage.digest else { return nil }
+        return .init(version: 10, sha256: LocalRoutineStorage.digest, base: RemoteReview.storage, manifest: manifest)
+    }()
+}
+
+enum QuickDataSchema {
+    static let profile: TypedInboxPackage.Profile? = {
+        guard let prior = LocalRoutinesSchema.profile,
+              let url = Bundle.module.url(forResource: "ambulando-quick-data-v11", withExtension: "json"),
+              let release = try? CoreJSON.parse(Data(contentsOf: url)),
+              release["manifest_version"]?.number == 11, release["manifest_sha256"]?.text == QuickDataStorage.digest,
+              release["install_from"] == .array([.object(["manifest_version": .integer(prior.version),
+                                                         "manifest_sha256": .string(prior.sha256)])]),
+              let manifest = release["manifest"], manifest["version"]?.number == 11,
+              (try? SHA256Hex.of(manifest.manifestCanonicalData())) == QuickDataStorage.digest else { return nil }
+        return .init(version: 11, sha256: QuickDataStorage.digest, base: .init(version: prior.version, sha256: prior.sha256), manifest: manifest)
     }()
 }

@@ -1,3 +1,4 @@
+import RoutineStorage
 import Foundation
 import Synchronization
 
@@ -185,5 +186,46 @@ struct DocumentUpdate: Sendable {
         }.resume()
         guard done.wait(timeout: .now() + 14) == .success else { throw Failure.denied }
         return try result.withLock { try $0.get() }
+    }
+}
+
+extension DocumentUpdate {
+    /// The job supplies no URL, account, namespace, row owner or channel.
+    static func quickData(_ input: JSON, session: HostLaunchBridge.Session,
+                          valid: @escaping @Sendable () -> Bool) throws -> (QuickDataBridge, String) {
+        guard Set(input.keys).isSubset(of: ["v","session","op","workspace_id","channel_id","artefact_id","body_base64"]),
+              let signer = session.noteSigner, signer.policy.allowsCLIReadRoutes,
+              let workspace = session.context.workspace_id, isLowercaseUUID(workspace),
+              let channel = session.context.channel_id, isLowercaseUUID(channel),
+              input["workspace_id"] == nil || input["workspace_id"] as? String == workspace,
+              input["channel_id"] == nil || input["channel_id"] as? String == channel,
+              let origin = session.context.origin.flatMap(URL.init(string:)),
+              let app = session.context.app_npub, NostrKeys.isValidNpub(app),
+              let file = input["artefact_id"] as? String, isLowercaseUUID(file),
+              let encoded = input["body_base64"] as? String, encoded.utf8.count <= 87384,
+              let bytes = Data(base64Encoded: encoded), bytes.count <= 65536,
+              let body = String(data: bytes, encoding: .utf8) else { throw Failure.denied }
+        let host = try AgentSigningPolicy.normalizedOrigin(origin)
+        let store = QuickDataStore(workspace: workspace, app: app, actorNpub: session.agentNpub,
+                                   channel: channel, file: file, revision: nil) { method, path, data in
+            guard valid(), let url = URL(string: host + path) else { throw Failure.denied }
+            var policy = signer.policy
+            policy.documentRequest = Self(workspace: workspace, target: url, method: method, digest: data.map(SHA256Hex.of))
+            var request = URLRequest(url: url, timeoutInterval: 12)
+            request.httpMethod = method
+            request.httpBody = data
+            request.setValue(try signer.identity.nstackAuthorization(url: url, method: method, body: data,
+                policy: policy, includeNonce: false), forHTTPHeaderField: "Authorization")
+            if path.hasPrefix("/api/v5/") {
+                request.setValue("11", forHTTPHeaderField: "x-nstack-app-data-manifest-version")
+            } else {
+                request.setValue(app, forHTTPHeaderField: "x-flightdeck-pg-app-npub")
+            }
+            if data != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+            guard valid(), !Task.isCancelled else { throw Failure.denied }
+            do { return try exchange(request) }
+            catch Failure.http(409) { throw QuickDataBridge.Failure.conflict }
+        }
+        return (QuickDataBridge { try await store.execute($0) }, body)
     }
 }

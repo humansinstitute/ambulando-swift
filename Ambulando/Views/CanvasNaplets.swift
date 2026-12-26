@@ -255,6 +255,7 @@ struct HTMLAnchorTargetSpec: Equatable {
 struct SandboxedHTMLView {
     let html: String
     var interactive = true
+    var quickDataBridge: QuickDataBridge? = nil
     var anchorSpecs: [HTMLAnchorTargetSpec] = []
     var focusThreadNonce: (String, Int)? = nil
     var onTargetSelected: ((HTMLCommentAnchor) -> Void)? = nil
@@ -266,6 +267,7 @@ struct SandboxedHTMLView {
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+        var port: QuickDataPort?
         var loaded = false
         var pageReady = false
         var lastSyncedJSON: String = ""
@@ -492,6 +494,8 @@ struct SandboxedHTMLView {
         }
         let view = WKWebView(frame: .zero, configuration: configuration)
         coordinator.webView = view
+        coordinator.port = quickDataBridge.map { QuickDataPort(bridge: $0) }
+        coordinator.port?.install(on: view)
         view.navigationDelegate = coordinator
         view.uiDelegate = coordinator
         view.allowsLinkPreview = false
@@ -506,6 +510,9 @@ struct SandboxedHTMLView {
 
 #if os(iOS)
 extension SandboxedHTMLView: UIViewRepresentable {
+    static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+        coordinator.port?.invalidate()
+    }
     func makeUIView(context: Context) -> WKWebView { make(context.coordinator) }
     func updateUIView(_ view: WKWebView, context: Context) {
         view.isUserInteractionEnabled = interactive
@@ -517,6 +524,9 @@ extension SandboxedHTMLView: UIViewRepresentable {
 }
 #else
 extension SandboxedHTMLView: NSViewRepresentable {
+    static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
+        coordinator.port?.invalidate()
+    }
     func makeNSView(context: Context) -> WKWebView { make(context.coordinator) }
     func updateNSView(_ view: WKWebView, context: Context) {
         context.coordinator.onTargetSelected = onTargetSelected

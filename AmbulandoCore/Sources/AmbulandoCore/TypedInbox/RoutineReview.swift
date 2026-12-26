@@ -503,7 +503,9 @@ import RoutineStorage
         appNpub: boundary.appNpub, profileVersion: 10, allowed: [name])
       let response = try await client.exchange(method: "GET", path: tables.base + "/capabilities",
         appNpub: nil, jsonBody: nil, appDataManifestVersion: "10")
-      let storage = TypedInboxInstallBase(version: 10, sha256: LocalRoutineStorage.digest)
+      let storage = (try? CoreJSON.parse(response.body))?["storage_manifest_sha256"]?.text == QuickDataStorage.digest
+        ? TypedInboxInstallBase(version: 11, sha256: QuickDataStorage.digest)
+        : TypedInboxInstallBase(version: 10, sha256: LocalRoutineStorage.digest)
       guard response.status == 200, let caps = try? CoreJSON.parse(response.body),
         caps.verifiesTypedProfile(.init(version: 10, sha256: LocalRoutineStorage.digest,
           base: RemoteReview.storage, manifest: .null), storage: storage, required: [name, "routine_history"]),

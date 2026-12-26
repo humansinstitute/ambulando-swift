@@ -1197,8 +1197,10 @@ extension NStackAgentClient {
         guard profile["contract"] as? String == "app-data-v5", profile["ready"] as? Bool == true,
               profile["manifest_version"] as? String == "10",
               profile["manifest_sha256"] as? String == Self.localRoutineManifest,
-              profile["storage_manifest_version"] as? String == "10",
-              profile["storage_manifest_sha256"] as? String == Self.localRoutineManifest,
+              let version = profile["storage_manifest_version"] as? String,
+              let digest = profile["storage_manifest_sha256"] as? String,
+              (version == "10" && digest == Self.localRoutineManifest) ||
+              (version == "11" && digest == QuickDataStorage.digest),
               let features = profile["features"] as? [String], features.contains("atomic_batch"),
               let tables = profile["tables"] as? [RoutineObject] else { throw RoutineError.storageUnavailable }
         for name in ["routine_declarations", "routine_history"] {

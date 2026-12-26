@@ -274,3 +274,35 @@ workspace and route denials, exact event tags and device-key reuse.
 - Publishing agent-to-device registration to NStack.
 - Claude subscription-token launches, which block shell tools, so the CLI cannot run there.
 - Live use on a MacBook. That needs a signed install and an enrolled workspace.
+
+### Quick Data
+
+A job with the advertised `quick_data` operation can send `artefact_id` and
+`body_base64` alongside the usual `v`, `session` and `op` envelope. Use the
+stable channel File UUID. The helper checks the job's workspace and channel,
+resolves the authenticated actor and verifies the File. A supplied
+`workspace_id` or `channel_id` must match the job. The helper never accepts a
+caller-selected server, table, owner or signing target.
+
+Encode a UTF-8 JSON request as standard Base64. For example, the decoded body
+for a title read is `{"seq":1,"op":"get","key":"title"}`. The outer result
+contains `{"seq":1,"result":...}` or `{"seq":1,"error":"Conflict"}` or
+`{"seq":1,"error":"Quick Data unavailable"}`. Check both envelopes.
+
+| Operation | Request fields beyond seq and op |
+| --- | --- |
+| get | key |
+| set | key, data, version (0 for a new key) |
+| list | optional collection (omit for shared values) |
+| add | collection, data object |
+| update | collection, id, version, data object |
+| delete | collection, id, version |
+
+Read the latest version before editing. Shared values are editable by channel
+writers. Responses can only be changed by their creator. Lists expose row IDs,
+versions, creator IDs, ownership and decoded data. File revisions share one
+data set. Each viewer capability expires with its document.
+
+The operation requires a reachable, standard workspace with the verified
+Ambulando v11 profile. It does not queue offline changes or accept protected
+workspace writes. After a timeout, read back before retrying an insert.
