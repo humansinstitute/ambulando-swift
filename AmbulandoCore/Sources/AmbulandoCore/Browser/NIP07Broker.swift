@@ -136,6 +136,14 @@ public struct NIP07Prompt: Identifiable, Equatable, Sendable {
         case decrypt(peer: String, isSelf: Bool, bytes: Int)
     }
     public let id: UUID
+    public var requiresPeerApproval: Bool {
+        guard context.origin.hasPrefix("local://") else { return false }
+        switch kind {
+        case .encrypt(_, false, _), .decrypt(_, false, _): return true
+        default: return false
+        }
+    }
+
     public let context: NIP07Context
     public let kind: Kind
     /// The user's own key, as shown in the sheet.
@@ -302,7 +310,6 @@ public final class NIP07Broker {
         let own: String
         do { own = try await publicKey() } catch { return .failure(locked ? .locked : .invalid("no identity")) }
         let isSelf = operation.peer == own
-        if context.origin.hasPrefix("local://") && !isSelf { return .failure(.denied) }
         let kind: NIP07Prompt.Kind
         let method: String
         switch operation {
@@ -347,7 +354,9 @@ public final class NIP07Broker {
                            epoch: UInt64, revision: UInt64, window: inout Window?) async -> NIP07Error? {
         let origin = context.origin
         let windowKey = Self.operationGrant(origin, account, "*")
+        let prompt = NIP07Prompt(id: UUID(), context: context, kind: kind, npub: NostrKeys.npub(publicKeyHex: account))
         func covered() -> Bool {
+            guard !prompt.requiresPeerApproval else { return false }
             if grants.contains(grant) { return true }
             guard let current = windows[windowKey], current.active(at: now()) else { return false }
             window = current
@@ -359,7 +368,6 @@ public final class NIP07Broker {
         guard epoch == authorizationEpoch, revision == originEpochs[origin, default: 0] else { return .denied }
         if covered() { return nil }
         guard prompts.filter({ $0.context.tabId == context.tabId }).count < Self.maxPromptsPerTab else { return .busy }
-        let prompt = NIP07Prompt(id: UUID(), context: context, kind: kind, npub: NostrKeys.npub(publicKeyHex: account))
         let decision: NIP07Decision? = await withCheckedContinuation { continuation in
             pendingGrants[prompt.id] = grant
             waiters[prompt.id] = continuation
@@ -375,6 +383,10 @@ public final class NIP07Broker {
         guard !locked else { return .locked }
         guard isCurrent() else { return .pageChanged }
         guard epoch == authorizationEpoch, revision == originEpochs[origin, default: 0] else { return .denied }
+        if prompt.requiresPeerApproval {
+            guard case .allow(remember: false) = decision else { return .denied }
+            return nil
+        }
         switch decision {
         case .allow(remember: true): saveGrant(grant, origin: origin)
         case .allowAll(let term):
@@ -391,7 +403,7 @@ public final class NIP07Broker {
         }
         // Resolve only queued calls for the same verified installation and account.
         if origin.hasPrefix("local://") {
-            for item in prompts {
+            for item in prompts where !item.requiresPeerApproval {
                 guard let key = pendingGrants[item.id],
                       key == grant || (window != nil && key.hasPrefix(origin + "|" + account + "|")) else { continue }
                 finish(item.id, .reevaluate)

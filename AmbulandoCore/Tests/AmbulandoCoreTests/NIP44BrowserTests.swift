@@ -157,7 +157,7 @@ final class NIP44BrokerTests: XCTestCase {
     private var account: ActiveAccount!
     private var alicePub = ""
     private var bobPub = ""
-    let origin = "https://gitworkshop.example"
+    var origin = "https://gitworkshop.example"
     let tab = UUID()
 
     override func setUp() async throws {
@@ -193,6 +193,47 @@ final class NIP44BrokerTests: XCTestCase {
         broker.resolve(try XCTUnwrapValue(broker.current).id, .allow(remember: remember))
         guard case .text(let payload) = try await task.value.get() else { throw NIP07Error.closed }
         return payload
+    }
+
+    func testSavedSelfGrantCannotAuthorizePeers() async throws {
+        origin = "local://fixture.ambulando/install"
+        let broker = makeBroker()
+        _ = try await encrypt(broker, to: alicePub, "sync", remember: true)
+        let saved = broker.grants
+        XCTAssertFalse(saved.isEmpty)
+        for decision in [NIP07Decision.allow(remember: true), .allowAll(.hour)] {
+            let task = await start(broker, "nip44.encrypt", ["pubkey": bobPub, "plaintext": "share"])
+            broker.resolve(try XCTUnwrapValue(broker.current).id, decision)
+            let result = await task.value
+            XCTAssertEqual(result, .failure(.denied))
+            XCTAssertEqual(broker.grants, saved)
+            XCTAssertTrue(broker.windows.isEmpty)
+        }
+    }
+
+    func testInstalledPeerRequiresSeparateConsentDuringSelfWindow() async throws {
+        origin = "local://fixture.ambulando/install"
+        let broker = makeBroker()
+        let own = await start(broker, "nip44.encrypt", ["pubkey": alicePub, "plaintext": "sync"])
+        let peer = await start(broker, "nip44.encrypt", ["pubkey": bobPub, "plaintext": "share"])
+        broker.resolve(try XCTUnwrapValue(broker.current).id, .allowAll(.hour))
+        guard case .text(let sealed) = try await own.value.get() else { return XCTFail() }
+        XCTAssertTrue(try XCTUnwrapValue(broker.current).requiresPeerApproval)
+        broker.resolve(try XCTUnwrapValue(broker.current).id, .deny(remember: false))
+        let denied = await peer.value
+        XCTAssertEqual(denied, .failure(.denied))
+        let result = await broker.handle(method: "nip44.decrypt", params: ["pubkey": alicePub, "ciphertext": sealed],
+            context: .init(tabId: tab, documentId: 1, origin: origin), isCurrent: { true })
+        XCTAssertEqual(result, .success(.text("sync")))
+        let payload = try await encrypt(broker, to: bobPub, "share")
+        account.switchTo(bob)
+        let receiver = makeBroker()
+        let read = await start(receiver, "nip44.decrypt", ["pubkey": alicePub, "ciphertext": payload])
+        XCTAssertTrue(try XCTUnwrapValue(receiver.current).requiresPeerApproval)
+        receiver.resolve(try XCTUnwrapValue(receiver.current).id, .allow(remember: false))
+        let clear = try await read.value.get()
+        XCTAssertEqual(clear, .text("share"))
+        XCTAssertTrue(receiver.grants.isEmpty && broker.grants.isEmpty)
     }
 
     func testSelfEncryptionRoundTripsAndIsPromptedForSelfAndPeer() async throws {

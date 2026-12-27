@@ -426,14 +426,14 @@ extension MacThreadRegression {
                   throw Error();
                 })().catch(() => window.probe = 'failed');
                 """, arguments: ["api":api], contentWorld: .page)
-            for index in 0..<3 {
+            for index in 0..<4 {
                 for _ in 0..<100 where browser.prompt == nil { try await Task.sleep(for: .milliseconds(50)) }
                 guard let prompt = browser.prompt, prompt.context.origin == tab.localPermissionOrigin else {
                     throw Failure(description: "missing local signing prompt")
                 }
                 await settle()
                 guard let approval = popup.attachedSheet else { throw Failure(description: "missing sheet") }
-                try press(approval, ["nostr.allow", "nostr.allowType", "nostr.allowHour"][index])
+                try press(approval, ["nostr.allow", "nostr.allowType", "nostr.allowHour", "nostr.deny"][index])
                 await settle()
             }
             for _ in 0..<100 {
@@ -464,7 +464,7 @@ extension MacThreadRegression {
                 await settle()
                 try require(browser.keyWindows.isEmpty, "timed approval revoked")
             }
-            print("PRIVATE_CRYPTO_PASS 50 GET/POST signatures with one kind prompt, self-only NIP-44, destination and revoke")
+            print("PRIVATE_CRYPTO_PASS 50 GET/POST signatures with one kind prompt, self NIP-44, peer denial, destination and revoke")
             #if AMBULANDO_TEST
             if ProcessInfo.processInfo.arguments.contains("-CheckSchemaDeployment"),
                let deployment = tab.privateViewer?.network.deployment {

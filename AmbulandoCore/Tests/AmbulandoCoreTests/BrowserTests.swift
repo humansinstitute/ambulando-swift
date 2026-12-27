@@ -192,12 +192,11 @@ final class NIP07BrokerTests: XCTestCase {
 
     }
 
-    func testLocalAppRefusesOtherPeerBeforePrompting() async throws {
+    func testLocalAppCanDenyPeer() async throws {
         let broker = makeBroker()
         let request = await start(broker, "nip44.encrypt", ["pubkey": String(repeating: "11", count: 32),
                                   "plaintext": "synthetic"], origin: "local://tracker.ambulando/fixture")
-        XCTAssertNil(broker.current)
-        if let prompt = broker.current { broker.resolve(prompt.id, .deny(remember: false)) }
+        broker.resolve(try XCTUnwrap(broker.current).id, .deny(remember: false))
         let result = await request.value
         XCTAssertEqual(result, .failure(.denied))
     }

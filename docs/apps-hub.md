@@ -373,12 +373,15 @@ ambient credentials. Direct page connections, remote assets and frames are
 blocked. Streaming, XMLHttpRequest and IPv6-only endpoints are unsupported.
 
 The selected top document can request `window.nostr.getPublicKey()`,
-`signEvent` and NIP-44 encrypt/decrypt with its own account key. For NIP-98
+`signEvent` and NIP-44 encrypt/decrypt with its own account key or a peer’s
+lowercase 64-character hex public key. For each peer operation the signer
+shows the peer and asks for **Allow once** or **Deny**. Neither a saved
+self permission nor timed access authorizes peer requests. For NIP-98
 use kind 27235 with a single `u` tag targeting a declared origin. Include
 the method and the payload hash when applicable.
 
 On Mac, deny the request, allow once, remember its type until revoked or allow
-all key requests for 60 minutes, 24 hours or 1 week. A type means public key access,
+the following operations for 60 minutes, 24 hours or 1 week. A type means public key access,
 signatures of one event kind, self-encryption or self-decryption. Remembering
 kind 27235 covers all methods and paths on every origin declared by this
 installation. Each timed approval covers all four operations and all event kinds.
@@ -484,7 +487,7 @@ Apps, alias and link reuse, coalescing and a simulated stale failure after remov
 It checks the ends of long content and tags through accessibility, then exercises
 denial, verified signing, a fresh prompt after allowing once and lock revocation.
 For a network-enabled fixture the check also exercises 50 signatures under one
-kind approval, self-only encryption and decryption, and revocation. Add
+kind approval, self encryption and decryption, explicit peer denial, and revocation. Add
 `-CheckSchemaDeployment` with the Tracker package to exercise its own sign-in
 and Deploy Schema controls through the first query. In this Test fixture
 private fetches use in-memory responses exclusively. Run the AmbulandoCore

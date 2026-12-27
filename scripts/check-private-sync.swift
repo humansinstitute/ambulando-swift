@@ -76,8 +76,12 @@ private actor Directory: HTTPTransport {
         guard let prompt = broker.current else { throw NIP07Error.closed }
         broker.resolve(prompt.id, .allowAll(.hour))
         guard case .success(.publicKey(let own)) = await request.value else { throw NIP07Error.denied }
-        let denied = await broker.handle(method: "nip44.encrypt", params: ["pubkey": String(repeating:"22",count:32),
-                                         "plaintext":"fixture"], context: context, isCurrent: { true })
+        let peerRequest = Task { await broker.handle(method: "nip44.encrypt", params: ["pubkey": String(repeating:"22",count:32),
+                                         "plaintext":"fixture"], context: context, isCurrent: { true }) }
+        for _ in 0..<100 where broker.current == nil { try await Task.sleep(for: .milliseconds(5)) }
+        guard let peerPrompt = broker.current, peerPrompt.requiresPeerApproval else { throw NIP07Error.closed }
+        broker.resolve(peerPrompt.id, .deny(remember: false))
+        let denied = await peerRequest.value
         guard denied == .failure(.denied) else { throw NIP07Error.accountChanged }
         let encrypted = await broker.handle(method: "nip44.encrypt", params: ["pubkey":own,"plaintext":"fixture"],
                                             context: context, isCurrent: { true })
@@ -86,7 +90,7 @@ private actor Directory: HTTPTransport {
                                             context: context, isCurrent: { true })
         guard decrypted == .success(.text("fixture")) else { throw NIP07Error.denied }
         broker.forget(context.origin)
-        print("PASS local timed approval, peer denial and self-only NIP-44 round trip")
+        print("PASS local timed approval, peer denial and self NIP-44 round trip")
         let connection = ConnectionRecord(origin:try TowerOrigin("https://fixture.invalid"),signerNpub:account,towerNpub:nil)
         let app = NostrKeys.npub(publicKeyHex:String(repeating:"22",count:32))!
         let w = UUID().uuidString.lowercased()

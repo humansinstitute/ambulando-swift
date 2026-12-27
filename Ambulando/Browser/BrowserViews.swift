@@ -481,7 +481,13 @@ struct NostrApprovalSheet: View {
             }
             if let detail = cipherDetail {
                 Section(detail.title) {
-                    LabeledContent("With", value: detail.isSelf ? "Your own key (private data)" : shortNpub(NostrKeys.npub(publicKeyHex: detail.peer) ?? detail.peer))
+                    if prompt.requiresPeerApproval {
+                        Text(verbatim: NostrKeys.npub(publicKeyHex: detail.peer) ?? detail.peer)
+                            .font(.amb(.footnote, design: .monospaced))
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        LabeledContent("With", value: detail.isSelf ? "Your own key (private data)" : shortNpub(NostrKeys.npub(publicKeyHex: detail.peer) ?? detail.peer))
+                    }
                     LabeledContent("Size", value: "\(detail.bytes) bytes")
                 }
             }
@@ -492,10 +498,10 @@ struct NostrApprovalSheet: View {
             Section("Access") {
                 Text(permissionExplanation).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                if prompt.context.origin.hasPrefix("local://") {
+                if prompt.context.origin.hasPrefix("local://") && !prompt.requiresPeerApproval {
                     Button("Allow all \(operation) until revoked") { decide(.allow(remember: true)) }
                         .accessibilityIdentifier("nostr.allowType")
-                    Text("Allow all key requests for this app")
+                    Text("Allow timed access except peer encryption and decryption")
                     HStack {
                         Button("60 minutes") { decide(.allowAll(.hour)) }
                             .accessibilityIdentifier("nostr.allowHour")
@@ -515,7 +521,7 @@ struct NostrApprovalSheet: View {
                     Button("Always allow for this site") { decide(.allow(remember: true)) }
                         .accessibilityIdentifier("nostr.alwaysAllow")
                 }
-                if prompt.context.origin.hasPrefix("local://") {
+                if prompt.context.origin.hasPrefix("local://") && !prompt.requiresPeerApproval {
                     Button("Allow key requests for this launch (up to 60 minutes)") { decide(.allowAll(.hour)) }
                 }
                 Button("Deny", role: .cancel) { decide(.deny(remember: false)) }
@@ -528,6 +534,9 @@ struct NostrApprovalSheet: View {
     }
 
     private var permissionExplanation: String {
+        if prompt.requiresPeerApproval {
+            return "Allow only this request with the displayed peer. Each peer request needs separate approval."
+        }
         let scope: String
         switch prompt.kind {
         case .connect: scope = "Only share your public key. Signing, encrypting and decrypting still ask separately."
