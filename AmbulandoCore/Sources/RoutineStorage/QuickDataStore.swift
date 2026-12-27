@@ -30,6 +30,40 @@ public struct QuickDataStore: Sendable {
         return result
     }
 
+    // The v4 /object response carries MIME on the returned storage object.
+    // Older heads can carry it directly on the file or current version.
+    private func validateHTMLHead(_ head: Object, response: Object) throws {
+        func optionalObject(_ value: Any?) throws -> Object? {
+            guard let value, !(value is NSNull) else { return nil }
+            guard let fields = value as? Object else { throw invalid }
+            return fields
+        }
+        let version = try optionalObject(head["current_version"])
+        let current = (head["current_version_id"] ?? version?["id"]) as? String
+        guard revision == nil || current == revision,
+              version == nil || (current != nil && version?["id"] as? String == current),
+              version?["file_id"] == nil || version?["file_id"] as? String == file,
+              version?["workspace_id"] == nil || version?["workspace_id"] as? String == workspace else { throw invalid }
+
+        let payload = try optionalObject(response["object"])
+        let link = try optionalObject(head["object"])
+        let storage = try optionalObject(link?["storage_object"])
+        if response["object"] != nil || link != nil || version?["storage_object_id"] != nil {
+            guard let id = head["storage_object_id"] as? String, UUID(uuidString: id) != nil,
+                  response["object"] == nil || payload?["object_id"] as? String == id,
+                  link == nil || link?["object_id"] as? String == id,
+                  storage == nil || storage?["object_id"] as? String == id,
+                  version?["storage_object_id"] == nil || version?["storage_object_id"] as? String == id else { throw invalid }
+        }
+
+        guard payload?["content_type"] != nil || head["content_type"] != nil || version?["content_type"] != nil else { throw invalid }
+        for value in [payload, head, version, storage].compactMap({ $0?["content_type"] }) {
+            guard let mime = value as? String,
+                  mime.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first == "text/html"
+            else { throw invalid }
+        }
+    }
+
     public func execute(_ op: QuickDataBridge.Operation) async throws -> Data {
         guard [workspace, channel, file].allSatisfy({ UUID(uuidString: $0)?.uuidString.lowercased() == $0 }) else { throw invalid }
         let base = "/api/v4/flightdeck-pg/workspaces/\(workspace)"
@@ -60,10 +94,10 @@ public struct QuickDataStore: Sendable {
         let object = try await call("GET", base + "/files/" + file + "/object")
         guard let head = object["file"] as? Object, head["workspace_id"] as? String == workspace,
               head["id"] as? String == file, head["channel_id"] as? String == channel,
-              head["record_state"] as? String == "active", head["deleted_at"] as? String == nil, head["archived_at"] as? String == nil,
-              let mime = (head["content_type"] ?? (head["current_version"] as? Object)?["content_type"]) as? String,
-              mime.split(separator: ";").first == "text/html",
-              revision == nil || (head["current_version_id"] ?? (head["current_version"] as? Object)?["id"]) as? String == revision else { throw invalid }
+              head["record_state"] as? String == "active",
+              head["deleted_at"] == nil || head["deleted_at"] is NSNull,
+              head["archived_at"] == nil || head["archived_at"] is NSNull else { throw invalid }
+        try validateHTMLHead(head, response: object)
 
         let collection: String?
         switch op {
