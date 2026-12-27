@@ -2,7 +2,7 @@ import Foundation
 
 public enum NStackSchemaKind: String, Sendable, Equatable {
     case inbox, chiefOfStaff
-    case routines, agents, stepData, remoteAgents, localRoutines, quickData
+    case routines, agents, stepData, remoteAgents, localRoutines, quickData, quickHistory
 }
 
 /// One schema version in this build's reviewed chain for Ambulando App Data: the installed base this build starts from, then each
@@ -82,6 +82,7 @@ public enum NStackSchemaCatalog {
             remaining.append(Node(kind: .routines, profile: candidate))
             if let agents = AgentsSchema.profile { remaining.append(Node(kind: .agents, profile: agents)) }
             if let step = StepSchema.profile { remaining.append(Node(kind: .stepData, profile: step)) }
+            if let history = QuickDataSchema.history { remaining.append(Node(kind: .quickHistory, profile: history)) }
             if let quick = QuickDataSchema.profile { remaining.append(Node(kind: .quickData, profile: quick)) }
             if let local = LocalRoutinesSchema.profile { remaining.append(Node(kind: .localRoutines, profile: local)) }
             if let remote = RemoteAgentsSchema.profile { remaining.append(Node(kind: .remoteAgents, profile: remote)) }
@@ -128,6 +129,7 @@ public enum NStackSchemaCatalog {
             if node.kind == .stepData, let agents = AgentsSchema.profile { summary = RoutinesSchema.summary(node.profile, over: agents) }
             if node.kind == .remoteAgents, let step = StepSchema.profile { summary = RoutinesSchema.summary(node.profile, over: step) }
             if node.kind == .localRoutines, let remote = RemoteAgentsSchema.profile { summary = RoutinesSchema.summary(node.profile, over: remote) }
+            if node.kind == .quickHistory, let quick = QuickDataSchema.profile { summary = RoutinesSchema.summary(node.profile, over: quick) }
             if node.kind == .quickData, let local = LocalRoutinesSchema.profile { summary = RoutinesSchema.summary(node.profile, over: local) }
             entries.append(NStackSchemaEntry(kind: node.kind, title: title(node.kind, node.profile.version), version: node.profile.version, sha256: node.profile.sha256,
                                              baseVersion: node.profile.base.version, baseSha256: node.profile.base.sha256, status: status(offset + 1),
@@ -140,6 +142,7 @@ public enum NStackSchemaCatalog {
         switch kind {
         case .routines: return "Routines tables (version 6)"
         case .agents: return "Agents tables (version 7)"
+        case .quickHistory: return "Keep revision history for Quick Data values and responses (version 12)"
         case .quickData: return "Quick Data for HTML files (version 11)"
         case .localRoutines: return "Local Routine declarations (version 10)"
         case .remoteAgents: return "Remote agent approvals (version 9)"
@@ -199,9 +202,10 @@ extension TypedInboxRuntime {
             let path = "/api/v5/workspaces/\(boundary.workspaceId.lowercased())/apps/\(boundary.appNpub)"
             let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer, typedManifestBase: path)
             try await RoutinesSchema.approve(client: client, path: path, prior: prior)
-        case .stepData, .remoteAgents, .localRoutines, .quickData:
+        case .stepData, .remoteAgents, .localRoutines, .quickData, .quickHistory:
             let pair: (TypedInboxPackage.Profile?, TypedInboxPackage.Profile?)
             switch entry.kind {
+            case .quickHistory: pair = (QuickDataSchema.profile, QuickDataSchema.history)
             case .quickData: pair = (LocalRoutinesSchema.profile, QuickDataSchema.profile)
             case .localRoutines: pair = (RemoteAgentsSchema.profile, LocalRoutinesSchema.profile)
             case .remoteAgents: pair = (StepSchema.profile, RemoteAgentsSchema.profile)

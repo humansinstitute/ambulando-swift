@@ -134,7 +134,10 @@ struct SchemaSummary: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if summary.version == 9 {
+            if summary.version == 12 {
+                Text("Permanently enables history for future Quick Data values and responses. Previously overwritten data cannot be recovered by this update. Update older clients before approving or they may stop syncing.").font(.amb(.footnote))
+                Text("Base checksum \(summary.baseSha256)").font(.system(.caption2, design: .monospaced)).textSelection(.enabled)
+            } else if summary.version == 9 {
                 Text("Adds permanent storage for remote agent proposals and decisions. This update grants no folder access and approves no agents. Older clients may pause sync.").font(.amb(.footnote))
                 Text("Base checksum \(summary.baseSha256)").font(.system(.caption2, design: .monospaced)).textSelection(.enabled)
             } else if summary.version == 6 {
@@ -144,8 +147,8 @@ struct SchemaSummary: View {
                 Text("One-time, permanent and additive: existing data and other clients keep working, and it cannot be undone.").font(.amb(.footnote))
             }
             block("Adds \(summary.addedTables.count) tables", summary.addedTables)
-            block("Keeps unchanged", summary.preservedTables)
-            block("Permits", ([6, 9].contains(summary.version) ? [] : [
+            block(summary.version == 12 ? "Retains tables" : "Keeps unchanged", summary.preservedTables)
+            block("Permits", ([6, 9, 12].contains(summary.version) ? [] : [
                 "You: " + summary.ownerPermissions.joined(separator: ", "),
                 "Your Chief of Staff: " + summary.chiefOfStaffPermissions.joined(separator: ", "),
             ]) + summary.verbs.sorted { $0.key < $1.key }.map { "\($0.key) = \($0.value)" })
@@ -191,7 +194,7 @@ struct NStackSchemaNotice: ViewModifier {
         // Let the first screen and its local data settle; nothing here is on the path to opening the app.
         try? await Task.sleep(for: .seconds(3))
         guard !Task.isCancelled, model.nstackSchemaTarget()?.boundary == target.boundary else { return }
-        guard case .loaded(let snapshot)? = await model.loadNStackSchema(target), snapshot.canApprove, !snapshot.pending.isEmpty,
+        guard case .loaded(let snapshot)? = await model.loadNStackSchema(target), snapshot.canApprove, !snapshot.pending.isEmpty, !snapshot.pending.contains(where: { $0.kind == .quickHistory }),
               await model.nstackSchemaShouldPrompt(target, pending: snapshot.pending), route == nil else { return }
         pending = snapshot.pending
         route = .notice

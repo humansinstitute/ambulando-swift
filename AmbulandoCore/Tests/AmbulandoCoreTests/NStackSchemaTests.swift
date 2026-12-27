@@ -16,8 +16,8 @@ final class NStackSchemaTests: XCTestCase {
         NStackSchemaCatalog.snapshot(installed: installed, inbox: inbox, chiefOfStaff: cos, canApprove: canApprove)
     }
 
-    private let extraVersions: [Int64] = [6, 7, 8, 9, 10, 11]
-    private let extraKinds: [NStackSchemaKind] = [.routines, .agents, .stepData, .remoteAgents, .localRoutines, .quickData]
+    private let extraVersions: [Int64] = [6, 7, 8, 9, 10, 11, 12]
+    private let extraKinds: [NStackSchemaKind] = [.routines, .agents, .stepData, .remoteAgents, .localRoutines, .quickData, .quickHistory]
 
 
     func testReviewedChain() {
@@ -229,10 +229,13 @@ extension NStackSchemaTests {
         XCTAssertEqual(entry.baseSha256, StepSchema.storage.sha256)
         XCTAssertEqual(entry.sha256, "3e9873ce354fb553d1c301665ec2d81e663a3fddb7ed1b9e2ef3022932b970b3")
         XCTAssertEqual(entry.summary?.addedTables, ["agent_remote_events"])
-        XCTAssertEqual(snapshot(.installed(RemoteReview.storage)).awaiting.map(\.version), [10, 11])
+        XCTAssertEqual(snapshot(.installed(RemoteReview.storage)).awaiting.map(\.version), [10, 11, 12])
         let quick = try XCTUnwrap(QuickDataSchema.profile)
         XCTAssertEqual(snapshot(.installed(quick.base)).pending.first?.summary?.addedTables, ["quick_data_responses", "quick_data_values"])
-        XCTAssertTrue(snapshot(.installed(.init(version: 11, sha256: quick.sha256))).awaiting.isEmpty)
+        let history = try XCTUnwrap(QuickDataSchema.history)
+        XCTAssertEqual(snapshot(.installed(history.base)).pending.first?.kind, .quickHistory)
+        XCTAssertTrue(snapshot(.installed(.init(version: 12, sha256: history.sha256))).awaiting.isEmpty)
+        try await signedApproval(prior: quick, candidate: history)
         try await signedApproval(prior: try XCTUnwrap(StepSchema.profile), candidate: try XCTUnwrap(RemoteAgentsSchema.profile))
     }
 

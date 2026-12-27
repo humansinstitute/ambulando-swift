@@ -10,12 +10,18 @@ public enum LocalRoutineStorage {
 }
 
 public enum QuickDataStorage {
+    public static let historyDigest = "5ff384cad77cb3b36f48e786c79576457493bc6c93c8e97f73e742b4abac41eb"
+
+    public static func supports(version: String?, sha256: String?) -> Bool {
+        (version == "11" && sha256 == digest) || (version == "12" && sha256 == historyDigest)
+    }
+
     public static let digest = "ccc7be8e9782ec933a4e047f4276626a487ac36366bdb63eec60b44a1e974597"
 }
 
 public enum StepChunks {
     public static let digest = "7f490205ddfcfd5a486dda6809de9a965a705f5113cb68ea0e4beefcdaf8dc09"
-    public static let compatibleDigests: Set<String> = [digest, RemoteAgentStorage.digest, LocalRoutineStorage.digest, QuickDataStorage.digest]
+    public static let compatibleDigests: Set<String> = [digest, RemoteAgentStorage.digest, LocalRoutineStorage.digest, QuickDataStorage.digest, QuickDataStorage.historyDigest]
     public static let table = "routine_step_data"
     public enum Failure: Error { case malformed }
     public typealias Row = [String: Any]

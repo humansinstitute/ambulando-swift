@@ -8,7 +8,7 @@ enum RoutinesSchema {
     static let storage = TypedInboxInstallBase(version: 6, sha256: digest)
     static let base = TypedInboxInstallBase(version: 5, sha256: TypedChiefOfStaffPackage.reviewedVersion5Sha256)
     /// Installed storage that keeps every v6 Routine table unchanged behind the v6 read profile: v6 itself and its v7 successor.
-    static var storages: [TypedInboxInstallBase] { [storage, AgentsSchema.storage, StepSchema.storage, RemoteReview.storage, .init(version: 10, sha256: LocalRoutineStorage.digest), .init(version: 11, sha256: QuickDataStorage.digest)] }
+    static var storages: [TypedInboxInstallBase] { [storage, AgentsSchema.storage, StepSchema.storage, RemoteReview.storage, .init(version: 10, sha256: LocalRoutineStorage.digest), .init(version: 11, sha256: QuickDataStorage.digest), .init(version: 12, sha256: QuickDataStorage.historyDigest)] }
     static let profile: TypedInboxPackage.Profile? = {
         guard let url = Bundle.module.url(forResource: "ambulando-routines-v6", withExtension: "json"),
               let manifest = try? CoreJSON.parse(Data(contentsOf: url)),
@@ -37,7 +37,7 @@ enum RoutinesSchema {
     static func approve(client: TowerClient, path: String, prior: TypedInboxPackage.Profile,
                         candidate: TypedInboxPackage.Profile? = profile) async throws {
         guard let profile = candidate, prior.version == profile.base.version, prior.sha256 == profile.base.sha256,
-              profile == RoutinesSchema.profile || profile == AgentsSchema.profile || profile == StepSchema.profile || profile == RemoteAgentsSchema.profile || profile == LocalRoutinesSchema.profile || profile == QuickDataSchema.profile else { throw Failure(code: "unreviewed_base") }
+              profile == RoutinesSchema.profile || profile == AgentsSchema.profile || profile == StepSchema.profile || profile == RemoteAgentsSchema.profile || profile == LocalRoutinesSchema.profile || profile == QuickDataSchema.profile || profile == QuickDataSchema.history else { throw Failure(code: "unreviewed_base") }
         let digest = profile.sha256
         try await client.withTypedScope {
             func exchange(_ method: String, _ suffix: String, _ body: CoreJSON? = nil, read: String? = nil) async throws -> CoreJSON {
@@ -136,6 +136,22 @@ enum LocalRoutinesSchema {
 }
 
 enum QuickDataSchema {
+    static let history: TypedInboxPackage.Profile? = {
+        guard let prior = profile, var root = prior.manifest.fields,
+              var tables = root["tables"]?.fields else { return nil }
+        for name in ["quick_data_values", "quick_data_responses"] {
+            guard var table = tables[name]?.fields else { return nil }
+            table["revision_history"] = .bool(true)
+            tables[name] = .object(table)
+        }
+        root["tables"] = .object(tables)
+        root["version"] = .integer(12)
+        let manifest = CoreJSON.object(root)
+        guard (try? SHA256Hex.of(manifest.manifestCanonicalData())) == QuickDataStorage.historyDigest else { return nil }
+        return .init(version: 12, sha256: QuickDataStorage.historyDigest,
+                     base: .init(version: prior.version, sha256: prior.sha256), manifest: manifest)
+    }()
+
     static let profile: TypedInboxPackage.Profile? = {
         guard let prior = LocalRoutinesSchema.profile,
               let url = Bundle.module.url(forResource: "ambulando-quick-data-v11", withExtension: "json"),

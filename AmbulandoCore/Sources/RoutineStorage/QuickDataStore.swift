@@ -41,12 +41,12 @@ public struct QuickDataStore: Sendable {
               absent("my_keys") || (protection["my_keys"] as? [Any])?.isEmpty == true else { throw invalid }
         let caps = try await call("GET", root + "/capabilities")
         guard caps["contract"] as? String == "app-data-v5", caps["app_slug"] as? String == "ambulando",
-              caps["manifest_version"] as? String == "11", caps["storage_manifest_version"] as? String == "11",
+              caps["manifest_version"] as? String == "11",
               let profile = caps["read_profile"] as? Object, profile["verified"] as? Bool == true,
               profile["version"] as? String == "11",
               profile["selection"] as? String == "x-nstack-app-data-manifest-version",
               let tables = caps["tables"] as? [Object],
-              caps["storage_manifest_sha256"] as? String == QuickDataStorage.digest,
+              QuickDataStorage.supports(version: caps["storage_manifest_version"] as? String, sha256: caps["storage_manifest_sha256"] as? String),
               caps["manifest_sha256"] as? String == QuickDataStorage.digest,
               caps["ready"] as? Bool == true else { throw invalid }
         for table in ["quick_data_values", "quick_data_responses"] {

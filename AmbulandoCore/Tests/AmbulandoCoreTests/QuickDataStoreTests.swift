@@ -4,7 +4,7 @@ import RoutineStorage
 
 final class QuickDataStoreTests: XCTestCase {
     func testRoutineCompatibility() {
-        for (version, digest) in [(Int64(10), LocalRoutineStorage.digest), (11, QuickDataStorage.digest)] {
+        for (version, digest) in [(Int64(10), LocalRoutineStorage.digest), (11, QuickDataStorage.digest), (12, QuickDataStorage.historyDigest)] {
             XCTAssertTrue(RoutinesSchema.storages.contains(.init(version: version, sha256: digest)))
             XCTAssertTrue(StepChunks.compatibleDigests.contains(digest))
         }
@@ -26,8 +26,8 @@ final class QuickDataStoreTests: XCTestCase {
                         ["name":$0,"binding":["state":"active","verified":true] as [String:Any]]
                     }
                     return try json(["tables":tables,"contract":"app-data-v5", "app_slug":"ambulando", "manifest_version":"11",
-                                     "storage_manifest_version":"11", "read_profile":["verified":true,"version":"11","selection":"x-nstack-app-data-manifest-version"] as [String:Any],
-                                     "storage_manifest_sha256": QuickDataStorage.digest,
+                                     "storage_manifest_version":shared ? "12" : "11", "read_profile":["verified":true,"version":"11","selection":"x-nstack-app-data-manifest-version"] as [String:Any],
+                                     "storage_manifest_sha256": shared ? QuickDataStorage.historyDigest : QuickDataStorage.digest,
                                      "manifest_sha256": QuickDataStorage.digest, "ready":true])
                 }
                 if path.hasSuffix("/me") { return try json(["actor":["npub":"viewer","actor_id":actor]]) }

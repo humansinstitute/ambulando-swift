@@ -1200,7 +1200,7 @@ extension NStackAgentClient {
               let version = profile["storage_manifest_version"] as? String,
               let digest = profile["storage_manifest_sha256"] as? String,
               (version == "10" && digest == Self.localRoutineManifest) ||
-              (version == "11" && digest == QuickDataStorage.digest),
+              QuickDataStorage.supports(version: version, sha256: digest),
               let features = profile["features"] as? [String], features.contains("atomic_batch"),
               let tables = profile["tables"] as? [RoutineObject] else { throw RoutineError.storageUnavailable }
         for name in ["routine_declarations", "routine_history"] {
