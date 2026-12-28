@@ -68,7 +68,7 @@ final class ChiefOfStaffModel {
         return nil
     }
 
-    var personalInbox: PersonalInboxSender?
+    var personalInbox: (() -> PersonalInboxSender?)?
     var personalSync: WorkspaceSync?
     private(set) var personal = PersonalInboxChiefOfStaff.none
     private(set) var preference = AttentionPreferenceState()
@@ -85,14 +85,12 @@ final class ChiefOfStaffModel {
         let expected = preference.rowVersion
         if choice != nil { personal = .none }
         do {
-            let state = try await sync.personalChief(boundary, choice: choice, expected: expected)
+            let state = try await sync.personalChief(boundary, choice: choice, expected: expected, settingsInbox: personalInbox?())
+            if state.awaitingInboxUpdate { throw AttentionPreferenceError.pending }
             let resolved = try await sync.resolvedChief(boundary, state: state)
             guard isCurrent(boundary) else { return }
             preference = state
             personal = resolved
-            if let choice, choice == state.value, state.rowVersion > expected {
-                try await personalInbox?.applyChoice(state)
-            }
             if state.value != nil && !resolved.reconcile { personalError = "Agent unavailable. Choose another agent or remove the selection." }
         } catch {
             personal = .none
@@ -404,7 +402,9 @@ extension AppModel {
             self?.isUnlocked == true && self?.selectedWorkspaceBoundary == b
         }
         model.personalSync = sync
-        model.personalInbox = workspaceEntries.first { $0.boundary == boundary }?.runtime?.personalInbox
+        model.personalInbox = { [weak self] in
+            self?.workspaceEntries.first { $0.boundary == boundary }?.runtime?.personalInbox
+        }
         chiefOfStaffModels[boundary.id] = model
         return model
     }

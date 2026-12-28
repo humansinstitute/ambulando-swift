@@ -83,6 +83,12 @@ public struct AttentionPreferenceState: Codable, Sendable, Equatable {
     public var value: String? = nil
     public var rowVersion = 0
     public var loaded = false
+    struct BindingIntent: Codable, Sendable, Equatable {
+        let value: String
+        let version: Int
+    }
+    var bindingIntent: BindingIntent?
+    public var awaitingInboxUpdate: Bool { bindingIntent != nil }
     public var pending: Mutation? = nil
     public var error: String? = nil
     public init() {}
@@ -233,6 +239,8 @@ actor AttentionPreferenceAccess {
 }
 
 extension WorkspaceSync {
+    // The Settings model and sender may have separate WorkspaceSync instances for the same store.
+    private static let chiefAccess = AttentionPreferenceAccess()
     static let personalChiefKey = "ambulando.chief-of-staff.v1"
 
     public func cachedChief(_ b: WorkspaceBoundary) async throws -> AttentionPreferenceState {
@@ -240,10 +248,11 @@ extension WorkspaceSync {
         return try JSONDecoder().decode(AttentionPreferenceState.self, from: Data(text.utf8))
     }
 
-    public func personalChief(_ b: WorkspaceBoundary, choice: String? = nil, expected: Int? = nil, readOnly: Bool = false) async throws -> AttentionPreferenceState {
+    public func personalChief(_ b: WorkspaceBoundary, choice: String? = nil, expected: Int? = nil, readOnly: Bool = false, settingsInbox: PersonalInboxSender? = nil) async throws -> AttentionPreferenceState {
         guard boundary == nil || boundary == b else { throw CancellationError() }
         let slot = Self.personalChiefKey + ":" + b.id
-        try await attentionAccess.perform(slot) { [self] in
+        if let settingsInbox, settingsInbox.boundary != b || readOnly { throw CancellationError() }
+        try await Self.chiefAccess.perform(slot) { [self] in
             try await identity.requireSigner(npub: b.signerNpub)
             let api = api(origin: try TowerOrigin(b.origin))
             var local = try await cachedChief(b)
@@ -256,13 +265,36 @@ extension WorkspaceSync {
             var conflict = false
             if let pending = local.pending {
                 do {
-                    _ = try await api.attentionPreference(workspaceId: b.workspaceId, appNpub: b.appNpub, key: Self.personalChiefKey, mutation: pending)
+                    let saved = try await api.attentionPreference(workspaceId: b.workspaceId, appNpub: b.appNpub,
+                                                                  key: Self.personalChiefKey, mutation: pending)
+                    guard saved.value == pending.value, saved.rowVersion > pending.expectedRowVersion else {
+                        throw AttentionPreferenceError.changedElsewhere
+                    }
+                    // Replace the durable PUT with its exact receipt before another network operation.
+                    local = saved
+                    local.bindingIntent = .init(value: pending.value, version: saved.rowVersion)
+                    try await identity.requireReader(npub: b.signerNpub)
+                    try await store.writer.setState(slot, local.encoded())
                 } catch TowerError.http(409, _, _) { conflict = true }
             }
-            let latest = try await api.attentionPreference(workspaceId: b.workspaceId, appNpub: b.appNpub, key: Self.personalChiefKey)
+            var latest = try await api.attentionPreference(workspaceId: b.workspaceId, appNpub: b.appNpub, key: Self.personalChiefKey)
             try await identity.requireReader(npub: b.signerNpub)
+            if let intent = local.bindingIntent, !conflict {
+                // Missing or older reads cannot authorize a write or prove supersession.
+                if latest.rowVersion < intent.version { throw AttentionPreferenceError.pending }
+                if latest.rowVersion == intent.version && latest.value == intent.value {
+                    latest.bindingIntent = intent
+                } else {
+                    conflict = true
+                }
+            }
             try await store.writer.setState(slot, latest.encoded())
             if conflict { throw AttentionPreferenceError.changedElsewhere }
+            if latest.bindingIntent != nil, let settingsInbox {
+                try await settingsInbox.applyChoice(latest)
+                latest.bindingIntent = nil
+                try await store.writer.setState(slot, latest.encoded())
+            }
         }
         return try await cachedChief(b)
     }

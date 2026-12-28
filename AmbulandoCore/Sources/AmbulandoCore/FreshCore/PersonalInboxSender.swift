@@ -22,8 +22,8 @@ public struct PersonalInboxSender: Sendable {
     }
 
 
-    /// Called only for a versioned Settings choice, never from a refresh or drain.
-    public func applyChoice(_ state: AttentionPreferenceState) async throws {
+    /// Settings saves and retries only. A background drain never applies an intent.
+    func applyChoice(_ state: AttentionPreferenceState) async throws {
         guard let personalSync, writeActivity.isEnabled else { throw CancellationError() }
         try await inbox.requireBoundary()
         let cos = try await personalSync.resolvedChief(boundary, state: state)

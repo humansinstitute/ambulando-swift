@@ -1369,8 +1369,7 @@ final class CorePersonalInboxEngineTests: XCTestCase {
         XCTAssertNil(first?.assignedCosNpub)
 
         // Explicit Settings assignment updates both the preference and the binding.
-        let picked = try await sync.personalChief(life.boundary, choice: cosNpub, expected: 0)
-        try await sender.applyChoice(picked)
+        _ = try await sync.personalChief(life.boundary, choice: cosNpub, expected: 0, settingsInbox: sender)
         cos = try await derived()
         XCTAssertEqual(cos.npub, cosNpub)
         XCTAssertEqual(cos.displayName, "Rick")
@@ -1395,8 +1394,7 @@ final class CorePersonalInboxEngineTests: XCTestCase {
             XCTAssertEqual(preserved?.assignedCosNpub, cos2Npub)
             XCTAssertEqual(preserved?.assignmentRevision, newer.assignmentRevision)
         }
-        let restored = try await sync.personalChief(life.boundary, choice: cosNpub, expected: 0)
-        try await sender.applyChoice(restored)
+        _ = try await sync.personalChief(life.boundary, choice: cosNpub, expected: 0, settingsInbox: sender)
 
         // Connect after enrolment is runtime-only: Autopilot is recorded for the SAME agent; it never reselects.
         let connected = try await sender.inbox.assignChiefOfStaff(agentNpub: cosNpub, displayName: "Rick", runtimeKind: "autopilot")
@@ -1413,14 +1411,65 @@ final class CorePersonalInboxEngineTests: XCTestCase {
         _ = try await sender.run()
         let unknown = try await binding()
         XCTAssertEqual(unknown?.assignedCosNpub, cosNpub)
-        let clear = try await sync.personalChief(life.boundary, choice: "", expected: 1)
-        try await sender.applyChoice(clear)
+        _ = try await sync.personalChief(life.boundary, choice: "", expected: 1, settingsInbox: sender)
         _ = try await sender.run()
         let unassigned = try await binding()
         XCTAssertNil(unassigned?.assignedCosNpub)
 
         let idsAfter = try await activeIds()
         XCTAssertEqual(Set(idsAfter), [capture.captureId, queued.captureId])
+    }
+
+    func testSettingsRetryFinishesExplicitRevokeAfterFailureOrLostResponseAndDropsSupersededIntent() async throws {
+        let server = try makeServer()
+        let identity = try await makeIdentity()
+        let life = try makeLifecycleRuntime(server: server, directory: temporaryDirectory(), identity: identity)
+        let keys = try PersonalInboxKeys(boundary: life.boundary)
+        let preferences = PreferenceTower(workspace: workspaceId)
+        preferences.key = WorkspaceSync.personalChiefKey
+        preferences.loseResponse = false
+        let sync = WorkspaceSync(store: life.store, engine: life.engine, identity: identity,
+                                 transport: StubTransport(preferences.handle), boundary: life.boundary)
+        let sender = PersonalInboxSender(engine: life.engine, inbox: life.sender.inbox, writeActivity: life.writeActivity, personalSync: sync)
+        try await life.store.writer.replaceMembers(workspaceId: workspaceId, [
+            MemberRecord(workspaceId: workspaceId, actorId: cosActorId, npub: cosNpub, kind: "agent", displayName: "Rick")
+        ])
+        func settings(_ choice: String? = nil) async throws -> AttentionPreferenceState {
+            let cached = try await sync.cachedChief(life.boundary)
+            return try await sync.personalChief(life.boundary, choice: choice, expected: cached.rowVersion, settingsInbox: sender)
+        }
+        func grants() -> [String] { server.grantsByResource[keys.channelId]?.compactMap { $0["principal_id"]?.text } ?? [] }
+        _ = try await settings()
+        for failure in ["binding", "preference", "superseded"] {
+            _ = try await settings(cosNpub)
+            XCTAssertEqual(grants(), [cosActorId])
+            if failure == "preference" {
+                preferences.loseResponse = true
+            } else {
+                server.failRowStatusByKey["inbox_bindings:\(keys.bindingId)"] = 500
+            }
+            do { _ = try await settings(""); XCTFail("Expected interrupted removal") } catch {}
+            XCTAssertEqual(preferences.value, "")
+            XCTAssertEqual(grants(), [cosActorId])
+            server.failRowStatusByKey.removeAll()
+            let saved = try await sync.cachedChief(life.boundary)
+            if failure == "preference" {
+                XCTAssertEqual(saved.pending?.value, "")
+            } else {
+                XCTAssertEqual(saved.bindingIntent?.value, "")
+                _ = try await sync.personalChief(life.boundary, readOnly: true)
+                XCTAssertEqual(grants(), [cosActorId])
+            }
+            if failure == "superseded" {
+                preferences.version += 1 // Same empty value, newer revision from another device.
+                do { _ = try await settings(); XCTFail("Stale intent") } catch AttentionPreferenceError.changedElsewhere {}
+            }
+            let retried = try await settings()
+            XCTAssertNil(retried.pending)
+            XCTAssertNil(retried.bindingIntent)
+            XCTAssertEqual(grants(), failure == "superseded" ? [cosActorId] : [])
+            if failure == "preference" { XCTAssertEqual(preferences.mutations.last, saved.pending?.id) }
+        }
     }
 
     func testRetryPreparesAFailedCaptureAgainOnceAndNeverAdvancesStaleConflictingOrPendingCaptures() async throws {
