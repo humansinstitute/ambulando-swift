@@ -1434,37 +1434,47 @@ final class CorePersonalInboxEngineTests: XCTestCase {
         try await life.store.writer.replaceMembers(workspaceId: workspaceId, [
             MemberRecord(workspaceId: workspaceId, actorId: cosActorId, npub: cosNpub, kind: "agent", displayName: "Rick")
         ])
-        func settings(_ choice: String? = nil) async throws -> AttentionPreferenceState {
-            let cached = try await sync.cachedChief(life.boundary)
-            return try await sync.personalChief(life.boundary, choice: choice, expected: cached.rowVersion, settingsInbox: sender)
+        let boundary = life.boundary
+        let model = await MainActor.run {
+            PersonalChiefSettingsModel(sync: sync, boundary: boundary, inbox: { sender }, isCurrent: { true })
         }
         func grants() -> [String] { server.grantsByResource[keys.channelId]?.compactMap { $0["principal_id"]?.text } ?? [] }
-        _ = try await settings()
+        await model.refresh()
         for failure in ["binding", "preference", "superseded"] {
-            _ = try await settings(cosNpub)
+            await model.save(cosNpub)
             XCTAssertEqual(grants(), [cosActorId])
             if failure == "preference" {
                 preferences.loseResponse = true
             } else {
                 server.failRowStatusByKey["inbox_bindings:\(keys.bindingId)"] = 500
             }
-            do { _ = try await settings(""); XCTFail("Expected interrupted removal") } catch {}
+            await model.save("")
+            let failureMessage = await model.personalError
+            XCTAssertNotNil(failureMessage)
             XCTAssertEqual(preferences.value, "")
             XCTAssertEqual(grants(), [cosActorId])
             server.failRowStatusByKey.removeAll()
+            let mutationCount = preferences.mutations.count
+            await model.refresh()
+            XCTAssertEqual(preferences.mutations.count, mutationCount)
+            XCTAssertEqual(grants(), [cosActorId])
             let saved = try await sync.cachedChief(life.boundary)
             if failure == "preference" {
                 XCTAssertEqual(saved.pending?.value, "")
             } else {
                 XCTAssertEqual(saved.bindingIntent?.value, "")
-                _ = try await sync.personalChief(life.boundary, readOnly: true)
                 XCTAssertEqual(grants(), [cosActorId])
             }
             if failure == "superseded" {
                 preferences.version += 1 // Same empty value, newer revision from another device.
-                do { _ = try await settings(); XCTFail("Stale intent") } catch AttentionPreferenceError.changedElsewhere {}
+                await model.retry()
+                let conflict = await model.personalError
+                XCTAssertNotNil(conflict)
             }
-            let retried = try await settings()
+            await model.retry()
+            let retried = await model.preference
+            let retryError = await model.personalError
+            XCTAssertNil(retryError)
             XCTAssertNil(retried.pending)
             XCTAssertNil(retried.bindingIntent)
             XCTAssertEqual(grants(), failure == "superseded" ? [cosActorId] : [])

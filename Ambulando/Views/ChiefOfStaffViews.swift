@@ -17,22 +17,22 @@ struct PersonalChiefSection: View {
     @State private var members = LiveQuery<[MemberRecord]>(initial: [])
     @State private var proposed: MemberRecord?
 
-    private func save(_ value: String, _ cos: ChiefOfStaffModel) async {
-        await cos.refreshPersonal(choice: value)
+    private func save(_ value: String, _ cos: PersonalChiefSettingsModel) async {
+        await cos.save(value)
         guard cos.personalError == nil, let target = model.personalInboxTarget(workspaceId: workspace.id) else { return }
         _ = try? await model.syncPersonalInbox(target)
     }
 
     var body: some View {
         Section {
-            if let cos = model.chiefOfStaffModel(for: workspace) {
-                Text(cos.assignedDisplayName ?? (cos.updatingPersonal ? "Checking selection…" : "No Chief of Staff selected"))
+            if let cos = model.chiefOfStaffModel(for: workspace)?.settings {
+                Text(cos.personal.displayName ?? (cos.updatingPersonal ? "Checking selection…" : "No Chief of Staff selected"))
                 if let error = cos.personalError {
                     Text(error).foregroundStyle(.secondary)
-                    Button("Retry") { Task { await cos.refreshPersonal() } }
+                    Button("Retry") { Task { await cos.retry() } }
                 }
                 Group {
-                    Menu(cos.assignedAgentNpub == nil ? "Choose Chief of Staff" : "Change Chief of Staff") {
+                    Menu(cos.personal.npub == nil ? "Choose Chief of Staff" : "Change Chief of Staff") {
                         ForEach(members.value.filter { $0.kind == "agent" }) { agent in
                             Button(agent.label + " · " + String(agent.npub.suffix(8))) { proposed = agent }
                         }

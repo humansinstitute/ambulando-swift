@@ -68,36 +68,12 @@ final class ChiefOfStaffModel {
         return nil
     }
 
-    var personalInbox: (() -> PersonalInboxSender?)?
-    var personalSync: WorkspaceSync?
-    private(set) var personal = PersonalInboxChiefOfStaff.none
-    private(set) var preference = AttentionPreferenceState()
-    private(set) var personalError: String?
-    private(set) var updatingPersonal = false
+    var settings: PersonalChiefSettingsModel?
+    var personal: PersonalInboxChiefOfStaff { settings?.personal ?? .none }
     var assignedAgentNpub: String? { personal.npub }
     var assignedDisplayName: String? { personal.displayName }
 
-    func refreshPersonal(choice: String? = nil) async {
-        guard let sync = personalSync, isCurrent(boundary), !updatingPersonal else { return }
-        updatingPersonal = true
-        defer { updatingPersonal = false }
-        personalError = nil
-        let expected = preference.rowVersion
-        if choice != nil { personal = .none }
-        do {
-            let state = try await sync.personalChief(boundary, choice: choice, expected: expected, settingsInbox: personalInbox?())
-            if state.awaitingInboxUpdate { throw AttentionPreferenceError.pending }
-            let resolved = try await sync.resolvedChief(boundary, state: state)
-            guard isCurrent(boundary) else { return }
-            preference = state
-            personal = resolved
-            if state.value != nil && !resolved.reconcile { personalError = "Agent unavailable. Choose another agent or remove the selection." }
-        } catch {
-            personal = .none
-            personalError = error.localizedDescription
-            preference = (try? await sync.cachedChief(boundary)) ?? .init()
-        }
-    }
+    func refreshPersonal() async { await settings?.refresh() }
 
     var viewerCanAccessCohort: Bool {
         guard let agent = currentAssignment?.assignedNpub else { return false }
@@ -180,7 +156,7 @@ final class ChiefOfStaffModel {
     }
 
     func clearDerivedState() {
-        personal = .none
+        settings?.reset()
         assignmentState = .idle
         loader.reset()
         lastAssignmentCheck = nil
@@ -401,10 +377,11 @@ extension AppModel {
         let model = ChiefOfStaffModel(boundary: boundary, service: service) { [weak self] b in
             self?.isUnlocked == true && self?.selectedWorkspaceBoundary == b
         }
-        model.personalSync = sync
-        model.personalInbox = { [weak self] in
+        model.settings = PersonalChiefSettingsModel(sync: sync, boundary: boundary, inbox: { [weak self] in
             self?.workspaceEntries.first { $0.boundary == boundary }?.runtime?.personalInbox
-        }
+        }, isCurrent: { [weak self] in
+            self?.isUnlocked == true && self?.selectedWorkspaceBoundary == boundary
+        })
         chiefOfStaffModels[boundary.id] = model
         return model
     }
