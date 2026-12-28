@@ -1340,10 +1340,8 @@ final class CorePersonalInboxEngineTests: XCTestCase {
         catch let error as PersonalInboxValidationError { XCTAssertEqual(error.code, "inbox_channel_unexpected_grants") }
     }
 
-    /// Pete's report through the real sender and the real Settings assignment cache: Chief of Staff assigned in Settings, no Inbox
-    /// binding, then a legacy conflicting binding. The Inbox derives the one assignment, provisions/reconciles from it, needs no
-    /// Inbox selection, and keeps every capture. Connect is runtime-only and never reselects the agent.
-    func testSettingsAssignmentDrivesTheRealSenderProvisioningReconcileAndRuntimeWithoutAnyInboxSelection() async throws {
+    /// Only Settings can change the binding, even when the locally selected agent is valid.
+    func testSenderPreservesNewerBindingAndOnlyExplicitSettingsCanClear() async throws {
         let server = try makeServer()
         let identity = try await makeIdentity()
         let life = try makeLifecycleRuntime(server: server, directory: temporaryDirectory(), identity: identity)
@@ -1370,8 +1368,9 @@ final class CorePersonalInboxEngineTests: XCTestCase {
         XCTAssertNotNil(first, "provisioned unassigned: \(String(describing: firstReport.error))")
         XCTAssertNil(first?.assignedCosNpub)
 
-        // Settings assigns Rick: the Inbox shows Rick without any Inbox action, and the next pass reconciles the binding.
-        _ = try await sync.personalChief(life.boundary, choice: cosNpub, expected: 0)
+        // Explicit Settings assignment updates both the preference and the binding.
+        let picked = try await sync.personalChief(life.boundary, choice: cosNpub, expected: 0)
+        try await sender.applyChoice(picked)
         cos = try await derived()
         XCTAssertEqual(cos.npub, cosNpub)
         XCTAssertEqual(cos.displayName, "Rick")
@@ -1383,15 +1382,21 @@ final class CorePersonalInboxEngineTests: XCTestCase {
         let ids = try await activeIds()
         XCTAssertEqual(ids, [capture.captureId])
 
-        // A legacy conflicting binding (another agent, chosen inside the Inbox) loses to the Settings assignment.
-        _ = try await sender.inbox.assignChiefOfStaff(agentNpub: cos2Npub, displayName: "Nova", runtimeKind: "cloud")
-        let legacy = try await binding()
-        XCTAssertEqual(legacy?.assignedCosNpub, cos2Npub)
-        _ = try await sender.run()
-        let afterLegacy = try await binding()
-        XCTAssertEqual(afterLegacy?.assignedCosNpub, cosNpub)
-        XCTAssertNil(afterLegacy?.runtimeKind, "another agent's runtime must not carry over")
-        XCTAssertGreaterThan(afterLegacy?.assignmentRevision ?? 0, reconciled?.assignmentRevision ?? 0)
+        // Another device has bound Nova while Rick remains a valid directory member.
+        let newer = try await sender.inbox.assignChiefOfStaff(agentNpub: cos2Npub, displayName: "Nova", runtimeKind: "cloud")
+        let queued = try await enqueueCapture("Hold for verification", at: "2026-12-01T08:01:00Z", in: life)
+        for value in [cosNpub, nil] {
+            preferences.value = value
+            preferences.version = value == nil ? 0 : 1
+            let held = try await sender.run()
+            XCTAssertEqual(held.flushed, 0)
+            XCTAssertEqual(held.remaining, 1)
+            let preserved = try await binding()
+            XCTAssertEqual(preserved?.assignedCosNpub, cos2Npub)
+            XCTAssertEqual(preserved?.assignmentRevision, newer.assignmentRevision)
+        }
+        let restored = try await sync.personalChief(life.boundary, choice: cosNpub, expected: 0)
+        try await sender.applyChoice(restored)
 
         // Connect after enrolment is runtime-only: Autopilot is recorded for the SAME agent; it never reselects.
         let connected = try await sender.inbox.assignChiefOfStaff(agentNpub: cosNpub, displayName: "Rick", runtimeKind: "autopilot")
@@ -1408,13 +1413,14 @@ final class CorePersonalInboxEngineTests: XCTestCase {
         _ = try await sender.run()
         let unknown = try await binding()
         XCTAssertEqual(unknown?.assignedCosNpub, cosNpub)
-        _ = try await sync.personalChief(life.boundary, choice: "", expected: 1)
+        let clear = try await sync.personalChief(life.boundary, choice: "", expected: 1)
+        try await sender.applyChoice(clear)
         _ = try await sender.run()
         let unassigned = try await binding()
         XCTAssertNil(unassigned?.assignedCosNpub)
 
         let idsAfter = try await activeIds()
-        XCTAssertEqual(idsAfter, [capture.captureId], "captures are never touched")
+        XCTAssertEqual(Set(idsAfter), [capture.captureId, queued.captureId])
     }
 
     func testRetryPreparesAFailedCaptureAgainOnceAndNeverAdvancesStaleConflictingOrPendingCaptures() async throws {

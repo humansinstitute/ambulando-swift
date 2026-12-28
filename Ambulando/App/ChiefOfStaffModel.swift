@@ -68,6 +68,7 @@ final class ChiefOfStaffModel {
         return nil
     }
 
+    var personalInbox: PersonalInboxSender?
     var personalSync: WorkspaceSync?
     private(set) var personal = PersonalInboxChiefOfStaff.none
     private(set) var preference = AttentionPreferenceState()
@@ -89,7 +90,10 @@ final class ChiefOfStaffModel {
             guard isCurrent(boundary) else { return }
             preference = state
             personal = resolved
-            if !resolved.reconcile { personalError = "Agent unavailable. Choose another agent or remove the selection." }
+            if let choice, choice == state.value, state.rowVersion > expected {
+                try await personalInbox?.applyChoice(state)
+            }
+            if state.value != nil && !resolved.reconcile { personalError = "Agent unavailable. Choose another agent or remove the selection." }
         } catch {
             personal = .none
             personalError = error.localizedDescription
@@ -400,6 +404,7 @@ extension AppModel {
             self?.isUnlocked == true && self?.selectedWorkspaceBoundary == b
         }
         model.personalSync = sync
+        model.personalInbox = workspaceEntries.first { $0.boundary == boundary }?.runtime?.personalInbox
         chiefOfStaffModels[boundary.id] = model
         return model
     }

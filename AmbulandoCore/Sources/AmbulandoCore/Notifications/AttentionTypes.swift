@@ -240,13 +240,14 @@ extension WorkspaceSync {
         return try JSONDecoder().decode(AttentionPreferenceState.self, from: Data(text.utf8))
     }
 
-    public func personalChief(_ b: WorkspaceBoundary, choice: String? = nil, expected: Int? = nil) async throws -> AttentionPreferenceState {
+    public func personalChief(_ b: WorkspaceBoundary, choice: String? = nil, expected: Int? = nil, readOnly: Bool = false) async throws -> AttentionPreferenceState {
         guard boundary == nil || boundary == b else { throw CancellationError() }
         let slot = Self.personalChiefKey + ":" + b.id
         try await attentionAccess.perform(slot) { [self] in
             try await identity.requireSigner(npub: b.signerNpub)
             let api = api(origin: try TowerOrigin(b.origin))
             var local = try await cachedChief(b)
+            if readOnly && (choice != nil || local.pending != nil) { throw AttentionPreferenceError.pending }
             if let choice, let expected {
                 guard local.loaded, local.rowVersion == expected, local.pending == nil else { throw AttentionPreferenceError.changedElsewhere }
                 local.pending = .init(value: choice, expectedRowVersion: expected, id: UUID().uuidString.lowercased())
@@ -266,8 +267,19 @@ extension WorkspaceSync {
         return try await cachedChief(b)
     }
 
+    // Outbox verification must never replay a pending Settings mutation.
+    func readChief(_ b: WorkspaceBoundary) async throws -> AttentionPreferenceState {
+        guard boundary == nil || boundary == b else { throw CancellationError() }
+        try await identity.requireSigner(npub: b.signerNpub)
+        guard try await cachedChief(b).pending == nil else { throw AttentionPreferenceError.pending }
+        let live = try await api(origin: TowerOrigin(b.origin)).attentionPreference(
+            workspaceId: b.workspaceId, appNpub: b.appNpub, key: Self.personalChiefKey)
+        try await identity.requireReader(npub: b.signerNpub)
+        return live
+    }
+
     public func resolvedChief(_ b: WorkspaceBoundary, state: AttentionPreferenceState, binding: PersonalInboxBinding? = nil) async throws -> PersonalInboxChiefOfStaff {
-        guard state.loaded, state.pending == nil else { return .none }
+        guard state.loaded, state.pending == nil, state.rowVersion > 0, state.value != nil else { return .none }
         guard let value = state.value, !value.isEmpty else {
             return .init(npub: nil, displayName: nil, runtimeKind: nil, reconcile: true)
         }

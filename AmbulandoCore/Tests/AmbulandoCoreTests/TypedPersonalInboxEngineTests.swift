@@ -24,6 +24,46 @@ final class TypedPersonalInboxEngineTests: XCTestCase {
         XCTAssertTrue(h.tower.profileHeaders.allSatisfy { $0 == "3" }, "every Inbox table request names the approved profile")
     }
 
+    func testVerifiedDrainRechecksBeforeEachQueuedCapture() async throws {
+        actor Check {
+            var calls = 0
+            func verify() throws {
+                calls += 1
+                if calls == 2 { throw AttentionPreferenceError.changedElsewhere }
+            }
+        }
+        let h = try await TypedHarness()
+        try await h.provision()
+        try await h.queueCapture("first")
+        try await h.queueCapture("second")
+        let check = Check()
+        do {
+            _ = try await h.engine.drainOutbox(assignedCosNpub: rick.npub, verify: { try await check.verify() })
+            XCTFail("A changed preference must stop this batch")
+        } catch AttentionPreferenceError.changedElsewhere {}
+        XCTAssertEqual(h.chat.sent.count, 1)
+        let recovered = try await h.engine.drainOutbox(assignedCosNpub: rick.npub, verify: {})
+        XCTAssertEqual(recovered.flushedCount, 1)
+        XCTAssertEqual(h.chat.sent.count, 2)
+    }
+
+    func testVerifiedDrainHoldsMismatchedAndMissingChoicesWithoutChangingGrants() async throws {
+        let h = try await TypedHarness()
+        try await h.provision()
+        try await h.queueCapture("held")
+        let grants = h.port.grantsFor(h.channelId)
+        for choice in [bob.npub, nil] {
+            do {
+                _ = try await h.engine.drainOutbox(assignedCosNpub: choice, verify: {})
+                XCTFail("Expected a binding mismatch")
+            } catch is PersonalInboxValidationError {}
+            XCTAssertEqual(h.port.grantsFor(h.channelId), grants)
+            XCTAssertTrue(h.chat.sent.isEmpty)
+        }
+        let recovered = try await h.engine.drainOutbox(assignedCosNpub: rick.npub, verify: {})
+        XCTAssertEqual(recovered.flushedCount, 1)
+    }
+
     func testAQueuedCaptureIsSentOnceAndRecordedEvenWhenTheReplyToTheRowIsLost() async throws {
         let h = try await TypedHarness(); try await h.provision(); try await h.queueCapture("op-1")
         h.tower.loseAfterMutation = "inbox-capture"

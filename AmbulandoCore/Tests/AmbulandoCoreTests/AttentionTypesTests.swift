@@ -72,15 +72,29 @@ final class AttentionTypesTests: XCTestCase {
         let sync = WorkspaceSync(store: h.store, engine: h.engine, identity: h.identity, transport: StubTransport(fake.handle))
         let boundary = try WorkspaceBoundary(connection: h.connection, workspace: h.workspace)
         let npub = try XCTUnwrap(NostrKeys.npub(publicKeyHex: String(repeating: "11", count: 32)))
+        let otherAccount = ConnectionRecord(origin: try TowerOrigin(boundary.origin), signerNpub: npub, towerNpub: nil)
+        let foreign = try WorkspaceBoundary(connection: otherAccount, workspace: h.workspace)
+        do {
+            _ = try await sync.readChief(foreign)
+            XCTFail("A different signer cannot authorize delivery")
+        } catch {}
         let initial = try await sync.personalChief(boundary)
         let empty = try await sync.resolvedChief(boundary, state: initial)
-        XCTAssertTrue(empty.reconcile)
+        XCTAssertFalse(empty.reconcile)
         XCTAssertNil(empty.npub)
         do { _ = try await sync.personalChief(boundary, choice: npub, expected: 0); XCTFail("lost response") } catch {}
         let pending = try await sync.cachedChief(boundary)
         XCTAssertNotNil(pending.pending)
+        let before = fake.mutations.count
+        do {
+            _ = try await sync.personalChief(boundary, readOnly: true)
+            XCTFail("A sender must never replay a pending choice")
+        } catch AttentionPreferenceError.pending {}
+        XCTAssertEqual(fake.mutations.count, before)
         let saved = try await sync.personalChief(boundary)
         XCTAssertEqual(saved.value, npub)
+        let foreignCache = try await sync.cachedChief(foreign)
+        XCTAssertFalse(foreignCache.loaded)
         XCTAssertEqual(fake.mutations.first, fake.mutations.last)
         let member = MemberRecord(workspaceId: h.workspace.id, actorId: UUID().uuidString.lowercased(), npub: npub, kind: "agent", displayName: "Alex")
         try await h.store.writer.replaceMembers(workspaceId: h.workspace.id, [member])
@@ -92,6 +106,9 @@ final class AttentionTypesTests: XCTestCase {
         XCTAssertNil(revoked.npub)
         let cleared = try await sync.personalChief(boundary, choice: "", expected: saved.rowVersion)
         XCTAssertEqual(cleared.value, "")
+        let clear = try await sync.resolvedChief(boundary, state: cleared)
+        XCTAssertTrue(clear.reconcile)
+        XCTAssertNil(clear.npub)
         let other = try WorkspaceRecord(raw: rawJSON(Fixtures.workspace("22222222-2222-4222-8222-222222222222", label: "Other")))
         let isolated = try await sync.cachedChief(WorkspaceBoundary(connection: h.connection, workspace: other))
         XCTAssertFalse(isolated.loaded)

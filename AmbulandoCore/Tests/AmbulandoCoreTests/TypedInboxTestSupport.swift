@@ -263,6 +263,7 @@ final class TypedTowerFake: HTTPTransport, @unchecked Sendable {
     private func handle(_ request: URLRequest) throws -> (Int, Data) {
         if offline { throw URLError(.notConnectedToInternet) }
         let path = request.url!.path
+        if path.hasSuffix("/sync-encryption") { return Self.json(200, ["enabled": .bool(false)]) }
         guard let marker = path.range(of: "/apps/\(TypedWorld.app)/") else { XCTFail("unexpected path \(path)"); return Self.json(500, [:]) }
         let relative = String(path[marker.upperBound...])
         profileHeaders.append(request.value(forHTTPHeaderField: AppDataTransport.profileHeader) ?? "")

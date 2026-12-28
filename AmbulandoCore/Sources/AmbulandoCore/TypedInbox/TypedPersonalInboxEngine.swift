@@ -183,10 +183,9 @@ public final class TypedPersonalInboxEngine: PersonalInboxEngine, @unchecked Sen
 
     /// The capture is a typed chat message in the Inbox channel, then its `capture_items` row; both are idempotent by the operation id.
     /// A capture sent before a Chief of Staff is assigned keeps its exact body: a later assignment writes nothing.
-    func submitCapture(rawText: String, operationId: String, capturedAt: String) async throws {
+    private func submitCapture(rawText: String, operationId: String, capturedAt: String, binding: PersonalInboxBinding?) async throws {
         let tables = try await requireTables()
         let channelId = try await verifiedChannel()
-        let binding = try await store.reader.personalInboxBinding(try keys)
         let (body, mentions) = PersonalInboxProtocol.buildCaptureMessagePayload(rawText: rawText, cosNpub: binding?.assignedCosNpub, cosDisplayName: binding?.assignedCosDisplayName)
         guard !body.isEmpty else { throw PersonalInboxValidationError("empty_capture_body") }
         let signature = try await sign(body: body, channelId: channelId, threadId: nil)
@@ -472,9 +471,8 @@ public final class TypedPersonalInboxEngine: PersonalInboxEngine, @unchecked Sen
                           provisionIfMissing: Bool = false, reconcileUnassigned: Bool = false) async throws -> PersonalInboxSyncResult {
         // Not approved here yet: nothing to read, nothing to write, and nothing queued is touched.
         guard let tables = await approvedTables() else { return PersonalInboxSyncResult(binding: try await store.reader.personalInboxBinding(try keys), captureCount: 0, proposalCount: 0) }
-        let known = try await store.reader.state(channelStateKey())
         let channelId: String
-        if provisionIfMissing || known != nil {
+        if provisionIfMissing || assignedCosNpub != nil || reconcileUnassigned {
             try await ensureProvisioned(assignedCosNpub: assignedCosNpub, assignedCosDisplayName: assignedCosDisplayName,
                                         runtimeKind: runtimeKind, reconcileUnassigned: reconcileUnassigned)
             guard let verified = await state.realChannelId else { throw PersonalInboxValidationError("inbox_channel_unverified") }
@@ -520,15 +518,15 @@ public final class TypedPersonalInboxEngine: PersonalInboxEngine, @unchecked Sen
 
     @discardableResult
     public func drainOutbox(assignedCosNpub: String? = nil, assignedCosDisplayName: String? = nil, runtimeKind: String? = nil,
-                            includeFailed: Bool = false, onlyCaptureItemId: String? = nil) async throws -> PersonalInboxDrainResult {
+                            includeFailed: Bool = false, onlyCaptureItemId: String? = nil, verify: (@Sendable () async throws -> Void)? = nil) async throws -> PersonalInboxDrainResult {
         await gate.enter()
         do {
-            let result = try await drainLocked(assignedCosNpub, assignedCosDisplayName, runtimeKind, includeFailed, onlyCaptureItemId)
+            let result = try await drainLocked(assignedCosNpub, assignedCosDisplayName, runtimeKind, includeFailed, onlyCaptureItemId, verify)
             await gate.leave(); return result
         } catch { await gate.leave(); throw error }
     }
 
-    private func drainLocked(_ cosNpub: String?, _ cosName: String?, _ runtime: String?, _ includeFailed: Bool, _ only: String?) async throws -> PersonalInboxDrainResult {
+    private func drainLocked(_ cosNpub: String?, _ cosName: String?, _ runtime: String?, _ includeFailed: Bool, _ only: String?, _ verify: (@Sendable () async throws -> Void)?) async throws -> PersonalInboxDrainResult {
         let workspaceId = boundary.workspaceId
         try await store.writer.resetInterruptedPersonalInboxOutbox()
         let pending = try await store.reader.retryablePersonalInboxOutbox(workspaceId: workspaceId, includeFailed: includeFailed, captureItemId: only)
@@ -537,15 +535,31 @@ public final class TypedPersonalInboxEngine: PersonalInboxEngine, @unchecked Sen
         guard await approvedTables() != nil else { return PersonalInboxDrainResult(flushedCount: 0, remainingCount: pending.count, lastError: nil) }
         var flushed = 0
         var lastError: String?
-        try await ensureProvisioned(assignedCosNpub: cosNpub, assignedCosDisplayName: cosName, runtimeKind: runtime, reconcileUnassigned: false)
+        if verify == nil {
+            try await ensureProvisioned(assignedCosNpub: cosNpub, assignedCosDisplayName: cosName, runtimeKind: runtime, reconcileUnassigned: false)
+        }
         for item in pending {
+            let captureBinding: PersonalInboxBinding?
+            if let verify {
+                try await requireBoundary()
+                let tables = try await requireTables()
+                let channel = try await verifiedChannel()
+                let binding = try await liveBinding(tables: tables, channelId: channel)
+                guard binding.assignedCosNpub == cosNpub else {
+                    throw PersonalInboxValidationError("personal_chief_changed")
+                }
+                captureBinding = binding
+                try await verify()
+            } else {
+                captureBinding = try await store.reader.personalInboxBinding(try keys)
+            }
             try await store.writer.updatePersonalInboxOutboxState(workspaceId: workspaceId, operationId: item.operationId, state: "submitting")
             do {
                 switch item.kind {
                 case "capture":
                     guard let payload = try? CoreJSON.parse(Data(item.payloadJson.utf8)), let raw = payload["raw_text"]?.text,
                           !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw PersonalInboxValidationError("invalid_outbox_capture_payload") }
-                    try await submitCapture(rawText: raw, operationId: item.operationId, capturedAt: payload["captured_at"]?.text ?? item.createdAt)
+                    try await submitCapture(rawText: raw, operationId: item.operationId, capturedAt: payload["captured_at"]?.text ?? item.createdAt, binding: captureBinding)
                     flushed += 1
                 case "selection":
                     guard let envelope = PersonalInboxProtocol.decodeSelectionOutboxPayload(item.payloadJson) else { throw PersonalInboxValidationError("invalid_outbox_selection_payload") }
@@ -599,6 +613,6 @@ public final class TypedPersonalInboxEngine: PersonalInboxEngine, @unchecked Sen
 
     /// Refreshes server truth after an operation was settled elsewhere. A failed refresh is not fatal; the next pass reads again.
     private func reconcile(_ cosNpub: String?, _ cosName: String?, _ runtime: String?) async {
-        _ = try? await syncInbox(assignedCosNpub: cosNpub, assignedCosDisplayName: cosName, runtimeKind: runtime, provisionIfMissing: false, reconcileUnassigned: false)
+        _ = try? await syncInbox(assignedCosNpub: nil, assignedCosDisplayName: nil, runtimeKind: nil, provisionIfMissing: false, reconcileUnassigned: false)
     }
 }

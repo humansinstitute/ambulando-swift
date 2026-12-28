@@ -22,6 +22,18 @@ public struct PersonalInboxSender: Sendable {
     }
 
 
+    /// Called only for a versioned Settings choice, never from a refresh or drain.
+    public func applyChoice(_ state: AttentionPreferenceState) async throws {
+        guard let personalSync, writeActivity.isEnabled else { throw CancellationError() }
+        try await inbox.requireBoundary()
+        let cos = try await personalSync.resolvedChief(boundary, state: state)
+        let live = try await personalSync.readChief(boundary)
+        guard cos.reconcile, live.value == state.value, live.rowVersion == state.rowVersion else {
+            throw PersonalInboxValidationError("personal_chief_changed")
+        }
+        _ = try await inbox.assignChiefOfStaff(agentNpub: cos.npub, displayName: cos.displayName, runtimeKind: nil)
+    }
+
     public func derivedChiefOfStaff(binding: PersonalInboxBinding?) async -> PersonalInboxChiefOfStaff {
         guard let personalSync, let state = try? await personalSync.cachedChief(boundary) else { return .none }
         return (try? await personalSync.resolvedChief(boundary, state: state, binding: binding)) ?? .none
@@ -92,18 +104,29 @@ public struct PersonalInboxSender: Sendable {
         let pending = try await reader.retryablePersonalInboxOutbox(workspaceId: workspaceId, includeFailed: includeFailed,
                                                                     captureItemId: onlyCaptureItemId)
         let binding = try await reader.personalInboxBinding(try inbox.keys)
-        if let personalSync { _ = try await personalSync.personalChief(boundary) }
-        let cos = await derivedChiefOfStaff(binding: binding)
-        guard cos.reconcile || personalSync == nil else { throw PersonalInboxValidationError("personal_chief_unavailable") }
-        if personalSync != nil, !pending.isEmpty {
-            let verified = try await inbox.ensureProvisioned(assignedCosNpub: cos.npub, assignedCosDisplayName: cos.displayName,
-                                                            runtimeKind: cos.runtimeKind, reconcileUnassigned: true)
-            guard verified.assignedCosNpub == cos.npub else { throw PersonalInboxValidationError("personal_chief_changed") }
-        }
+        let snapshot = try await personalSync?.personalChief(boundary, readOnly: true)
+        let cos: PersonalInboxChiefOfStaff
+        if let personalSync, let snapshot {
+            cos = try await personalSync.resolvedChief(boundary, state: snapshot, binding: binding)
+            guard snapshot.value == nil || cos.reconcile else { throw PersonalInboxValidationError("personal_chief_unavailable") }
+            // Explicit first open can create a private Inbox, never select or remove an agent.
+            if provisionIfMissing, binding == nil, cos.npub == nil {
+                _ = try await inbox.ensureProvisioned(assignedCosNpub: nil, assignedCosDisplayName: nil,
+                                                      runtimeKind: nil, reconcileUnassigned: false)
+            }
+        } else { cos = .none }
+        let verify: (@Sendable () async throws -> Void)?
+        if let personalSync, let snapshot {
+            verify = {
+                let live = try await personalSync.readChief(boundary)
+                guard live.rowVersion == snapshot.rowVersion, live.value == snapshot.value,
+                      writeActivity.isEnabled else { throw PersonalInboxValidationError("personal_chief_changed") }
+            }
+        } else { verify = nil }
         if !pending.isEmpty {
             do {
                 let drained = try await inbox.drainOutbox(assignedCosNpub: cos.npub, assignedCosDisplayName: cos.displayName,
-                                                          runtimeKind: cos.runtimeKind, includeFailed: includeFailed, onlyCaptureItemId: onlyCaptureItemId)
+                                                          runtimeKind: cos.runtimeKind, includeFailed: includeFailed, onlyCaptureItemId: onlyCaptureItemId, verify: verify)
                 report.flushed = drained.flushedCount
                 report.remaining = drained.remainingCount
                 report.drainError = drained.lastError
@@ -116,8 +139,8 @@ public struct PersonalInboxSender: Sendable {
         let hydrated = await progress.hydrated
         if hydrate || provisionIfMissing || report.flushed > 0 || !hydrated {
             do {
-                _ = try await inbox.syncInbox(assignedCosNpub: cos.npub, assignedCosDisplayName: cos.displayName, runtimeKind: cos.runtimeKind,
-                                              provisionIfMissing: provisionIfMissing, reconcileUnassigned: cos.reconcile && !cos.isAssigned)
+                _ = try await inbox.syncInbox(assignedCosNpub: nil, assignedCosDisplayName: nil, runtimeKind: nil,
+                                              provisionIfMissing: personalSync == nil && provisionIfMissing, reconcileUnassigned: false)
                 await progress.markHydrated()
             } catch {
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }

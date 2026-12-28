@@ -34,7 +34,7 @@ public protocol PersonalInboxEngine: Sendable {
     @discardableResult
     func syncInbox(assignedCosNpub: String?, assignedCosDisplayName: String?, runtimeKind: String?, provisionIfMissing: Bool, reconcileUnassigned: Bool) async throws -> PersonalInboxSyncResult
     @discardableResult
-    func drainOutbox(assignedCosNpub: String?, assignedCosDisplayName: String?, runtimeKind: String?, includeFailed: Bool, onlyCaptureItemId: String?) async throws -> PersonalInboxDrainResult
+    func drainOutbox(assignedCosNpub: String?, assignedCosDisplayName: String?, runtimeKind: String?, includeFailed: Bool, onlyCaptureItemId: String?, verify: (@Sendable () async throws -> Void)?) async throws -> PersonalInboxDrainResult
 }
 
 extension CorePersonalInboxEngine: PersonalInboxEngine {

@@ -354,8 +354,13 @@ public struct CorePersonalInboxEngine: Sendable {
         attachments: [CoreJSON] = [],
         capturedAt: String? = nil
     ) async throws -> CoreJSON {
+        try await submitCapture(rawText: rawText, operationId: operationId, attachments: attachments,
+                                capturedAt: capturedAt, binding: store.reader.personalInboxBinding(try keys))
+    }
+
+    private func submitCapture(rawText: String, operationId: String, attachments: [CoreJSON],
+                               capturedAt: String?, binding: PersonalInboxBinding?) async throws -> CoreJSON {
         let channelId = try CoreCanonicalIds.personalInboxChannel(workspace: boundary.workspaceId, app: boundary.appNpub, ownerNpub: boundary.signerNpub)
-        let binding = try await store.reader.personalInboxBinding(try keys)
         let (body, mentions) = PersonalInboxProtocol.buildCaptureMessagePayload(
             rawText: rawText,
             cosNpub: binding?.assignedCosNpub,
@@ -1075,7 +1080,7 @@ public struct CorePersonalInboxEngine: Sendable {
         let bindingId = try CoreCanonicalIds.personalInboxBinding(workspace: boundary.workspaceId, app: boundary.appNpub, ownerNpub: boundary.signerNpub)
 
         let liveBinding: PersonalInboxBinding?
-        if provisionIfMissing {
+        if provisionIfMissing || assignedCosNpub != nil || reconcileUnassigned {
             liveBinding = try await ensureProvisioned(
                 assignedCosNpub: assignedCosNpub,
                 assignedCosDisplayName: assignedCosDisplayName,
@@ -1083,12 +1088,9 @@ public struct CorePersonalInboxEngine: Sendable {
                 reconcileUnassigned: reconcileUnassigned
             )
         } else if let existing = try await rowOrNullOn404(table: "inbox_bindings", key: bindingId), !existing.deleted {
-            liveBinding = try await ensureProvisioned(
-                assignedCosNpub: assignedCosNpub,
-                assignedCosDisplayName: assignedCosDisplayName,
-                runtimeKind: runtimeKind,
-                reconcileUnassigned: reconcileUnassigned
-            )
+            try await requireOwnInbox(bindingRow: existing.row)
+            try await store.writer.upsertPersonalInboxRow(workspaceId: boundary.workspaceId, table: "inbox_bindings", row: existing.row)
+            liveBinding = try await store.reader.personalInboxBinding(try keys)
         } else {
             liveBinding = nil
         }
@@ -1137,7 +1139,7 @@ public struct CorePersonalInboxEngine: Sendable {
         assignedCosDisplayName: String? = nil,
         runtimeKind: String? = nil,
         includeFailed: Bool = false,
-        onlyCaptureItemId: String? = nil
+        onlyCaptureItemId: String? = nil, verify: (@Sendable () async throws -> Void)? = nil
     ) async throws -> DrainResult {
         try await store.writer.resetInterruptedPersonalInboxOutbox()
         let pending = try await store.reader.retryablePersonalInboxOutbox(
@@ -1149,13 +1151,32 @@ public struct CorePersonalInboxEngine: Sendable {
 
         var flushed = 0
         var lastError: String?
-        _ = try await ensureProvisioned(
-            assignedCosNpub: assignedCosNpub,
-            assignedCosDisplayName: assignedCosDisplayName,
-            runtimeKind: runtimeKind
-        )
-
+        if verify == nil {
+            _ = try await ensureProvisioned(
+                assignedCosNpub: assignedCosNpub,
+                assignedCosDisplayName: assignedCosDisplayName,
+                runtimeKind: runtimeKind
+            )
+        }
         for item in pending {
+            let captureBinding: PersonalInboxBinding?
+            if let verify {
+                try await requireBoundary()
+                guard let row = try await rowOrNullOn404(table: "inbox_bindings", key: keys.bindingId),
+                      !row.deleted, row.row["assigned_cos_npub"]?.text == assignedCosNpub else {
+                    throw PersonalInboxValidationError("personal_chief_changed")
+                }
+                try await requireOwnInbox(bindingRow: row.row)
+                try await store.writer.upsertPersonalInboxRow(workspaceId: boundary.workspaceId, table: "inbox_bindings", row: row.row)
+                guard let binding = try await store.reader.personalInboxBinding(try keys),
+                      binding.assignedCosNpub == assignedCosNpub else {
+                    throw PersonalInboxValidationError("personal_chief_changed")
+                }
+                captureBinding = binding
+                try await verify()
+            } else {
+                captureBinding = try await store.reader.personalInboxBinding(try keys)
+            }
             try await store.writer.updatePersonalInboxOutboxState(workspaceId: boundary.workspaceId, operationId: item.operationId, state: "submitting")
             let intentId = item.kind == "capture" ? "inbox-capture:\(item.operationId)"
                 : item.kind == "retry" ? "inbox-retry:\(item.operationId)" : "inbox-select:\(item.operationId)"
@@ -1174,7 +1195,7 @@ public struct CorePersonalInboxEngine: Sendable {
                     }
                     let capturedAt = payload["captured_at"]?.text ?? item.createdAt
                     let attachments = payload["attachments"]?.values ?? []
-                    _ = try await submitCapture(rawText: rawText, operationId: item.operationId, attachments: attachments, capturedAt: capturedAt)
+                    _ = try await submitCapture(rawText: rawText, operationId: item.operationId, attachments: attachments, capturedAt: capturedAt, binding: captureBinding)
                     flushed += 1
 
                 case "selection":
@@ -1267,7 +1288,7 @@ public struct CorePersonalInboxEngine: Sendable {
     /// Refreshes server truth after an operation was settled elsewhere. A failed refresh is not fatal (the sender reads
     /// the Inbox again on its next pass); cancellation always propagates.
     private func reconcileAfterSettled(assignedCosNpub: String?, assignedCosDisplayName: String?, runtimeKind: String?) async throws {
-        do { _ = try await syncInbox(assignedCosNpub: assignedCosNpub, assignedCosDisplayName: assignedCosDisplayName, runtimeKind: runtimeKind) }
+        do { _ = try await syncInbox() }
         catch { if error is CancellationError || Task.isCancelled { throw CancellationError() } }
     }
 
