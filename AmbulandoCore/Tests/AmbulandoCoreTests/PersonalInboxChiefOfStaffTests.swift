@@ -26,57 +26,6 @@ import Testing
             updatedByActorId: ownerActorId, updatedByNpub: ownerNpub, updatedAt: "2026-11-28T00:34:59.188Z")
     }
 
-    private func binding(_ cos: String?, name: String? = nil, runtime: String? = nil) -> PersonalInboxBinding {
-        PersonalInboxBinding(id: "b1", workspaceId: wsA, channelId: "c1", ownerActorId: "a-owner", ownerNpub: ownerNpub, inboxScopeId: "s1",
-                             assignedCosActorId: cos.map { _ in "a-cos" }, assignedCosNpub: cos, assignedCosDisplayName: name,
-                             assignmentRevision: cos == nil ? 0 : 1, runtimeKind: runtime, skillVersion: personalInboxSkillVersion,
-                             contractVersion: 1, provisioningState: cos == nil ? "unassigned" : "active", rowVersion: 1)
-    }
-
-    // Pete's report: Settings shows Rick assigned; the Inbox had no binding at all and asked to assign.
-    @Test func preexistingSettingsAssignmentAppearsInInboxWithoutBindingOrSelection() {
-        let cos = PersonalInboxChiefOfStaff.derive(workspaceId: wsA, assignment: assignment(), binding: nil)
-        #expect(cos.isAssigned && cos.npub == rick && cos.displayName == "Rick")
-        #expect(cos.reconcile && cos.fromWorkspaceAssignment)
-        #expect(cos.runtimeKind == nil) // a connection problem, never another assignment
-    }
-
-    @Test func autopilotBindingDerivesAutopilotAndNoRuntimeIsEverInvented() {
-        #expect(PersonalInboxChiefOfStaff.derive(workspaceId: wsA, assignment: assignment(autopilot: true), binding: nil).runtimeKind == "autopilot")
-        #expect(PersonalInboxChiefOfStaff.derive(workspaceId: wsA, assignment: assignment(), binding: nil).runtimeKind == nil)
-        #expect(PersonalInboxChiefOfStaff.derive(workspaceId: wsA, assignment: assignment(), binding: binding(rick, name: "Rick", runtime: "cloud")).runtimeKind == "cloud")
-    }
-
-    @Test func legacyConflictingBindingIsReconciledToTheWorkspaceAssignment() {
-        let cos = PersonalInboxChiefOfStaff.derive(workspaceId: wsA, assignment: assignment(), binding: binding(brick, name: "Brick", runtime: "cloud"))
-        #expect(cos.npub == rick && cos.displayName == "Rick" && cos.reconcile)
-        #expect(cos.runtimeKind == nil) // another agent's runtime never carries over
-    }
-
-    @Test func unknownAssignmentLeavesExistingInboxStateAloneAndNeverUnassigns() {
-        let cos = PersonalInboxChiefOfStaff.derive(workspaceId: wsA, assignment: nil, binding: binding(rick, name: "Rick", runtime: "autopilot"))
-        #expect(cos.npub == rick && cos.runtimeKind == "autopilot")
-        #expect(!cos.reconcile && !cos.fromWorkspaceAssignment)
-        #expect(!PersonalInboxChiefOfStaff.derive(workspaceId: wsA, assignment: nil, binding: nil).isAssigned)
-    }
-
-    @Test func anotherWorkspacesAssignmentIsIgnored() {
-        let cos = PersonalInboxChiefOfStaff.derive(workspaceId: wsA, assignment: assignment(ws: wsB, agent: brick, name: "Brick"),
-                                                   binding: binding(rick, name: "Rick", runtime: "autopilot"))
-        #expect(cos.npub == rick && !cos.fromWorkspaceAssignment && !cos.reconcile)
-    }
-
-    @Test func explicitUnassignmentInSettingsUnassignsTheInbox() {
-        let cos = PersonalInboxChiefOfStaff.derive(workspaceId: wsA, assignment: assignment(unassigned: true), binding: binding(rick, name: "Rick", runtime: "autopilot"))
-        #expect(!cos.isAssigned && cos.reconcile)
-    }
-
-    @Test func reassignmentSwitchesToTheNewAgentAndDropsTheOldRuntime() {
-        let after = PersonalInboxChiefOfStaff.derive(workspaceId: wsA, assignment: assignment(agent: brick, name: "Brick", rev: 3),
-                                                     binding: binding(rick, name: "Rick", runtime: "autopilot"))
-        #expect(after.npub == brick && after.displayName == "Brick" && after.runtimeKind == nil && after.reconcile)
-    }
-
     @Test func enrolledAgentsAreReadFromTheInboxChannelRosterOnly() throws {
         func agent(channel: String, npub: String, verified: Bool = true, archived: Bool = false) throws -> WorkspaceAgentRecord {
             var raw: [String: Any] = ["id": UUID().uuidString.lowercased(), "workspace_id": wsA, "container_id": channel, "agent_npub": npub,
@@ -102,7 +51,7 @@ import Testing
         await service.saveCachedAssignment(CachedChiefOfStaffAssignment(assignment: assignment(app: boundary.appNpub)))
 
         let read = ChiefOfStaffService.cachedAssignmentReader(store: store, identity: identity, boundary: boundary, ownerNpub: ownerNpub)
-        #expect(PersonalInboxChiefOfStaff.derive(workspaceId: wsA, assignment: await read(), binding: nil).npub == rick)
+        #expect((await read())?.assignedNpub == rick)
 
         // Another workspace boundary never reads it.
         let other = try WorkspaceRecord(raw: rawJSON(Fixtures.workspace(wsB, label: "Other")))
@@ -112,12 +61,11 @@ import Testing
 
         // Locked identity: unknown, so existing Inbox state is kept rather than unassigned.
         await identity.lock()
-        let locked = PersonalInboxChiefOfStaff.derive(workspaceId: wsA, assignment: await read(), binding: binding(rick, name: "Rick", runtime: "autopilot"))
-        #expect(locked.npub == rick && !locked.reconcile)
+        #expect(await read() == nil)
         _ = try await identity.unlock(pin: TestKeys.pin)
 
         // Reassignment rewrites the cache; the next derivation follows it.
         await service.saveCachedAssignment(CachedChiefOfStaffAssignment(assignment: assignment(agent: brick, name: "Brick", rev: 3, app: boundary.appNpub)))
-        #expect(PersonalInboxChiefOfStaff.derive(workspaceId: wsA, assignment: await read(), binding: nil).npub == brick)
+        #expect((await read())?.assignedNpub == brick)
     }
 }

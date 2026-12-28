@@ -96,9 +96,9 @@ public struct AttentionPreferenceState: Codable, Sendable, Equatable {
 }
 
 extension TowerAPI {
-    func attentionPreference(workspaceId: String, appNpub: String, mutation: AttentionPreferenceState.Mutation? = nil) async throws -> AttentionPreferenceState {
+    func attentionPreference(workspaceId: String, appNpub: String, key: String = AttentionTypes.key, mutation: AttentionPreferenceState.Mutation? = nil) async throws -> AttentionPreferenceState {
         guard lowerUUID(workspaceId) != nil else { throw TowerError.unsafePath }
-        let path = "/api/v4/flightdeck-pg/workspaces/\(workspaceId.lowercased())/me/preferences/\(AttentionTypes.key)"
+        let path = "/api/v4/flightdeck-pg/workspaces/\(workspaceId.lowercased())/me/preferences/\(key)"
         let body = try mutation.map { try rawJSON(["value": $0.value, "expected_row_version": $0.expectedRowVersion, "mutation_id": $0.id]) }
         let (status, data) = try await client.exchange(method: mutation == nil ? "GET" : "PUT", path: path, appNpub: appNpub, jsonBody: body)
         let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
@@ -107,7 +107,7 @@ extension TowerAPI {
         var state = AttentionPreferenceState()
         if let row = o["preference"] as? [String: Any] {
             guard let value = row["value"] as? String, let version = flexibleInt(row["row_version"]), version > 0,
-                  row["preference_key"] as? String == AttentionTypes.key,
+                  row["preference_key"] as? String == key,
                   (row["workspace_id"] as? String)?.lowercased() == workspaceId.lowercased() else { throw TowerError.malformed("attention preference") }
             state.value = value; state.rowVersion = version
         } else if !(o["preference"] is NSNull) { throw TowerError.malformed("attention preference") }
@@ -229,5 +229,50 @@ actor AttentionPreferenceAccess {
             try await task.value
             try Task.checkCancellation()
         } onCancel: { task.cancel() }
+    }
+}
+
+extension WorkspaceSync {
+    static let personalChiefKey = "ambulando.chief-of-staff.v1"
+
+    public func cachedChief(_ b: WorkspaceBoundary) async throws -> AttentionPreferenceState {
+        guard let text = try await store.reader.state(Self.personalChiefKey + ":" + b.id) else { return .init() }
+        return try JSONDecoder().decode(AttentionPreferenceState.self, from: Data(text.utf8))
+    }
+
+    public func personalChief(_ b: WorkspaceBoundary, choice: String? = nil, expected: Int? = nil) async throws -> AttentionPreferenceState {
+        guard boundary == nil || boundary == b else { throw CancellationError() }
+        let slot = Self.personalChiefKey + ":" + b.id
+        try await attentionAccess.perform(slot) { [self] in
+            try await identity.requireSigner(npub: b.signerNpub)
+            let api = api(origin: try TowerOrigin(b.origin))
+            var local = try await cachedChief(b)
+            if let choice, let expected {
+                guard local.loaded, local.rowVersion == expected, local.pending == nil else { throw AttentionPreferenceError.changedElsewhere }
+                local.pending = .init(value: choice, expectedRowVersion: expected, id: UUID().uuidString.lowercased())
+                try await store.writer.setState(slot, local.encoded())
+            }
+            var conflict = false
+            if let pending = local.pending {
+                do {
+                    _ = try await api.attentionPreference(workspaceId: b.workspaceId, appNpub: b.appNpub, key: Self.personalChiefKey, mutation: pending)
+                } catch TowerError.http(409, _, _) { conflict = true }
+            }
+            let latest = try await api.attentionPreference(workspaceId: b.workspaceId, appNpub: b.appNpub, key: Self.personalChiefKey)
+            try await identity.requireReader(npub: b.signerNpub)
+            try await store.writer.setState(slot, latest.encoded())
+            if conflict { throw AttentionPreferenceError.changedElsewhere }
+        }
+        return try await cachedChief(b)
+    }
+
+    public func resolvedChief(_ b: WorkspaceBoundary, state: AttentionPreferenceState, binding: PersonalInboxBinding? = nil) async throws -> PersonalInboxChiefOfStaff {
+        guard state.loaded, state.pending == nil else { return .none }
+        guard let value = state.value, !value.isEmpty else {
+            return .init(npub: nil, displayName: nil, runtimeKind: nil, reconcile: true)
+        }
+        let agents = try await store.reader.members(workspaceId: b.workspaceId).filter { $0.kind == "agent" && $0.npub == value }
+        guard agents.count == 1, let agent = agents.first else { return .none }
+        return .init(npub: value, displayName: agent.label, runtimeKind: binding?.assignedCosNpub == value ? binding?.runtimeKind : nil, reconcile: true)
     }
 }

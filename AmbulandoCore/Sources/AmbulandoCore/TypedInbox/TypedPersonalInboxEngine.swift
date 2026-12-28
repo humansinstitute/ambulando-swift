@@ -152,7 +152,7 @@ public final class TypedPersonalInboxEngine: PersonalInboxEngine, @unchecked Sen
                 throw PersonalInboxValidationError("inbox_binding_foreign")
             }
             let revision = int64(existing["assignment_revision"]) ?? 0
-            let desiredRuntime = runtimeKind ?? existing["runtime_kind"]?.text
+            let desiredRuntime = runtimeKind ?? (currentCos == wantedCos ? existing["runtime_kind"]?.text : nil)
             let changed = existing["assigned_cos_npub"]?.text != cos?.npub || (cos != nil && existing["runtime_kind"]?.text != desiredRuntime)
             if changed {
                 var data = bindingData(me: me, scopeId: channel.scopeId, cos: cos, name: assignedCosDisplayName, runtimeKind: desiredRuntime, revision: revision + 1)
@@ -335,6 +335,7 @@ public final class TypedPersonalInboxEngine: PersonalInboxEngine, @unchecked Sen
             case "archive_capture": destChannelId = nil
             case "send_cos_dm_thread":
                 guard let cos = live.assignedCosNpub else { throw http(422, "inbox_cos_unassigned") }
+                guard verifiedOption.preparedMentions.filter({ $0.type == "agent" }).map({ $0.npub }) == [cos] else { throw PersonalInboxValidationError("personal_chief_changed") }
                 destChannelId = try await messages.chiefOfStaffChannel(cosNpub: cos)
             case "send_channel_message":
                 guard let dest = verifiedOption.destinationChannelId else { throw PersonalInboxValidationError("destination_channel_required") }

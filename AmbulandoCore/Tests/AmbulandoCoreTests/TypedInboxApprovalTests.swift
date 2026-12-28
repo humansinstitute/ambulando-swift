@@ -101,6 +101,7 @@ final class TypedInboxApprovalTests: XCTestCase {
         func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
             try lock.withLock {
                 let path = request.url!.path
+                if path.hasSuffix("/sync-encryption") { return try reply(request, 200, ["enabled": .bool(false)]) }
                 let relative = String(path[path.range(of: "/apps/\(TypedWorld.app)/")!.upperBound...])
                 let header = request.value(forHTTPHeaderField: AppDataTransport.profileHeader)
                 calls.append("\(request.httpMethod!) \(relative)" + (header.map { " [\($0)]" } ?? ""))

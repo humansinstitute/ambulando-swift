@@ -29,7 +29,7 @@ struct PersonalInboxView: View {
     @State private var captureOpen = false
     @State private var settingsOpen = false
     @State private var agentSetupOpen = false
-    /// The workspace's one Chief of Staff as derived from Settings (see `PersonalInboxChiefOfStaff.derive`).
+    /// Personal selection from Settings.
     @State private var cos = PersonalInboxChiefOfStaff.none
     @State private var statusNotice: String?
     /// The workspace runtime this screen was opened for; every action writes there, never to a later selection.
@@ -57,7 +57,7 @@ struct PersonalInboxView: View {
     /// Generic workspaces: the Chief of Staff is enrolled in the Inbox channel. Typed workspaces have no per-Inbox enrolment: the agent
     /// already holds its exact channel grant, so it is connected once the Inbox runtime is pinned (from Settings or by Connect).
     private var runtimeConnected: Bool {
-        if isTyped { return cos.isAssigned && (cos.runtimeKind != nil || snap.binding?.runtimeKind != nil) }
+        if isTyped { return cos.isAssigned && cos.runtimeKind != nil }
         return cos.npub.map { snap.enrolledNpubs.contains($0) } ?? false
     }
 
@@ -146,7 +146,7 @@ struct PersonalInboxView: View {
             await refreshInbox(provisionIfMissing: cos.reconcile && cos.isAssigned)
             // The assignment may have changed in Settings (or on another device): refresh it, then follow it.
             let before = cos
-            await model.chiefOfStaffModel(for: workspace)?.refresh()
+            await model.chiefOfStaffModel(for: workspace)?.refreshPersonal()
             await refreshCos()
             if cos != before, cos.reconcile { await refreshInbox(provisionIfMissing: cos.isAssigned) }
         }
@@ -403,7 +403,7 @@ struct PersonalInboxView: View {
             .padding(.bottom, 6)
         } else {
             HStack(spacing: 10) {
-                Text("No Chief of Staff is assigned in this workspace. Captures stay here; the assignment is made once in Settings.")
+                Text("Captures stay here. Choose your Chief of Staff in Settings → Chief of Staff.")
                     .font(.amb(.footnote))
                     .foregroundStyle(Amb.mutedForeground)
                     .frame(maxWidth: .infinity, alignment: .leading)

@@ -1348,18 +1348,16 @@ final class CorePersonalInboxEngineTests: XCTestCase {
         let identity = try await makeIdentity()
         let life = try makeLifecycleRuntime(server: server, directory: temporaryDirectory(), identity: identity)
         let keys = try PersonalInboxKeys(boundary: life.boundary)
-        let api = TowerAPI(client: TowerClient(origin: try TowerOrigin("https://fresh.example"), transport: server, signer: identity))
-        var settings = ChiefOfStaffService(api: api, workspace: workspaceId, ownerNpub: TestKeys.npub, appNpub: life.boundary.appNpub, viewerNpub: TestKeys.npub)
-        settings.cache = LocalContentSnapshot(store: life.store, identity: identity, boundary: life.boundary)
-        func saveSettings(_ agent: String?, _ name: String?, _ revision: Int) async {
-            let assignment = ChiefOfStaffAssignment(
-                workspaceId: workspaceId, workspaceOwnerNpub: TestKeys.npub, appNpub: life.boundary.appNpub, assignmentRevision: revision,
-                assignedActorId: agent.map { _ in cosActorId }, assignedNpub: agent, assignedDisplayName: name, previousAssignedNpub: nil,
-                updatedByActorId: humanActorId, updatedByNpub: TestKeys.npub, updatedAt: "2026-11-28T00:34:59.188Z")
-            await settings.saveCachedAssignment(agent == nil && name == nil && revision == 0 ? nil : CachedChiefOfStaffAssignment(assignment: assignment))
-        }
+        let preferences = PreferenceTower(workspace: workspaceId)
+        preferences.key = WorkspaceSync.personalChiefKey
+        preferences.loseResponse = false
+        let sync = WorkspaceSync(store: life.store, engine: life.engine, identity: identity, transport: StubTransport(preferences.handle), boundary: life.boundary)
+        let sender = PersonalInboxSender(engine: life.engine, inbox: life.sender.inbox, writeActivity: life.writeActivity, personalSync: sync)
+        try await life.store.writer.replaceMembers(workspaceId: workspaceId, [
+            MemberRecord(workspaceId: workspaceId, actorId: cosActorId, npub: cosNpub, kind: "agent", displayName: "Rick")
+        ])
         func binding() async throws -> PersonalInboxBinding? { try await life.store.reader.personalInboxBinding(keys) }
-        func derived() async throws -> PersonalInboxChiefOfStaff { await life.sender.derivedChiefOfStaff(binding: try await binding()) }
+        func derived() async throws -> PersonalInboxChiefOfStaff { await sender.derivedChiefOfStaff(binding: try await binding()) }
         func activeIds() async throws -> [String] { try await life.store.reader.personalInboxActiveCards(keys, memberNpubsByActorId: [:]).map(\.capture.id) }
 
         let capture = try await enqueueCapture("Captured before any assignment", at: "2026-12-01T08:00:00Z", in: life)
@@ -1367,18 +1365,18 @@ final class CorePersonalInboxEngineTests: XCTestCase {
         // Unknown assignment: the capture is sent unassigned; nothing is asked or invented.
         var cos = try await derived()
         XCTAssertFalse(cos.isAssigned)
-        let firstReport = try await life.sender.run(provisionIfMissing: true)
+        let firstReport = try await sender.run(provisionIfMissing: true)
         let first = try await binding()
         XCTAssertNotNil(first, "provisioned unassigned: \(String(describing: firstReport.error))")
         XCTAssertNil(first?.assignedCosNpub)
 
         // Settings assigns Rick: the Inbox shows Rick without any Inbox action, and the next pass reconciles the binding.
-        await saveSettings(cosNpub, "Rick", 2)
+        _ = try await sync.personalChief(life.boundary, choice: cosNpub, expected: 0)
         cos = try await derived()
         XCTAssertEqual(cos.npub, cosNpub)
         XCTAssertEqual(cos.displayName, "Rick")
         XCTAssertNil(cos.runtimeKind, "no runtime is invented; that is a connection problem")
-        let reconcileReport = try await life.sender.run()
+        let reconcileReport = try await sender.run()
         let reconciled = try await binding()
         XCTAssertEqual(reconciled?.assignedCosNpub, cosNpub, "report: \(reconcileReport)")
         XCTAssertNil(reconciled?.runtimeKind)
@@ -1386,32 +1384,32 @@ final class CorePersonalInboxEngineTests: XCTestCase {
         XCTAssertEqual(ids, [capture.captureId])
 
         // A legacy conflicting binding (another agent, chosen inside the Inbox) loses to the Settings assignment.
-        _ = try await life.sender.inbox.assignChiefOfStaff(agentNpub: cos2Npub, displayName: "Nova", runtimeKind: "cloud")
+        _ = try await sender.inbox.assignChiefOfStaff(agentNpub: cos2Npub, displayName: "Nova", runtimeKind: "cloud")
         let legacy = try await binding()
         XCTAssertEqual(legacy?.assignedCosNpub, cos2Npub)
-        _ = try await life.sender.run()
+        _ = try await sender.run()
         let afterLegacy = try await binding()
         XCTAssertEqual(afterLegacy?.assignedCosNpub, cosNpub)
         XCTAssertNil(afterLegacy?.runtimeKind, "another agent's runtime must not carry over")
         XCTAssertGreaterThan(afterLegacy?.assignmentRevision ?? 0, reconciled?.assignmentRevision ?? 0)
 
         // Connect after enrolment is runtime-only: Autopilot is recorded for the SAME agent; it never reselects.
-        let connected = try await life.sender.inbox.assignChiefOfStaff(agentNpub: cosNpub, displayName: "Rick", runtimeKind: "autopilot")
+        let connected = try await sender.inbox.assignChiefOfStaff(agentNpub: cosNpub, displayName: "Rick", runtimeKind: "autopilot")
         XCTAssertEqual(connected.assignedCosNpub, cosNpub)
         XCTAssertEqual(connected.runtimeKind, "autopilot")
         cos = try await derived()
         XCTAssertEqual(cos.runtimeKind, "autopilot")
-        _ = try await life.sender.run()
+        _ = try await sender.run()
         let stillRick = try await binding()
         XCTAssertEqual(stillRick?.assignedCosNpub, cosNpub)
 
         // A cache miss leaves the binding exactly as it is; only an explicit Settings unassignment unassigns the Inbox.
-        await saveSettings(nil, nil, 0)
-        _ = try await life.sender.run()
+        try await life.store.writer.setState(WorkspaceSync.personalChiefKey + ":" + life.boundary.id, nil)
+        _ = try await sender.run()
         let unknown = try await binding()
         XCTAssertEqual(unknown?.assignedCosNpub, cosNpub)
-        await saveSettings(nil, nil, 4)
-        _ = try await life.sender.run()
+        _ = try await sync.personalChief(life.boundary, choice: "", expected: 1)
+        _ = try await sender.run()
         let unassigned = try await binding()
         XCTAssertNil(unassigned?.assignedCosNpub)
 

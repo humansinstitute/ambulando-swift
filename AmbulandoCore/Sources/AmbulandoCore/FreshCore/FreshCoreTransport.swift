@@ -87,6 +87,20 @@ public struct FreshCoreTransport: HTTPTransport {
         }
         guard path.hasPrefix(legacy + "/") else { throw TowerError.unsafePath }
         let p = path.dropFirst(legacy.count + 1).split(separator: "/").map(String.init)
+        if p == ["me", "preferences", WorkspaceSync.personalChiefKey], method == "PUT" || method == "GET" {
+            let key = WorkspaceSync.personalChiefKey
+            if method == "PUT" {
+                guard let value = input["value"]?.text, let version = input["expected_row_version"]?.number,
+                      let id = input["mutation_id"]?.text else { throw FreshCoreError("invalid_preference") }
+                _ = try await CorePersonalService(app: app, store: store).preference(key: key, text: value, flag: nil,
+                    integer: nil, mutationId: id, expectedVersion: String(version))
+            }
+            let rows = try await app.queryRows(table: "private_preferences", column: "preference_key", equals: .string(key))
+            guard rows.count <= 1 else { throw FreshCoreError("ambiguous_personal_key") }
+            guard let row = rows.first?.row else { return .object(["preference": .null]) }
+            return .object(["preference": .object(["workspace_id": .string(app.boundary.workspaceId),
+                "preference_key": .string(key), "value": row["value_text"] ?? .null, "row_version": row["row_version"] ?? .null])])
+        }
         if method == "GET", p == ["workspace-agents"] {
             return .object(["workspace_agents": .array(try await CoreAgents(services: .init(app: app, store: store)).roster())])
         }

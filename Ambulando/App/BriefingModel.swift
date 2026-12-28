@@ -2,7 +2,7 @@ import AmbulandoCore
 import Foundation
 import Observation
 
-/// Visible state belongs to one unlocked workspace boundary. Publication stays with Rick.
+/// Visible state belongs to one unlocked workspace boundary. Publication stays with the author.
 @MainActor @Observable
 final class BriefingModel {
     let boundary: WorkspaceBoundary
@@ -68,7 +68,7 @@ final class BriefingModel {
                 snapshot = nil; await service.forget(); revision = await service.cacheRevision()
             }
             cached = snapshot != nil; loaded = true
-            self.error = (error as? BriefingError)?.localizedDescription ?? "Couldn’t refresh Rick’s briefing. Try again when connected."
+            self.error = (error as? BriefingError)?.localizedDescription ?? "Couldn’t refresh your briefing. Try again when connected."
         }
     }
 }

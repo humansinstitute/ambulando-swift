@@ -75,8 +75,8 @@ public enum BriefingError: Error, LocalizedError, Sendable, Equatable {
         switch self {
         case .invalid: "The saved briefing could not be verified."
         case .unsafe: "The briefing’s private access could not be verified."
-        case .ambiguous: "More than one briefing source was found. Rick needs to review the setup."
-        case .unavailable: "Rick’s briefing is not available yet."
+        case .ambiguous: "More than one briefing source was found. Review your briefing setup."
+        case .unavailable: "Your briefing is not available yet."
         case .incomplete: "The briefing source list is incomplete. Try again."
         }
     }

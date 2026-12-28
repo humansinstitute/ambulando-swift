@@ -157,6 +157,8 @@ extension AppModel {
     /// Hands the capture to a new contextual thread in the viewer's canonical CoS DM. Processed only after confirmed delivery.
     func handoffPersonalInboxToCosChat(card: PersonalInboxCard, cos: PersonalInboxChiefOfStaff, in target: PersonalInboxTarget) async throws -> String? {
         guard let cosNpub = cos.npub else { return "No Chief of Staff is assigned in this workspace. Assign one in Settings to start a DM handoff." }
+        let state = try await target.runtime.sync.personalChief(target.boundary)
+        guard state.pending == nil, state.value == cosNpub, target.isCurrent else { return "Your Chief of Staff changed. Refresh the Inbox." }
         // A prepared chat option is part of the verified proposal; otherwise the direct handoff is built from the capture.
         if let proposal = card.proposal, let prepared = proposal.options.first(where: { $0.isChatHandoff && $0.actionKind == "send_cos_dm_thread" }) {
             let result = try await selectPersonalInboxOption(card: card, proposal: proposal, option: prepared, in: target)
@@ -222,6 +224,8 @@ extension AppModel {
     /// Inbox channel. This mirrors the Settings assignment and the existing enrollment; it never chooses an agent.
     func bindPersonalInboxRuntime(cosNpub: String, displayName: String?, in target: PersonalInboxTarget) async throws -> String? {
         guard canSend(target) else { return nil }
+        let state = try await target.runtime.sync.personalChief(target.boundary)
+        guard state.pending == nil, state.value == cosNpub, canSend(target) else { return "Your Chief of Staff changed. Refresh the Inbox." }
         let inbox = target.sender.inbox
         do {
             _ = try await target.runtime.engine.perform("personal-inbox-assign", priority: .user) {

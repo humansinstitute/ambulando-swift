@@ -882,7 +882,7 @@ private struct UnifiedBriefingCard: View {
                                           npubs: saved.map { [$0.journal.authorNpub] } ?? [])
             let authorDisplay: PersonDisplay? = saved.map { snap in
                 authors.value[snap.journal.authorNpub]
-                    ?? PersonDisplay(npub: snap.journal.authorNpub, name: "Rick", avatarURL: nil, nameSource: .agent)
+                    ?? PersonDisplay(npub: snap.journal.authorNpub, name: "Briefing author", avatarURL: nil, nameSource: .agent)
             }
 
             VStack(alignment: .leading, spacing: 12) {

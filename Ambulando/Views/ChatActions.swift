@@ -81,7 +81,7 @@ struct MessageCell: View, Equatable {
         Task { @MainActor in
             defer { tagging = false }
             guard let cos = model.chiefOfStaffModel(for: workspace) else { return }
-            await cos.refresh(verifyAcl: false)
+            await cos.refreshPersonal()
             guard cos.assignedAgentNpub == agent.npub else {
                 model.notice = "Could not confirm the selected Chief of Staff. Reopen the message menu after the assignment refreshes."
                 return

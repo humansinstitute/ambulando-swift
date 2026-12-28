@@ -26,6 +26,7 @@ struct SettingsView: View {
         case profile = "Profile", appearance = "Appearance", notifications = "Notifications"
         case navigation = "Navigation", documents = "Documents", identity = "Identity"
         case usage = "Usage & Billing"
+        case chief = "Chief of Staff"
         case workspace = "Manage Workspace", attention = "Attention", agents = "Agents"
         case connection = "Connection", advanced = "Advanced", about = "About"
 
@@ -47,6 +48,7 @@ struct SettingsView: View {
             case .documents: ("doc.text", "open view edit default")
             case .identity: ("key", "lock encrypted backup back up remove public key npub")
             case .workspace: ("person.2", "members permissions groups roles invites")
+            case .chief: ("person.badge.shield.checkmark", "personal agent inbox")
             case .attention: ("tray", "inbox types")
             case .agents: ("sparkles", "local helper model folders internet trust")
             case .connection: ("network", "tower transport live updates disconnect refresh")
@@ -329,6 +331,10 @@ struct SettingsView: View {
                 }
                 if shows(.advanced) {
                     if let fixture = model.fixture { FixtureControls(fixture: fixture, model: model) }
+                }
+                if shows(.chief), let workspace = model.selectedWorkspace, let connection = model.connection {
+                    PersonalChiefSection(workspace: workspace, connection: connection)
+                        .id(model.selectedWorkspaceBoundary?.id)
                 }
                 if shows(.attention) {
                     AttentionTypesSettingsSection()

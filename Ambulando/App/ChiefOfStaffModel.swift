@@ -68,16 +68,37 @@ final class ChiefOfStaffModel {
         return nil
     }
 
-    var assignedAgentNpub: String? {
-        currentAssignment?.assignedNpub
-    }
+    var personalSync: WorkspaceSync?
+    private(set) var personal = PersonalInboxChiefOfStaff.none
+    private(set) var preference = AttentionPreferenceState()
+    private(set) var personalError: String?
+    private(set) var updatingPersonal = false
+    var assignedAgentNpub: String? { personal.npub }
+    var assignedDisplayName: String? { personal.displayName }
 
-    var assignedDisplayName: String? {
-        currentAssignment?.assignedDisplayName
+    func refreshPersonal(choice: String? = nil) async {
+        guard let sync = personalSync, isCurrent(boundary), !updatingPersonal else { return }
+        updatingPersonal = true
+        defer { updatingPersonal = false }
+        personalError = nil
+        let expected = preference.rowVersion
+        if choice != nil { personal = .none }
+        do {
+            let state = try await sync.personalChief(boundary, choice: choice, expected: expected)
+            let resolved = try await sync.resolvedChief(boundary, state: state)
+            guard isCurrent(boundary) else { return }
+            preference = state
+            personal = resolved
+            if !resolved.reconcile { personalError = "Agent unavailable. Choose another agent or remove the selection." }
+        } catch {
+            personal = .none
+            personalError = error.localizedDescription
+            preference = (try? await sync.cachedChief(boundary)) ?? .init()
+        }
     }
 
     var viewerCanAccessCohort: Bool {
-        guard let agent = assignedAgentNpub else { return false }
+        guard let agent = currentAssignment?.assignedNpub else { return false }
         return boundary.signerNpub == service.ownerNpub || boundary.signerNpub == agent
     }
 
@@ -114,16 +135,8 @@ final class ChiefOfStaffModel {
 
     /// Cached Solo destination; network is only needed for missing navigation metadata.
     func existingDeck(store: LocalStore) async throws -> ChannelRecord {
-        let cached = await service.cachedAssignment()
-        let assignment: ChiefOfStaffAssignment
-        if let current = cached?.assignment ?? currentAssignment { assignment = current }
-        else {
-            await refresh()
-            guard let current = currentAssignment else { throw ChiefOfStaffError.integrity("No Chief of Staff is assigned.") }
-            assignment = current
-        }
-        let assignmentCache = await service.cachedAssignment()
-        guard let agent = assignment.assignedNpub, isCurrent(boundary) else { throw CancellationError() }
+        await refreshPersonal()
+        guard let agent = assignedAgentNpub, isCurrent(boundary) else { throw ChiefOfStaffError.integrity("Choose your Chief of Staff in Settings.") }
         func local() async throws -> ChannelRecord? {
             let scopes = try await store.reader.scopes(workspaceId: boundary.workspaceId)
             let channels = try await store.reader.channels(workspaceId: boundary.workspaceId)
@@ -135,8 +148,7 @@ final class ChiefOfStaffModel {
             try await service.discoverDeckNavigation(store: store)
             channel = try await local()
         }
-        let latestCache = await service.cachedAssignment()
-        guard isCurrent(boundary), latestCache == assignmentCache, (latestCache?.assignment ?? currentAssignment) == assignment else { throw CancellationError() }
+        guard isCurrent(boundary), assignedAgentNpub == agent else { throw CancellationError() }
         guard let channel else { throw ChiefOfStaffError.integrity("Your Chief of Staff Deck is unavailable. No replacement was created.") }
         return channel
     }
@@ -145,6 +157,7 @@ final class ChiefOfStaffModel {
     /// and the index is updated by delta in the background. A user-requested refresh (`force`) always re-verifies.
     func refresh(verifyAcl: Bool = false, force: Bool = true) async {
         guard isCurrent(boundary) else { return }
+        await refreshPersonal()
         if let inflight {
             await inflight.value
             return
@@ -165,6 +178,7 @@ final class ChiefOfStaffModel {
     }
 
     func clearDerivedState() {
+        personal = .none
         assignmentState = .idle
         loader.reset()
         lastAssignmentCheck = nil
@@ -385,6 +399,7 @@ extension AppModel {
         let model = ChiefOfStaffModel(boundary: boundary, service: service) { [weak self] b in
             self?.isUnlocked == true && self?.selectedWorkspaceBoundary == b
         }
+        model.personalSync = sync
         chiefOfStaffModels[boundary.id] = model
         return model
     }
@@ -458,7 +473,7 @@ extension AppModel {
         let boundary = selectedWorkspaceBoundary
         let epoch = wikiContextEpoch
         Task { @MainActor in
-            await cos.refresh(verifyAcl: false)
+            await cos.refreshPersonal()
             guard epoch == wikiContextEpoch, selectedWorkspaceBoundary == boundary else { return }
             guard let agentNpub = cos.assignedAgentNpub else {
                 notice = "No Chief of Staff is assigned in this workspace."

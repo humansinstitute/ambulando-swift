@@ -97,11 +97,11 @@ final class NativeWorkspaceRuntime {
         else { selectedTransport = transport }
         let readActivity = activity, writeGate = writeActivity
         let workspaceEngine = engine
+        let personalSync = WorkspaceSync(store: store, engine: workspaceEngine, identity: identity,
+            transport: WorkspaceHTTPTransport(base: selectedTransport, activity: readActivity), boundary: entry.boundary, writeActivity: writeGate)
         let inbox = fresh.flatMap { app -> PersonalInboxSender? in
             guard app.schema.tables["inbox_bindings"] != nil else { return nil }
-            // The Inbox's Chief of Staff is the one assigned in Settings, read from its local cache (offline and relaunch safe).
-            let assignment = ChiefOfStaffService.cachedAssignmentReader(store: store, identity: identity, boundary: entry.boundary, ownerNpub: entry.workspace.ownerNpub)
-            return PersonalInboxSender(engine: workspaceEngine, inbox: CorePersonalInboxEngine(app: app, store: store), writeActivity: writeGate, assignment: assignment)
+            return PersonalInboxSender(engine: workspaceEngine, inbox: CorePersonalInboxEngine(app: app, store: store), writeActivity: writeGate, personalSync: personalSync)
         }
         // A typed workspace has no core application: its Inbox is the typed engine over typed App Data, gated by the manager's approval.
         var typed: TypedInboxRuntime?
@@ -112,7 +112,7 @@ final class NativeWorkspaceRuntime {
                     transport: NativeDirectTransport(base: WorkspaceHTTPTransport(base: selectedTransport, activity: readActivity),
                                                      writeActivity: writeGate, boundary: entry.boundary),
                     engine: workspaceEngine, writeActivity: writeGate,
-                    assignment: ChiefOfStaffService.cachedAssignmentReader(store: store, identity: identity, boundary: entry.boundary, ownerNpub: entry.workspace.ownerNpub))
+                    personalSync: personalSync)
             } catch {
                 // Fail closed: no typed Inbox runtime, captures are not accepted for this workspace. The code is kept for diagnostics only.
                 typedInboxFailure = (error as? FreshCoreError)?.code ?? String(describing: type(of: error))

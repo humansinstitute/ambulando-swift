@@ -1,246 +1,71 @@
 import AmbulandoCore
 import SwiftUI
 
-// MARK: - Manage Workspace -> Chief of Staff
-
-/// Workspace Chief of Staff assignment and status view inside Manage Workspace.
-/// Workspace managers (`owner`, `admin`, or `workspace.manage`) can select/change/remove an existing
-/// workspace agent; ordinary members can view the current assignment and open their own DM shortcut.
 struct ChiefOfStaffManagementView: View {
+    let workspace: WorkspaceRecord
+    let connection: ConnectionRecord
+    var body: some View {
+        List { PersonalChiefSection(workspace: workspace, connection: connection) }
+            .navigationTitle("Chief of Staff")
+    }
+}
+
+struct PersonalChiefSection: View {
     @Environment(AppModel.self) private var model
     let workspace: WorkspaceRecord
     let connection: ConnectionRecord
-
     @State private var members = LiveQuery<[MemberRecord]>(initial: [])
-    @State private var selectedAgentNpub: String = ""
-    @State private var confirmRemove = false
+    @State private var proposed: MemberRecord?
 
-    private var cos: ChiefOfStaffModel? { model.chiefOfStaffModel(for: workspace) }
-    private var isManager: Bool {
-        model.membership?.isAdmin == true || workspace.ownerNpub == connection.signerNpub
-    }
-    private var workspaceAgents: [MemberRecord] {
-        members.value
-            .filter { $0.kind?.lowercased() == "agent" }
-            .sorted { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
-    }
-    private var setupScopeId: String? {
-        model.navigation.value.groups.first {
-            $0.scope.kind != "dm" && ChiefOfStaffContract.isActiveRecord($0.scope.raw)
-        }?.id
+    private func save(_ value: String, _ cos: ChiefOfStaffModel) async {
+        await cos.refreshPersonal(choice: value)
+        guard cos.personalError == nil, let target = model.personalInboxTarget(workspaceId: workspace.id) else { return }
+        _ = try? await model.syncPersonalInbox(target)
     }
 
     var body: some View {
-        List {
-            if let cos {
-                assignmentSection(cos)
-                if isManager {
-                    managerControlsSection(cos)
-                } else {
-                    Section {
-                        Text("Read only. Workspace managers can change the Chief of Staff assignment. Ordinary members can see who is assigned and open their own direct message.")
-                            .font(.amb(.caption))
-                            .foregroundStyle(.secondary)
+        Section {
+            if let cos = model.chiefOfStaffModel(for: workspace) {
+                Text(cos.assignedDisplayName ?? (cos.updatingPersonal ? "Checking selection…" : "No Chief of Staff selected"))
+                if let error = cos.personalError {
+                    Text(error).foregroundStyle(.secondary)
+                    Button("Retry") { Task { await cos.refreshPersonal() } }
+                }
+                Group {
+                    Menu(cos.assignedAgentNpub == nil ? "Choose Chief of Staff" : "Change Chief of Staff") {
+                        ForEach(members.value.filter { $0.kind == "agent" }) { agent in
+                            Button(agent.label + " · " + String(agent.npub.suffix(8))) { proposed = agent }
+                        }
+                    }
+                    if !(cos.preference.value ?? "").isEmpty {
+                        Button("Remove Chief of Staff", role: .destructive) {
+                            Task { await save("", cos) }
+                        }
                     }
                 }
-                statusAndTopicsSection(cos)
-                transparencySection
-            } else {
-                ContentUnavailableView(
-                    "Unlock to view Chief of Staff",
-                    systemImage: "lock.shield",
-                    description: Text("Chief of Staff status loads for the active unlocked workspace.")
-                )
-            }
+                .disabled(cos.updatingPersonal || !cos.preference.loaded || cos.preference.pending != nil)
+                .alert(item: $proposed) { agent in
+                    Alert(title: Text("Choose " + agent.label + "?"),
+                          message: Text("Allow this agent to work in your personal Inbox, including existing items. This applies only to your account in this workspace."),
+                          primaryButton: .default(Text("Allow and choose")) {
+                              guard members.value.contains(agent) else { return }
+                              Task { await save(agent.npub, cos) }
+                          }, secondaryButton: .cancel())
+                }
+            } else { Text("Unlock this workspace to choose a Chief of Staff.") }
+        } header: { Text("Chief of Staff") } footer: {
+            Text("Optional. Only you can choose your personal agent for this workspace.")
         }
-        .navigationTitle("Chief of Staff")
-        .confirmationDialog("Remove Chief of Staff?", isPresented: $confirmRemove, titleVisibility: .visible) {
-            Button("Remove Chief of Staff", role: .destructive) {
-                guard let cos else { return }
-                Task { await cos.saveAssignment(agentNpub: nil, scopeIdForSetup: setupScopeId) }
-            }
-        } message: {
-            Text("This writes a new assignment revision with no assigned agent and preserves previous versions. No workspace records are deleted.")
-        }
-        .task(id: "\(connection.id):\(workspace.id)") {
+        .task(id: connection.id + workspace.id) {
             if let store = model.store {
                 let wsId = workspace.id
                 members.start(store: store, matches: { $0.table == .access || ($0.workspaceId == wsId && $0.table == .members) }) {
                     try await store.reader.members(workspaceId: wsId)
                 }
             }
-            await cos?.refresh(verifyAcl: isManager)
-            if selectedAgentNpub.isEmpty, let assigned = cos?.assignedAgentNpub {
-                selectedAgentNpub = assigned
-            }
+            await model.chiefOfStaffModel(for: workspace)?.refreshPersonal()
         }
         .onDisappear { members.stop() }
-    }
-
-    @ViewBuilder private func assignmentSection(_ cos: ChiefOfStaffModel) -> some View {
-        Section("Workspace Assignment") {
-            switch cos.assignmentState {
-            case .idle, .loading:
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Checking Chief of Staff assignment…").foregroundStyle(.secondary)
-                }
-            case .needsSetup:
-                Label("No Chief of Staff assigned", systemImage: "person.badge.shield.checkmark")
-                    .foregroundStyle(.secondary)
-            case .error(let message):
-                Label(message, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(Amb.destructive)
-                    .font(.amb(.footnote))
-            case .ready(let assignment, _, _, _):
-                if assignment.isAssigned, let npub = assignment.assignedNpub {
-                    let displayName = assignment.assignedDisplayName
-                        ?? workspaceAgents.first(where: { $0.npub == npub })?.label
-                        ?? "Assigned agent"
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Label(displayName, systemImage: "person.badge.shield.checkmark")
-                                .font(.amb(.headline))
-                            Spacer()
-                            Text("Rev \(assignment.assignmentRevision)")
-                                .font(.amb(.caption, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                        Text(npub)
-                            .font(.amb(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                        Text("Updated \(assignment.updatedAt)")
-                            .font(.amb(.caption2))
-                            .foregroundStyle(.secondary)
-                    }
-                    Button {
-                        model.openChiefOfStaffDM()
-                    } label: {
-                        Label("Message \(displayName) (Your DM)", systemImage: "bubble.left.and.bubble.right")
-                    }
-                    .accessibilityIdentifier("cos.admin.openDM")
-                } else {
-                    Label("Unassigned (revision \(assignment.assignmentRevision))", systemImage: "person.slash")
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if let notice = cos.actionNotice {
-                Text(notice).font(.amb(.caption)).foregroundStyle(Amb.primaryText)
-            }
-            if let err = cos.actionError {
-                Text(err).font(.amb(.caption)).foregroundStyle(Amb.destructive)
-            }
-
-            Button("Refresh assignment and index status") {
-                Task { await cos.refresh(verifyAcl: isManager) }
-            }
-            .disabled(cos.saving)
-            .accessibilityIdentifier("cos.admin.refresh")
-        }
-    }
-
-    @ViewBuilder private func managerControlsSection(_ cos: ChiefOfStaffModel) -> some View {
-        Section("Change Assignment") {
-            if workspaceAgents.isEmpty {
-                Text("No agents are members of this workspace yet. Add an agent in Members first.")
-                    .font(.amb(.caption))
-                    .foregroundStyle(.secondary)
-            } else {
-                #if os(macOS)
-                MacIdentitySearch(label: "Find a workspace agent", choices: workspaceAgents.map {
-                    MacRecipient(id: $0.npub, name: $0.label, kind: "Agent")
-                }, selected: selectedAgentNpub) { selectedAgentNpub = $0 }.accessibilityIdentifier("cos.admin.agentPicker")
-                #else
-                Picker("Workspace agent", selection: $selectedAgentNpub) {
-                    Text("Select an agent…").tag("")
-                    ForEach(workspaceAgents) { agent in
-                        Text(agent.label).tag(agent.npub)
-                    }
-                }
-                .accessibilityIdentifier("cos.admin.agentPicker")
-                #endif
-
-                HStack {
-                    Button(cos.assignedAgentNpub == nil ? "Assign Chief of Staff" : "Change Chief of Staff") {
-                        let target = selectedAgentNpub
-                        guard !target.isEmpty else { return }
-                        Task { await cos.saveAssignment(agentNpub: target, scopeIdForSetup: setupScopeId) }
-                    }
-                    .disabled(cos.saving || selectedAgentNpub.isEmpty || selectedAgentNpub == cos.assignedAgentNpub)
-                    .accessibilityIdentifier("cos.admin.save")
-
-                    if cos.assignedAgentNpub != nil {
-                        Spacer()
-                        Button("Remove", role: .destructive) { confirmRemove = true }
-                            .disabled(cos.saving)
-                            .accessibilityIdentifier("cos.admin.remove")
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder private func statusAndTopicsSection(_ cos: ChiefOfStaffModel) -> some View {
-        Section("Topic Index & Schedule Status") {
-            LabeledContent("Status", value: cos.statusLabel)
-                .accessibilityIdentifier("cos.admin.status")
-            if cos.viewerCanAccessCohort {
-                Text("Private: you and your Chief of Staff")
-                    .font(.amb(.caption).weight(.medium))
-                    .accessibilityIdentifier("cos.admin.private")
-            }
-            ChiefOfStaffTablesStatusRow()
-
-            switch cos.cohortState {
-            case .ready(let cohort):
-                let status = cohort.jobStatus
-                LabeledContent("Topics", value: "\(cohort.applied.topics.filter { !$0.archived }.count)")
-                LabeledContent("Evidence links", value: "\(cohort.applied.evidence.count)")
-                if let lastSuccess = status.lastSuccessAt {
-                    LabeledContent("Last indexed", value: lastSuccess)
-                }
-                if let err = status.lastError, !err.isEmpty {
-                    Text(err).font(.amb(.caption)).foregroundStyle(Amb.destructive)
-                }
-                Button {
-                    model.openChiefOfStaffTopics()
-                } label: {
-                    Label("Open Topic Reference", systemImage: "books.vertical")
-                }
-                .accessibilityIdentifier("cos.admin.openTopics")
-            case .pendingSetup:
-                Text("The assignment is saved, and background topic indexing has not published a snapshot for this assignment epoch yet.")
-                    .font(.amb(.caption))
-                    .foregroundStyle(.secondary)
-            case .indexUnavailable(let why):
-                Text(why.message).font(.amb(.caption)).foregroundStyle(Amb.warning)
-                    .accessibilityIdentifier("cos.admin.indexUnavailable")
-                Text("Reason: \(why.reasonCode)").font(.amb(.caption)).foregroundStyle(.secondary).textSelection(.enabled)
-                Button("Retry") { Task { await cos.refresh(verifyAcl: false) } }
-                    .accessibilityIdentifier("cos.admin.indexRetry")
-            case .restricted:
-                Text("The living topic ontology is private to the workspace owner and the assigned Chief of Staff agent.")
-                    .font(.amb(.caption))
-                    .foregroundStyle(.secondary)
-            case .error(let message):
-                Text(message).font(.amb(.caption)).foregroundStyle(Amb.destructive)
-            case .idle, .loading:
-                EmptyView()
-            }
-        }
-    }
-
-    private var transparencySection: some View {
-        Section("Authority & Privacy") {
-            Text("Assigning a Chief of Staff grants no new channel, task, document, or file access. Normal @ mentions continue to work as usual.")
-                .font(.amb(.caption))
-                .foregroundStyle(.secondary)
-            Text("Encryption is deferred in v1 (versioned plaintext envelope). Private topic ontology data is isolated to an owner + assigned agent channel and is never surfaced to ordinary workspace members.")
-                .font(.amb(.caption))
-                .foregroundStyle(.secondary)
-        }
     }
 }
 
@@ -287,7 +112,7 @@ struct ChiefOfStaffTopicsView: View {
             ContentUnavailableView(
                 "No Chief of Staff assigned",
                 systemImage: "person.badge.shield.checkmark",
-                description: Text("A workspace manager can assign an existing workspace agent in Manage Workspace → Chief of Staff.")
+                description: Text("The workspace topic index has no assigned agent.")
             )
         case .error(let msg):
             ContentUnavailableView(
@@ -300,7 +125,7 @@ struct ChiefOfStaffTopicsView: View {
                 ContentUnavailableView(
                     "No Chief of Staff assigned",
                     systemImage: "person.slash",
-                    description: Text("Assign a workspace agent in Manage Workspace → Chief of Staff.")
+                    description: Text("Personal selection is available in Settings → Chief of Staff.")
                 )
             } else {
                 cohortContent(cos, assignment: assignment)

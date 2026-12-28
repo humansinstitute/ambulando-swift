@@ -251,7 +251,7 @@ struct GoalProgressDots: View {
     }
 }
 
-/// Rick's saved dated paragraphs; journal metadata remains in the private source record.
+/// Your saved dated paragraphs; journal metadata remains in the private source record.
 #endif
 
 private struct HomeBriefing: View {
@@ -290,7 +290,7 @@ private struct HomeBriefing: View {
                         .accessibilityLabel("Refresh briefing").accessibilityIdentifier("home.briefing.refresh")
                 }
                 if let current {
-                    if current.loading { line(current.snapshot == nil ? "Loading Rick’s briefing…" : "Checking for the latest briefing…") }
+                    if current.loading { line(current.snapshot == nil ? "Loading your briefing…" : "Checking for the latest briefing…") }
                     if let error = current.error { line(error).accessibilityIdentifier("home.briefing.error") }
                     if let saved = current.snapshot {
                         if current.cached {
@@ -303,7 +303,7 @@ private struct HomeBriefing: View {
                                     .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("home.briefing.paragraph")
                             }
                         } else {
-                            line(day == today ? (due ? "Rick’s briefing has not been published for today." : "Rick’s morning briefing is due at 05:30 Perth.") : "No saved briefing for this day.")
+                            line(day == today ? (due ? "Your briefing has not been published for today." : "Your morning briefing is due at 05:30 Perth.") : "No saved briefing for this day.")
                                 .accessibilityIdentifier("home.briefing.empty")
                             if day == today, let latest = saved.journal.entries.keys.filter({ $0 < today }).max() {
                                 Button("Latest saved briefing: \(GoalFormat.date(latest) ?? latest)") { selectedDay = latest }
@@ -311,9 +311,9 @@ private struct HomeBriefing: View {
                             }
                         }
                     } else if !current.loading, current.error == nil {
-                        line("Rick’s briefing is not available yet.").accessibilityIdentifier("home.briefing.empty")
+                        line("Your briefing is not available yet.").accessibilityIdentifier("home.briefing.empty")
                     }
-                } else { line(model.isUnlocked ? "Rick’s private briefing is unavailable for this workspace." : "Unlock to read your private briefing.") }
+                } else { line(model.isUnlocked ? "Your private briefing is unavailable for this workspace." : "Unlock to read your private briefing.") }
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)

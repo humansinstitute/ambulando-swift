@@ -722,6 +722,7 @@ public struct CorePersonalInboxEngine: Sendable {
                 guard let cosNpub = liveBinding.assignedCosNpub else {
                     throw FreshCoreError("inbox_cos_unassigned", status: 422)
                 }
+                guard verifiedOption.preparedMentions.filter({ $0.type == "agent" }).map({ $0.npub }) == [cosNpub] else { throw PersonalInboxValidationError("personal_chief_changed") }
                 let sortedPair = [boundary.signerNpub, cosNpub].sorted()
                 dmParticipants = sortedPair
                 let dmId = try CoreCanonicalIds.directMessage(workspace: boundary.workspaceId, app: boundary.appNpub, participants: sortedPair)

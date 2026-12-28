@@ -61,10 +61,10 @@ public struct CorePersonalService: Sendable {
         _ = try await app.read(table: "scopes", key: scopeId)
         return try await upsert(table: "scope_orders", naturalColumn: "scope_id", value: .string(CoreValidation.uuid(scopeId)), fields: ["order_position": .integer(Int64(position)), "collapsed": .bool(collapsed)], mutationId: mutationId)
     }
-    public func preference(key: String, text: String?, flag: Bool?, integer: Int?, mutationId: String) async throws -> CoreJSON {
+    public func preference(key: String, text: String?, flag: Bool?, integer: Int?, mutationId: String, expectedVersion: String? = nil) async throws -> CoreJSON {
         guard !key.isEmpty, key.utf16.count <= 128 else { throw FreshCoreError("unsupported_private_preference") }
         try await operations.mutations.claimIntent(intentId: mutationId, logicalInput: .object(["operation": .string("preference"), "key": .string(key), "text": text.map(CoreJSON.string) ?? .null, "flag": flag.map(CoreJSON.bool) ?? .null, "integer": integer.map { .integer(Int64($0)) } ?? .null]))
-        return try await upsert(table: "private_preferences", naturalColumn: "preference_key", value: .string(key), fields: ["value_text": text.map(CoreJSON.string) ?? .null, "value_bool": flag.map(CoreJSON.bool) ?? .null, "value_int": integer.map { .integer(Int64($0)) } ?? .null], mutationId: mutationId)
+        return try await upsert(table: "private_preferences", naturalColumn: "preference_key", value: .string(key), fields: ["value_text": text.map(CoreJSON.string) ?? .null, "value_bool": flag.map(CoreJSON.bool) ?? .null, "value_int": integer.map { .integer(Int64($0)) } ?? .null], mutationId: mutationId, expectedVersion: expectedVersion)
     }
     public func view(type: String, id: String, observedVersion: String, mutationId: String) async throws -> CoreJSON {
         let table: String

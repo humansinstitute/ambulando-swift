@@ -39,7 +39,7 @@ public struct TypedInboxRuntime: Sendable {
 
     /// `transport` must already be gated by the workspace's read and write activity (a paused or closed workspace sends nothing).
     public static func make(boundary: WorkspaceBoundary, store: LocalStore, signer: EventSigner, transport: HTTPTransport, engine: SyncEngine,
-                            writeActivity: WorkspaceActivity, assignment: @escaping @Sendable () async -> ChiefOfStaffAssignment?,
+                            writeActivity: WorkspaceActivity, personalSync: WorkspaceSync? = nil, assignment: @escaping @Sendable () async -> ChiefOfStaffAssignment? = { nil },
                             package: TypedInboxPackage? = nil, chiefOfStaffPackage: TypedChiefOfStaffPackage? = nil) throws -> TypedInboxRuntime {
         let package = try package ?? TypedInboxPackage.bundled()
         // An unverifiable Chief of Staff bundle only turns that extension off: the Inbox and the Files keep working.
@@ -54,7 +54,7 @@ public struct TypedInboxRuntime: Sendable {
         let messages = TowerTypedInboxMessages(api: api, workspaceId: boundary.workspaceId, appNpub: boundary.appNpub, viewerNpub: boundary.signerNpub)
         let typed = try TypedPersonalInboxEngine(boundary: boundary, space: space, installation: installation, messages: messages, members: { try await port.members() },
                                                  signer: pinned, store: store, boundaryCheck: { try await pinned.requireOwner() })
-        let sender = PersonalInboxSender(engine: engine, inbox: typed, writeActivity: writeActivity, assignment: assignment)
+        let sender = PersonalInboxSender(engine: engine, inbox: typed, writeActivity: writeActivity, personalSync: personalSync, assignment: assignment)
         return TypedInboxRuntime(sender: sender, installation: installation, package: package, chiefOfStaffPackage: cos, boundary: boundary, transport: transport, signer: pinned)
     }
 

@@ -520,7 +520,7 @@ struct SidebarContent: View {
         }
         .onAppear { model.loadMembership() }
         .task(id: model.selectedWorkspaceBoundary?.id) {
-            await model.activeChiefOfStaffModel?.refresh(verifyAcl: false)
+            await model.activeChiefOfStaffModel?.refreshPersonal()
         }
         .sheet(item: $sheet, onDismiss: openCreated) { sheet in
             switch sheet {

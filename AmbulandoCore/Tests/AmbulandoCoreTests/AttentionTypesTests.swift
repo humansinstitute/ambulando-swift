@@ -64,6 +64,39 @@ final class AttentionTypesTests: XCTestCase {
         XCTAssertTrue(otherState.types.allows("task"))
     }
 
+    func testPersonalChiefEmptyRetryClearAndIsolation() async throws {
+        let h = try await ChatHarness.make()
+        defer { try? FileManager.default.removeItem(at: h.directory) }
+        let fake = PreferenceTower(workspace: h.workspace.id)
+        fake.key = "ambulando.chief-of-staff.v1"
+        let sync = WorkspaceSync(store: h.store, engine: h.engine, identity: h.identity, transport: StubTransport(fake.handle))
+        let boundary = try WorkspaceBoundary(connection: h.connection, workspace: h.workspace)
+        let npub = try XCTUnwrap(NostrKeys.npub(publicKeyHex: String(repeating: "11", count: 32)))
+        let initial = try await sync.personalChief(boundary)
+        let empty = try await sync.resolvedChief(boundary, state: initial)
+        XCTAssertTrue(empty.reconcile)
+        XCTAssertNil(empty.npub)
+        do { _ = try await sync.personalChief(boundary, choice: npub, expected: 0); XCTFail("lost response") } catch {}
+        let pending = try await sync.cachedChief(boundary)
+        XCTAssertNotNil(pending.pending)
+        let saved = try await sync.personalChief(boundary)
+        XCTAssertEqual(saved.value, npub)
+        XCTAssertEqual(fake.mutations.first, fake.mutations.last)
+        let member = MemberRecord(workspaceId: h.workspace.id, actorId: UUID().uuidString.lowercased(), npub: npub, kind: "agent", displayName: "Alex")
+        try await h.store.writer.replaceMembers(workspaceId: h.workspace.id, [member])
+        let chosen = try await sync.resolvedChief(boundary, state: saved)
+        XCTAssertEqual(chosen.npub, member.npub)
+        try await h.store.writer.replaceMembers(workspaceId: h.workspace.id, [])
+        let revoked = try await sync.resolvedChief(boundary, state: saved)
+        XCTAssertFalse(revoked.reconcile)
+        XCTAssertNil(revoked.npub)
+        let cleared = try await sync.personalChief(boundary, choice: "", expected: saved.rowVersion)
+        XCTAssertEqual(cleared.value, "")
+        let other = try WorkspaceRecord(raw: rawJSON(Fixtures.workspace("22222222-2222-4222-8222-222222222222", label: "Other")))
+        let isolated = try await sync.cachedChief(WorkspaceBoundary(connection: h.connection, workspace: other))
+        XCTAssertFalse(isolated.loaded)
+    }
+
     func testUncertainCommitRetriesSameMutationAndConflictReloadsWithoutClobber() async throws {
         let h = try await ChatHarness.make()
         defer { try? FileManager.default.removeItem(at: h.directory) }
@@ -272,11 +305,12 @@ final class AttentionTypesTests: XCTestCase {
     }
 }
 
-private final class PreferenceTower: @unchecked Sendable {
+final class PreferenceTower: @unchecked Sendable {
     let lock = NSLock()
     let workspace: String
     var value: String? = nil
     var version = 0
+    var key = AttentionTypes.key
     var loseResponse = true
     var receipts: Set<String> = []
     var bodies: [Data] = []
@@ -286,7 +320,8 @@ private final class PreferenceTower: @unchecked Sendable {
     func changeElsewhere() { lock.withLock { value = "{\"version\":1,\"disabled\":[\"document\"]}"; version += 1 } }
     func handle(_ request: URLRequest) throws -> (Int, Any) {
         try lock.withLock {
-            XCTAssertTrue(request.url!.path.hasSuffix("/me/preferences/ambulando.attention-types"))
+            if request.url?.lastPathComponent == "sync-encryption" { return (200, ["enabled": false]) }
+            XCTAssertTrue(request.url!.path.hasSuffix("/me/preferences/" + key))
             let signed = try decodeAuthorization(request)
             XCTAssertEqual(signed.kind, 27235)
             if request.httpMethod == "PUT" {
@@ -300,7 +335,7 @@ private final class PreferenceTower: @unchecked Sendable {
                 }
                 if loseResponse { loseResponse = false; throw URLError(.networkConnectionLost) }
             }
-            let row: Any = value.map { ["workspace_id": workspace, "preference_key": AttentionTypes.key, "value": $0, "row_version": version] as [String: Any] } ?? NSNull()
+            let row: Any = value.map { ["workspace_id": workspace, "preference_key": key, "value": $0, "row_version": version] as [String: Any] } ?? NSNull()
             return (200, ["preference": row])
         }
     }
