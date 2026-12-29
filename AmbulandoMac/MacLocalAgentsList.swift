@@ -375,7 +375,12 @@ struct MacCreateAgentSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var reviewing = false
     @State private var name = ""
-    @State private var cli: BYOCLIKind?
+    @State private var provider = "managed"
+    @State private var numesModel = ""
+    @State private var numesContext = 0
+    @State private var pickingModel = false
+    private var cli: BYOCLIKind? { BYOCLIKind(rawValue: provider) }
+    private var numes: Bool { provider == ProviderMode.byoNumes.rawValue }
     @State private var claudeToken = ""
     private var subscription: String? {
         let token = claudeToken.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -393,13 +398,13 @@ struct MacCreateAgentSheet: View {
                 Text("Review access").font(.headline)
                 LabeledContent("Name", value: name)
                 LabeledContent("Base folder", value: folder)
-                LabeledContent("Model access", value: cli?.title ?? "Managed")
+                LabeledContent("Model access", value: numes ? "Numes · " + numesModel : (cli?.title ?? "Managed"))
                 if cli == .claudeCode {
                     LabeledContent("Subscription token", value: subscription == nil ? "None entered" : "Save for this agent")
                 }
                 if let cli { Text(cli.accessNotice) }
                 LabeledContent("Paid by", value: "Owner (you)")
-                Text("Spending starts off. Allow access to your shared credit in Model access.")
+                Text(numes ? "This agent uses your Numes balance." : "Spending starts off. Allow access to your shared credit in Model access.")
                     .font(.caption).foregroundStyle(.secondary)
                 Text("The agent can read AGENTS.md and installed skills here. Review workspace enrolment, trusted authors, folders and internet access in Access after creation.")
             } else {
@@ -408,14 +413,32 @@ struct MacCreateAgentSheet: View {
                     TextField("Socrates", text: $name).textFieldStyle(.roundedBorder).accessibilityIdentifier("agents.new.name")
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    Picker("Model access", selection: $cli) {
-                        Text("Managed").tag(nil as BYOCLIKind?)
+                    Picker("Model access", selection: $provider) {
+                        Text("Managed").tag("managed")
+                        Text("Numes").tag(ProviderMode.byoNumes.rawValue)
                         ForEach(BYOCLIKind.allCases, id: \.self) { kind in
-                            Text(kind.title).tag(Optional(kind))
+                            Text(kind.title).tag(kind.rawValue)
 
                         }
                     }
                     .onChange(of: cli) { if cli != .claudeCode { claudeToken = "" } }
+                    if numes {
+                        if ui.accountAgents.numes.mask == nil {
+                            RouterKeyControls(numes: true)
+                        } else {
+                            Button(numesModel.isEmpty ? "Choose a Numes model…" : numesModel) { pickingModel = true }
+                                .sheet(isPresented: $pickingModel) {
+                                    VStack {
+                                        RouterControls(numes: true, currentModel: numesModel) { id, context in
+                                            numesModel = id
+                                            numesContext = context
+                                            pickingModel = false
+                                        }
+                                        Button("Cancel") { pickingModel = false }
+                                    }.padding().frame(width: 520)
+                                }
+                        }
+                    }
                     if cli == .claudeCode {
                         ClaudeSubscriptionField(draft: $claudeToken)
                         Text("Leave blank to keep using your existing Claude sign-in.").font(.caption)
@@ -440,12 +463,12 @@ struct MacCreateAgentSheet: View {
                 if reviewing { Button("Back") { reviewing = false }.disabled(agent.busy) }
                 if !reviewing {
                     Button("Review access") { reviewing = true }.keyboardShortcut(.defaultAction)
-                        .disabled(slug.isEmpty).accessibilityIdentifier("agents.new.review")
+                        .disabled(slug.isEmpty || (numes && (numesModel.isEmpty || ui.accountAgents.numes.mask == nil))).accessibilityIdentifier("agents.new.review")
                 } else {
                     Button("Create agent") { Task {
                         let scope = model.selectedWorkspaceBoundary
                         if agent.reachability != .connected { await agent.turnOn() }
-                        if await agent.createAgent(model: model, scope: scope, name: name, baseFolder: chosenFolder, cli: cli, claudeToken: subscription) {
+                        if await agent.createAgent(model: model, scope: scope, name: name, baseFolder: chosenFolder, cli: cli, claudeToken: subscription, numesModel: numes ? numesModel : nil, numesContext: numesContext) {
                             claudeToken = ""
                             if let id = agent.selectedAgentId {
                                 ui.accountAgents.requestRefresh()

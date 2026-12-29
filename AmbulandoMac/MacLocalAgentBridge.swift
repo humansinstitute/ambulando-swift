@@ -503,7 +503,7 @@ final class MacLocalAgentBridge {
     }
 
     /// Creates an agent with its own identity and base folder on this computer (the host does the work), then selects it.
-    func createAgent(model: AppModel, scope: WorkspaceBoundary?, name: String, baseFolder: String?, cli: BYOCLIKind? = nil, claudeToken: String? = nil) async -> Bool {
+    func createAgent(model: AppModel, scope: WorkspaceBoundary?, name: String, baseFolder: String?, cli: BYOCLIKind? = nil, claudeToken: String? = nil, numesModel: String? = nil, numesContext: Int = 0) async -> Bool {
         guard let rootClient, !busy else { return false }
         busy = true; defer { busy = false }
         do {
@@ -516,7 +516,11 @@ final class MacLocalAgentBridge {
             let host = rootClient.scoped(to: created.id)
             do {
                 var config = try await host.state().provider
-                if let cli, token == nil {
+                if let numesModel {
+                    config = config.switching(to: .byoNumes)
+                    config.modelId = numesModel
+                    config.routerContext = numesContext
+                } else if let cli, token == nil {
                     config = config.switching(to: .byoCLISDK)
                     config.cliKind = cli
                 }
