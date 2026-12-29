@@ -69,6 +69,15 @@ final class MacRouterAccount {
         }
     }
 
+    func prepareSwitch(_ target: Target, active: () -> Bool) async throws {
+        let stamp = generation
+        guard !saving, let record, active() else { throw CancellationError() }
+        let value = try await record.read()
+        guard active(), stamp == generation, !saving, revision == value.revision else { throw CancellationError() }
+        if !targets.contains(where: { $0.agent == target.agent }) { targets.append(target) }
+        try await target.renew(value.token, revision: value.revision)
+    }
+
     func refresh(_ next: [Target], active: () -> Bool) async {
         guard let record, !saving else { return }
         let stamp = generation

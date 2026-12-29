@@ -140,6 +140,13 @@ final class MacAccountAgents {
                                                     editRevision: pending?.value.revision ?? 0, event: event, controls: controls, verifiedMember: verifiedMember)
                     let proof: AmbulandoLocalAgent.NostrEvent
                     do {
+                        if controls, let pending, pending.value.name == "provider",
+                           let mode = ProviderMode(rawValue: pending.value.displayName),
+                           mode == .byoNumes || mode == .byoOpenRouter, mode != local.0.providerMode {
+                            let account = mode == .byoNumes ? numes : router
+                            try await account.prepareSwitch(.init(client: local.1, owner: owner, origin: target.origin,
+                                                                  agent: target.agent, numes: mode == .byoNumes), active: active)
+                        }
                         let response = try await local.1.management(command)
                         if controls, let pending, let event, let destination,
                            ["enrolWorkspace", "revokeWorkspace"].contains(pending.value.name),
@@ -368,12 +375,12 @@ final class MacAccountAgents {
         if linked != verified { linked = verified }
         if unbound != available { unbound = available }
 
-        let destinations = locals.map {
+        let destinations = locals.filter { $0.0.providerMode == .byoOpenRouter }.map {
             MacRouterAccount.Target(client: $0.1, owner: owner, origin: connection.origin, agent: $0.2)
         }
         await router.refresh(destinations, active: active)
         guard active() else { return }
-        let numesTargets = locals.map {
+        let numesTargets = locals.filter { $0.0.providerMode == .byoNumes }.map {
             MacRouterAccount.Target(client: $0.1, owner: owner, origin: connection.origin, agent: $0.2, numes: true)
         }
         await numes.refresh(numesTargets, active: active)

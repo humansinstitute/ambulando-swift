@@ -374,21 +374,30 @@ public actor LocalAgentRegistry {
         guard let engine = engines[id] else { return }
         guard removing.insert(id).inserted else { throw LocalAgentError.message("Agent removal in progress.") }
         defer { removing.remove(id) }
-        // Release the agent's server-side subscriptions first so a removed agent stops receiving addressed notifications.
-        for binding in try engine.db.listBindings() {
-            try await engine.revokeWorkspaceEnrollment(bindingId: binding.id, requireConfirmation: true)
-        }
+        let enabled = try engine.db.desiredState() == .enabled
         try await engine.stop()
-        await engine.shutdown()
-        let restore = try await engine.removeKeysForRegistry()
-        let previous = records
-        records.removeAll { $0.id == id }
-        do { try persist() }
-        catch {
-            records = previous
-            try restore()
-            throw LocalAgentError.message("Registry update failed. Keys restored. Retry deletion.")
+        do {
+            // Keep enrollment and cursor durable. A failed removal can resubscribe on the next poll.
+            for var binding in try engine.db.listBindings() {
+                guard let subscription = binding.subscriptionId else { continue }
+                try await engine.nstackClient.revokeSubscription(binding: binding, subscriptionId: subscription)
+                binding.subscriptionId = nil
+                try engine.db.saveBinding(binding)
+            }
+            let restore = try await engine.removeKeysForRegistry()
+            let previous = records
+            records.removeAll { $0.id == id }
+            do { try persist() }
+            catch {
+                records = previous
+                try restore()
+                throw LocalAgentError.message("Registry update failed. Keys restored. Retry deletion.")
+            }
+        } catch {
+            if enabled { try await engine.start() }
+            throw error
         }
+        await engine.shutdown()
         engines[id] = nil
     }
 

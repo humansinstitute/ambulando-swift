@@ -25,6 +25,12 @@ public actor CLISDKAdapter {
         self.login = login
     }
 
+    func signedClaudeLauncher(_ path: String?) -> Bool {
+        guard let login, let executable = Self.discoverExecutable(for: .claudeCode, overridePath: path, home: login.home),
+              let target = login.trustedTarget(executable) else { return false }
+        return ClaudeSubscription.official(URL(fileURLWithPath: target))
+    }
+
     private var acp: AntigravityTurn?
     private var activeProcess: ManagedProcess?
 

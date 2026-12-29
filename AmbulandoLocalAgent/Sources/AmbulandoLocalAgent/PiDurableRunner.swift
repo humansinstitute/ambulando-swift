@@ -168,7 +168,7 @@ public actor PiDurableRunner {
     private let db: LocalAgentDatabase
     private let providerAccount: String
     private let routerKey: (@Sendable (ProviderMode) async -> String?)?
-    private var usingRouter = false
+    private var runningMode: ProviderMode?
     private let session: URLSession
     private var activeProcess: ManagedProcess?
     private var activeRunHadInternet = false
@@ -245,10 +245,10 @@ public actor PiDurableRunner {
         throw LocalAgentError.message("Pi Durable probe exited without result: \(proc.stderrDiagnostic)")
     }
 
-    var isRunningRouter: Bool { usingRouter && activeProcess != nil }
+    func isRunningRouter(_ mode: ProviderMode) -> Bool { runningMode == mode && activeProcess != nil }
 
-    func cancelRouter() async {
-        if usingRouter { await cancelActive() }
+    func cancelRouter(_ mode: ProviderMode) async {
+        if runningMode == mode { await cancelActive() }
     }
 
     public func cancelActive() async {
@@ -330,7 +330,7 @@ public actor PiDurableRunner {
             environment: cleanChildEnvironment(scratchDir: scratch),
             directory: routineSave == nil ? workDir : scratch.path
         )
-        usingRouter = provider.mode.usesRouter
+        runningMode = provider.mode
         activeProcess = proc
         activeRunHadInternet = internetAllowedNow
 

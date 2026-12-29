@@ -21,17 +21,18 @@ public actor LocalAgentHostEngine {
     /// every other agent has its own identity and provider-key accounts.
     public nonisolated let agentKey: String
     private let claudeAccount: String
-    private var probe: @Sendable (ProviderMode, String) async throws -> Void = { mode, key in
+    private var probe: @Sendable (ProviderMode, String) async throws -> [String: Int] = { mode, key in
         switch mode {
-        case .byoNumes: _ = try await RouterDirectory.numesModels(key)
+        case .byoNumes: return Dictionary(uniqueKeysWithValues: try await RouterDirectory.numesModels(key).prefix(64).map { ($0.id, $0.context_length) })
         case .byoOpenRouter: try await RouterDirectory.validate(key)
         case .byoCLISDK: try await ClaudeSubscription.checkAccess(key)
         case .managedTinfoil: throw CancellationError()
         }
+        return [:]
     }
 
     #if DEBUG
-    func setTestProbe(_ check: @escaping @Sendable (ProviderMode, String) async throws -> Void) {
+    func setTestProbe(_ check: @escaping @Sendable (ProviderMode, String) async throws -> [String: Int]) {
         probe = check
     }
     #endif
@@ -464,7 +465,7 @@ public actor LocalAgentHostEngine {
                 guard !Task.isCancelled else { return }
                 await self?.invalidateRouter(expiredOnly: true)
             }
-            if changed { await cancelRouterWorkers() }
+            if changed { await cancelRouterWorkers(.byoNumes) }
             return
         }
         let changed = try await routerAccess.replace(grant.token, revision: grant.revision)
@@ -476,22 +477,22 @@ public actor LocalAgentHostEngine {
                 await self?.invalidateRouter(expiredOnly: true)
             }
         }
-        if changed { await cancelRouterWorkers() }
+        if changed { await cancelRouterWorkers(.byoOpenRouter) }
     }
 
     private func invalidateRouter(expiredOnly: Bool = false) async {
-        if await numesAccess.invalidate(expiredOnly: expiredOnly) { numesModels = [:]; await cancelRouterWorkers() }
-        if await routerAccess.invalidate(expiredOnly: expiredOnly) { await cancelRouterWorkers() }
+        if await numesAccess.invalidate(expiredOnly: expiredOnly) { numesModels = [:]; await cancelRouterWorkers(.byoNumes) }
+        if await routerAccess.invalidate(expiredOnly: expiredOnly) { await cancelRouterWorkers(.byoOpenRouter) }
     }
 
-    private func cancelRouterWorkers() async {
+    private func cancelRouterWorkers(_ mode: ProviderMode) async {
         for (id, worker) in workers {
-            if await worker.pi?.isRunningRouter == true {
+            if await worker.pi?.isRunningRouter(mode) == true {
                 tasks[id]?.cancel()
-                await worker.pi?.cancelRouter()
+                await worker.pi?.cancelRouter(mode)
             }
         }
-        await piRunner?.cancelRouter()
+        await piRunner?.cancelRouter(mode)
     }
 
     func setOpenRouterAPIKey(_ key: String) throws {
@@ -2405,17 +2406,20 @@ public struct ManagementCommand: Codable, Sendable {
 }
 
 extension LocalAgentHostEngine {
-    private struct NeedsAccess: Error { let mode: ProviderMode }
+    private struct NeedsAccess: Error { let mode: ProviderMode; var path: String? = nil }
 
-    private func verifyAccess(_ mode: ProviderMode) async -> Bool {
+    private func verifyAccess(_ mode: ProviderMode, path: String?) async -> Bool {
         guard networkSatisfied, !isShutDown else { return false }
         do {
             let lease = mode == .byoNumes ? numesAccess : routerAccess
             let token = mode.usesRouter ? await lease.current() : try savedClaudeToken()
             guard let token else { return false }
-            try await probe(mode, token)
+            if mode == .byoCLISDK, !(await cliAdapter.signedClaudeLauncher(path)) { return false }
+            let models = try await probe(mode, token)
             let current = mode.usesRouter ? await lease.current() : try savedClaudeToken()
-            return current == token && networkSatisfied && !isShutDown && !Task.isCancelled
+            guard current == token, networkSatisfied, !isShutDown, !Task.isCancelled else { return false }
+            if mode == .byoNumes { numesModels = models }
+            return true
         } catch { return false }
     }
 
@@ -2427,7 +2431,7 @@ extension LocalAgentHostEngine {
             response = try managementTransaction(command, device: device, routerReady: routerReady, effect: &effect)
         } catch let challenge as NeedsAccess {
             // Never hold SQLite across a network probe. Repeat signature, replay and base checks.
-            let verified = await verifyAccess(challenge.mode)
+            let verified = await verifyAccess(challenge.mode, path: challenge.path)
             response = try managementTransaction(command, device: device, routerReady: routerReady,
                                                  verified: verified, effect: &effect)
         }
@@ -2506,7 +2510,7 @@ extension LocalAgentHostEngine {
         let invalid = ManagementProfile.Failure.invalid
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        func project() throws -> ManagementRuntime {
+        func project(routerReady: Bool) throws -> ManagementRuntime {
             let state = try stateSnapshot()
             var value = ManagementRuntime()
             value.version = state.health.version
@@ -2568,7 +2572,7 @@ extension LocalAgentHostEngine {
             let edit = try ManagementProfile.parse(proof.content, target: target, revision: command.editRevision,
                                                    snapshot: false, controls: true)
             guard edit.durable || proof.created_at >= now - 180, let action = ManagementProfile.Action(rawValue: edit.name) else { throw invalid }
-            let before = try project()
+            let before = try project(routerReady: routerReady)
             let destination = edit.displayName
             let connected = before.workspaces?.contains(destination) == true
             if let completed = command.completedWorkspaceEvent {
@@ -2598,7 +2602,7 @@ extension LocalAgentHostEngine {
                     let claude = (action == .cli && destination == BYOCLIKind.claudeCode.rawValue) ||
                         (action == .cliPath && edit.about == BYOCLIKind.claudeCode.rawValue)
                     if verified == nil {
-                        if claude { throw NeedsAccess(mode: .byoCLISDK) }
+                        if claude { throw NeedsAccess(mode: .byoCLISDK, path: action == .cliPath && destination != "automatic" ? destination : nil) }
                         if action == .provider, let mode = destinationMode, mode.usesRouter {
                             throw NeedsAccess(mode: mode)
                         }
@@ -2614,7 +2618,7 @@ extension LocalAgentHostEngine {
             }
             try saveReceipt(receipt, create: false)
         }
-        var projection = try project()
+        var projection = try project(routerReady: effect == .provider ? verified == true : routerReady)
         projection.workspaceAuthorization = authorization
         var result = ManagementProfile(target: target, revision: command.snapshotRevision,
             base: try base(projection, receipt.generation), request: receipt.controlsRequest ?? "",
@@ -2640,7 +2644,13 @@ extension LocalAgentHostEngine {
         case .provider:
             guard let mode = ProviderMode(rawValue: argument), mode != .byoCLISDK,
                   before.piAvailable else { return false }
-            try db.setProviderConfig(provider.switching(to: mode))
+            provider = provider.switching(to: mode)
+            if mode == .byoNumes {
+                guard let first = numesModels.keys.sorted().first else { return false }
+                if numesModels[provider.modelId] == nil { provider.modelId = first }
+                provider.routerContext = numesModels[provider.modelId]
+            }
+            try db.setProviderConfig(provider)
         case .routerModel:
             guard provider.mode.usesRouter, MachineModels.valid(argument), argument.contains("/"),
                   let context = Int(edit.about), (8192...16777216).contains(context) else { return false }

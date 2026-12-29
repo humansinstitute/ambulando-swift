@@ -229,6 +229,7 @@ final class ManagementWireTests: XCTestCase {
         }
         await reopened.setTestProbe { mode, token in
             guard token == "fixture-" + mode.rawValue else { throw CancellationError() }
+            return ["example/numes": 65536]
         }
         func lease(_ mode: ProviderMode, _ token: String) async throws {
             try await reopened.grantRouter(.init(owner: owner, origin: target.origin, agent: agent,
@@ -240,6 +241,8 @@ final class ManagementWireTests: XCTestCase {
         try await lease(.byoNumes, "fixture-" + ProviderMode.byoNumes.rawValue)
         let numes = try await submit(durableControl(deniedKey.command(.provider, argument: ProviderMode.byoNumes.rawValue, subject: "", sequence: 18)))
         XCTAssertEqual(numes.runtime?.provider, ProviderMode.byoNumes.rawValue)
+        XCTAssertEqual(numes.runtime?.model, "example/numes")
+        XCTAssertEqual(try reopened.db.providerConfig().routerContext, 65536)
         try await lease(.byoOpenRouter, "fixture-" + ProviderMode.byoOpenRouter.rawValue)
         let router = try await submit(durableControl(numes.command(.provider, argument: ProviderMode.byoOpenRouter.rawValue, subject: "", sequence: 19)))
         XCTAssertFalse(try router.content().contains("fixture-byo"))
@@ -281,7 +284,7 @@ final class ManagementWireTests: XCTestCase {
         try await reopened.updateClaudeToken("fixture-" + ProviderMode.byoCLISDK.rawValue)
         let claude = try await submit(durableControl(rejectedCLI.command(.cliPath, argument: executable.path, subject: BYOCLIKind.claudeCode.rawValue, sequence: 25)))
         XCTAssertFalse(try claude.content().contains("fixture-byo"))
-        XCTAssertEqual(claude.runtime?.provider, ProviderMode.byoCLISDK.rawValue)
-        XCTAssertEqual(claude.runtime?.model, "")
+        XCTAssertEqual(claude.status, "rejected")
+        XCTAssertEqual(claude.runtime?.provider, ready.runtime?.provider)
     }
 }
