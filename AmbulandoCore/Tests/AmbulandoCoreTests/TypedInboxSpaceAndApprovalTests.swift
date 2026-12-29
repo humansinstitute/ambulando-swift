@@ -194,6 +194,37 @@ final class TypedInboxSpaceTests: XCTestCase {
         XCTAssertTrue(text.contains("45e24eefaab6f24fc589305d70531112219c2b22a18248d0bbec7d05f65900ab"))
     }
 
+    func testMemberHandoffFailsClosedAndResumesWithoutRegranting() async throws {
+        let port = MemoryTypedPort(members: [me, ann], creator: me)
+        let manager = space(port)
+        _ = try await manager.ensure(cosNpub: nil)
+        let member = TypedInboxSpace(port: port, viewerNpub: ann.npub, owner: pkg.ownerPermissions, chiefOfStaff: pkg.chiefOfStaffPermissions)
+        port.failGrants = true
+        do {
+            try await manager.prepareMemberInbox(workspace: TypedWorld.ws, recipient: ann.npub)
+            XCTFail("Expected interrupted setup")
+        } catch TowerError.http(403, _, _) {}
+        port.failGrants = false
+        let count = port.writes.count
+        guard case .unsafe = try await member.ensure(cosNpub: nil) else { return XCTFail() }
+        XCTAssertEqual(port.writes.count, count)
+        try await manager.prepareMemberInbox(workspace: TypedWorld.ws, recipient: ann.npub)
+        XCTAssertEqual(Array(port.writes.dropFirst(count)), ["remove:" + me.actorId])
+        guard case .ready(let channel, _) = try await member.ensure(cosNpub: nil) else { return XCTFail() }
+        XCTAssertEqual(port.grantsFor(channel.id), [ann.actorId: pkg.ownerPermissions])
+        XCTAssertEqual(port.channelList.count, 2)
+        XCTAssertEqual(port.scopeList.count, 1)
+        XCTAssertNotEqual(channel.name, port.channelList.first?.name)
+    }
+
+    func testScopeAndChannelStagesDistinguishWrites() {
+        for resource in ["scope", "channel"] {
+            let path = "/workspaces/test/" + resource + "s"
+            XCTAssertEqual(TowerClient.stage(path), resource + " list")
+            XCTAssertEqual(TowerClient.stage(path, method: "POST"), resource + " creation")
+        }
+    }
+
     func testProvisioningCreatesAPrivateChannelWhoseGrantsAreExactlyTheReviewedOnes() async throws {
         let port = MemoryTypedPort(members: [me, rick], creator: me)
         guard case .ready(let channel, let cos) = try await space(port).ensure(cosNpub: rick.npub) else { return XCTFail() }

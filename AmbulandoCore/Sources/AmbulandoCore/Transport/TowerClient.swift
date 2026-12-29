@@ -221,11 +221,11 @@ public struct TowerClient: Sendable {
         return line.count > 80 ? String(line.prefix(80)) + "…" : line
     }
 
-    static func stage(_ path: String) -> String? {
+    static func stage(_ path: String, method: String = "GET") -> String? {
         if path == "/.well-known/nstack.json" { return "service discovery" }
         if path.hasSuffix("/flightdeck-pg/workspaces") { return "workspace discovery" }
-        if path.hasSuffix("/scopes") { return "scope list" }
-        if path.hasSuffix("/channels") { return "channel list" }
+        if path.hasSuffix("/scopes") { return method == "POST" ? "scope creation" : "scope list" }
+        if path.hasSuffix("/channels") { return method == "POST" ? "channel creation" : "channel list" }
         if path.hasSuffix("/messages") { return "messages" }
         if path.hasSuffix("/threads") || path.contains("/threads/") { return "threads" }
         if path.hasSuffix("/members") { return "member directory" }
@@ -255,7 +255,7 @@ public struct TowerClient: Sendable {
         let (data, response) = try await transport.send(request)
         let roundTrip = Double(clock_gettime_nsec_np(CLOCK_MONOTONIC) &- started) / 1e9
         try Task.checkCancellation()
-        try Self.check(data, response, path: path)
+        try Self.check(data, response, path: path, method: request.httpMethod ?? "GET")
         return (data, ServerClock.httpDate(response.value(forHTTPHeaderField: "Date")), roundTrip)
     }
 
@@ -334,7 +334,7 @@ public struct TowerClient: Sendable {
         let (data, response) = try await transport.send(request)
         try Task.checkCancellation()
         await observeRejection(response.statusCode, data, path: path)
-        try Self.check(data, response, path: path)
+        try Self.check(data, response, path: path, method: request.httpMethod ?? "GET")
         return try await revealed(data, path: path, appNpub: request.value(forHTTPHeaderField: "x-flightdeck-pg-app-npub"))
     }
 
@@ -406,11 +406,11 @@ public struct TowerClient: Sendable {
         return row.values.contains(where: containsEnvelope)
     }
 
-    private static func check(_ data: Data, _ response: HTTPURLResponse, path: String) throws {
+    private static func check(_ data: Data, _ response: HTTPURLResponse, path: String, method: String) throws {
         guard (200..<300).contains(response.statusCode) else {
             let failure = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             throw TowerError.http(status: response.statusCode, code: failure?["code"] as? String ?? failure?["error"] as? String,
-                                  stage: Self.stage(path))
+                                  stage: Self.stage(path, method: method))
         }
     }
 

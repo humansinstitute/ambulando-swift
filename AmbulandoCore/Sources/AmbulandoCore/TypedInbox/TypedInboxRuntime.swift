@@ -58,6 +58,12 @@ public struct TypedInboxRuntime: Sendable {
         return TypedInboxRuntime(sender: sender, installation: installation, package: package, chiefOfStaffPackage: cos, boundary: boundary, transport: transport, signer: pinned)
     }
 
+    public func prepareMemberInbox(recipient: String) async throws {
+        guard let inbox = sender.inbox as? TypedPersonalInboxEngine else { throw TowerError.malformed("Inbox") }
+        try await inbox.requireBoundary()
+        try await inbox.space.prepareMemberInbox(workspace: boundary.workspaceId, recipient: recipient)
+    }
+
     /// The manager's approval, built only for the confirming tap. It reaches nothing but this workspace's and application's manifest routes.
     public func approval() throws -> TypedInboxApproval {
         TypedInboxApproval(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer, workspaceId: boundary.workspaceId,

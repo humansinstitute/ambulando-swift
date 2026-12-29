@@ -191,6 +191,38 @@ public struct TypedInboxSpace: Sendable {
         return .ready(channel: channel, cosActorId: cos)
     }
 
+    /// Explicit workspace owner action. The typed server always adds the creator. Until
+    /// that grant is removed the recipient refuses to use the empty channel.
+    func prepareMemberInbox(workspace: String, recipient: String) async throws {
+        let people = try await port.members().filter { $0.workspaceId == workspace && $0.kind == "human" }
+        guard let me = people.first(where: { $0.npub == viewerNpub }),
+              let target = people.first(where: { $0.npub == recipient }), target.actorId != me.actorId else {
+            throw PersonalInboxValidationError("invalid_inbox_member", message: "Refresh the workspace and choose another person.")
+        }
+        let scope: ScopeRecord
+        if let existing = try await findScope() { scope = existing }
+        else { scope = try await port.createScope(name: Self.scopeName, description: "Personal capture Inbox") }
+        guard scope.workspaceId == workspace, Self.isInboxScope(scope) else { throw TowerError.malformed("Inbox scope") }
+        let name = "Inbox (" + SHA256Hex.of(Data(recipient.utf8)).prefix(16) + ")"
+        let channel: ChannelRecord
+        let visible = try await port.channels(scopeId: scope.id)
+        if let existing = visible.first(where: { Self.isChannel($0, of: recipient) || $0.name == name }) {
+            channel = existing
+        } else {
+            channel = try await port.createChannel(scopeId: scope.id, name: name, description: "Private Inbox",
+                metadata: Self.channelMetadata(owner: recipient, instructions: try instructions()), grants: [target.actorId: owner])
+        }
+        guard channel.workspaceId == workspace, channel.scopeId == scope.id, channel.name == name,
+              Self.isChannel(channel, of: recipient) else { throw TowerError.malformed("Inbox channel") }
+        let grants = try await port.grants(channelId: channel.id)
+        guard grants.count == 2, !grants.contains(where: { $0.isGroup }),
+              grants.contains(where: { $0.actorId == target.actorId && ($0.npub == nil || $0.npub == recipient) && $0.permissions == owner }),
+              grants.contains(where: { $0.actorId == me.actorId && ($0.npub == nil || $0.npub == viewerNpub) && $0.permissions.contains("channel.grants.manage") }) else {
+            throw PersonalInboxValidationError("unexpected_inbox_access", message: "Inbox access could not be verified. No grants were changed.")
+        }
+        try await port.removeGrant(channelId: channel.id, actorId: me.actorId)
+    }
+
     /// Idempotently provisions the scope (when none) and channel, then makes both principals' bundles exactly the reviewed ones.
     public func ensure(cosNpub: String?) async throws -> TypedInboxSpaceState {
         let members = try await port.members()
@@ -215,12 +247,15 @@ public struct TypedInboxSpace: Sendable {
                                                    metadata: Self.channelMetadata(owner: viewerNpub, instructions: try instructions()), grants: cos.map { [$0.actorId: chiefOfStaff] } ?? [:])
         }
         guard var channel else { throw TowerError.malformed("channel") }
-        channel = try await withDefaultInstructions(channel)
         // Tower gives a channel's creator its default bundle; the reviewed owner bundle excludes the producer permission.
         let grants = try await port.grants(channelId: channel.id)
+        let agentIds = Set(members.filter { $0.kind == "agent" }.map(\.actorId))
+        guard grants.allSatisfy({ !$0.isGroup && ($0.actorId == me.actorId || $0.npub == viewerNpub || agentIds.contains($0.actorId ?? "")) }) else {
+            return .unsafe("Another person or group still has access. Ask the workspace owner to finish private Inbox setup.")
+        }
+        channel = try await withDefaultInstructions(channel)
         let mine = grants.first { !$0.isGroup && ($0.actorId == me.actorId || $0.npub == viewerNpub) }
         if mine == nil || mine?.permissions != owner { try await port.replaceGrant(channelId: channel.id, actorId: me.actorId, permissions: owner) }
-        let agentIds = Set(members.filter { $0.kind == "agent" }.map(\.actorId))
         for g in grants {
             guard let id = g.actorId, !g.isGroup, id != me.actorId, agentIds.contains(id) else { continue }
             if cos == nil || id != cos?.actorId { try await port.removeGrant(channelId: channel.id, actorId: id) }   // a previously assigned agent
@@ -309,6 +344,7 @@ public struct TowerTypedInboxPort: TypedInboxPort {
     }
 
     public func removeGrant(channelId: String, actorId: String) async throws {
-        _ = try await send("DELETE", try grantsPath(channelId) + "/person/" + TowerAPI.uuid(actorId.lowercased()))
+        let result = try await send("DELETE", try grantsPath(channelId) + "/person/" + TowerAPI.uuid(actorId.lowercased()))
+        guard (result["revoked"]?.number ?? 0) > 0 else { throw TowerError.malformed("Inbox grant removal") }
     }
 }

@@ -255,6 +255,14 @@ private struct WorkspaceAdministrationPage: View {
                         VStack(alignment: .leading) {
                             Text(row.title); Text(row.detail).font(.amb(.caption)).foregroundStyle(.secondary)
                             #if os(macOS)
+                            if connection.signerNpub == workspace.ownerNpub,
+                               let recipient = row.fields["npub"], recipient != connection.signerNpub,
+                               row.fields["kind"] == "human", row.fields["role"] != "agent",
+                               let boundary = try? WorkspaceBoundary(connection: connection, workspace: workspace),
+                               let typed = model.enabledWorkspaceEntries.first(where: { $0.boundary == boundary && $0.enabled })?.runtime?.typedInbox {
+                                MemberInboxSetup(runtime: typed, recipient: recipient, name: row.title)
+                                    .id(boundary.id + recipient)
+                            }
                             NavigationLink("Where they have access") {
                                 MacAccessReview(workspace: workspace, connection: connection, subject: row, isGroup: false)
                             }
@@ -1006,3 +1014,40 @@ private struct WorkspaceMemberRemovalConsequences: View {
         return "Revoke: \(permission) · \(resource)"
     }
 }
+
+#if os(macOS)
+private struct MemberInboxSetup: View {
+    let runtime: TypedInboxRuntime
+    let recipient: String
+    let name: String
+    @State private var confirm = false
+    @State private var working = false
+    @State private var message = ""
+
+    var body: some View {
+        Button("Set up private Inbox") { confirm = true }
+            .disabled(working)
+            .alert("Set up a private Inbox for " + name + "?", isPresented: $confirm) {
+                Button("Cancel", role: .cancel) {}
+                Button("Set up") {
+                    working = true
+                    message = "Checking Inbox access…"
+                    Task {
+                        defer { working = false }
+                        do {
+                            try await runtime.prepareMemberInbox(recipient: recipient)
+                            message = "Your setup access was removed. Ask the member to reopen Inbox."
+                        } catch TowerError.http(409, _, _) {
+                            message = "An Inbox may already exist. Ask the member to reopen Inbox before retrying."
+                        } catch {
+                            message = "Setup incomplete. " + error.localizedDescription + " Retry to check access."
+                        }
+                    }
+                }
+            } message: {
+                Text("Only use this for a member who cannot create their Inbox. This creates an empty channel and removes your temporary setup access. If interrupted, retry here to finish.\n" + recipient)
+            }
+        if !message.isEmpty { Text(message).font(.footnote) }
+    }
+}
+#endif
