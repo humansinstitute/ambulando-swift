@@ -477,9 +477,11 @@ struct SidebarContent: View {
                     SidebarHeading(text: "DMs")
                     TimelineView(.periodic(from: .now, by: 30)) { clock in
                         let recent = SidebarNavigation.recentDirectMessages(dms, activity: valid ? nav.conversationActivity : [:], now: clock.date)
-                        ForEach(recent) { channel in
-                            ChannelRow(channel: channel, label: nav.label(channel), unread: nav.unread.contains(channel.id),
-                                       active: activeChannel == channel.id, identifierPrefix: "sidebar.recentDM")
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(recent) { channel in
+                                ChannelRow(channel: channel, label: nav.label(channel), unread: nav.unread.contains(channel.id),
+                                           active: activeChannel == channel.id, identifierPrefix: "sidebar.recentDM")
+                            }
                         }
                     }
                     Button { directoryExpanded.toggle() } label: {
