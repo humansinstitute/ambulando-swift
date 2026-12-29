@@ -250,6 +250,12 @@ private struct WorkspaceAdministrationPage: View {
                         }
                     }.onDisappear { privateInvite = "" }
                 }
+                if admin {
+                    Section("Agent access") {
+                        AgentRemovalButton(workspace: workspace, connection: connection, initial: nil)
+                        Text("Includes offline agents and legacy Autopilot memberships.").font(.caption)
+                    }
+                }
                 Section("Workspace members") {
                     ForEach(filtered(members.value)) { row in
                         VStack(alignment: .leading) {
@@ -1051,3 +1057,145 @@ private struct MemberInboxSetup: View {
     }
 }
 #endif
+
+struct AgentRemovalButton: View {
+    let workspace: WorkspaceRecord
+    let connection: ConnectionRecord
+    let initial: String?
+    @State private var presented = false
+
+    var body: some View {
+        Button(initial == nil ? "Remove agents from workspace…" : "Remove from workspace…", role: .destructive) {
+            presented = true
+        }
+        .sheet(isPresented: $presented) {
+            NavigationStack {
+                AgentRemovalReview(workspace: workspace, connection: connection, initial: initial)
+            }
+            #if os(macOS)
+            .frame(minWidth: 540, minHeight: 460)
+            #endif
+        }
+        .id([workspace.id, workspace.appNpub, connection.id, initial ?? ""])
+    }
+}
+
+private struct AgentRemovalReview: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let workspace: WorkspaceRecord
+    let connection: ConnectionRecord
+    let initial: String?
+    @State private var agents: [AdministrationRow] = []
+    @State private var selected: Set<String> = []
+    @State private var previews: [WorkspaceMemberRemoval] = []
+    @State private var confirmations: [String: String] = [:]
+    @State private var completed: Set<String> = []
+    @State private var phase = ManagementPhase.idle
+    @State private var confirm = false
+    @State private var submitted = false
+
+    private var current: Bool {
+        model.connection?.id == connection.id && model.selectedWorkspace?.id == workspace.id &&
+        model.selectedWorkspace?.appNpub == workspace.appNpub && model.membership?.isAdmin == true
+    }
+
+    var body: some View {
+        Form {
+            Section(workspace.label) {
+                Text("Workspace access will be revoked. History, device keys and other workspaces are preserved.")
+                if !current { Text("Access or workspace changed. Close and reopen this review.") }
+            }
+            if previews.isEmpty {
+                Section("Select agents") {
+                    ForEach(agents) { row in
+                        Toggle(isOn: Binding(get: { selected.contains(row.id) }, set: { enabled in
+                            if enabled { selected.insert(row.id) } else { selected.remove(row.id) }
+                        })) {
+                            Text(row.title)
+                            Text(row.fields["npub"] ?? "").font(.caption)
+                        }
+                    }
+                    Button("Preview removal (\(selected.count))") { Task { await preview() } }
+                        .disabled(selected.isEmpty)
+                }
+            } else {
+                ForEach(previews, id: \.actor) { item in
+                    Section(agents.first(where: { $0.id == item.actor })?.title ?? "Agent") {
+                        Text(item.npub).textSelection(.enabled)
+                        if submitted {
+                            Text(completed.contains(item.actor) ? "Removed" : "Removal unconfirmed")
+                        } else {
+                            WorkspaceMemberRemovalConsequences(preview: item)
+                            TextField("Enter the exact full npub", text: $confirmations[item.actor, default: ""]).noCapitalization()
+                        }
+                    }
+                }
+                if !submitted {
+                    Button("Remove from workspace", role: .destructive) { confirm = true }
+                        .disabled(!previews.allSatisfy { confirmations[$0.actor] == $0.npub })
+                }
+            }
+        }
+        .macGroupedForm()
+        .disabled(!current || phase.isWorking)
+        .navigationTitle("Remove workspace agents")
+        .modifier(ManagementStatusInset(phase: phase))
+        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Close") { dismiss() }.disabled(phase.isWorking) } }
+        .interactiveDismissDisabled(phase.isWorking)
+        .confirmationDialog("Remove \(previews.count) agent(s) from \(workspace.label)?", isPresented: $confirm, titleVisibility: .visible) {
+            Button("Confirm removal", role: .destructive) { Task { await remove() } }
+        } message: { Text("Each removal takes effect immediately. If one fails, the remaining requests will stop.") }
+        .task { await load() }
+    }
+
+    private func load() async {
+        guard current, let manager = model.manager, let store = model.store else { return }
+        phase = .working("Checking workspace membership…")
+        do {
+            try await manager.refreshAdministration(connection, workspace, list: .members)
+            let rows = try await store.reader.administrationRows(connection: connection.id, workspace: workspace.id, list: .members)
+            guard current else { return }
+            agents = rows.filter { row in
+                guard let npub = row.removableAgentNpub(owner: workspace.ownerNpub, signer: connection.signerNpub) else { return false }
+                return initial == nil || initial == npub
+            }
+            if initial != nil { selected = Set(agents.map(\.id)) }
+            phase = agents.isEmpty ? .done("No matching removable agent membership.") : .idle
+        } catch { phase = .failed(.unexpected(error.localizedDescription)) }
+    }
+
+    private func preview() async {
+        guard current, !phase.isWorking, let manager = model.manager else { return }
+        phase = .working("Checking access…")
+        do {
+            var results: [WorkspaceMemberRemoval] = []
+            for row in agents where selected.contains(row.id) {
+                guard current, let npub = row.fields["npub"] else { throw CancellationError() }
+                results.append(try await manager.previewMemberRemoval(connection, workspace, actor: row.id, npub: npub))
+            }
+            previews = results
+            phase = .idle
+        } catch { phase = .failed(.unexpected(error.localizedDescription)) }
+    }
+
+    private func remove() async {
+        guard current, !submitted, let manager = model.manager else { return }
+        submitted = true
+        phase = .working("Removing agents…")
+        do {
+            for item in previews {
+                guard current, !Task.isCancelled, let exact = confirmations[item.actor] else { throw CancellationError() }
+                try await manager.removeMember(item, confirmNpub: exact)
+                completed.insert(item.actor)
+            }
+            phase = .done("Removed \(completed.count) agent(s).")
+        } catch {
+            phase = .failed(.unexpected("Stopped after \(completed.count) confirmed removals. Refresh before retrying. \(error.localizedDescription)"))
+        }
+        confirmations.removeAll()
+        guard current else { return }
+        try? await manager.refreshAdministration(connection, workspace, list: .members)
+        try? await manager.refreshAdministration(connection, workspace, list: .groups)
+    }
+}

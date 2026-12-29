@@ -21,6 +21,22 @@ public actor LocalAgentHostEngine {
     /// every other agent has its own identity and provider-key accounts.
     public nonisolated let agentKey: String
     private let claudeAccount: String
+    private var probe: @Sendable (ProviderMode, String) async throws -> [String: Int] = { mode, key in
+        switch mode {
+        case .byoNumes: return Dictionary(uniqueKeysWithValues: try await RouterDirectory.numesModels(key).prefix(64).map { ($0.id, $0.context_length) })
+        case .byoOpenRouter: try await RouterDirectory.validate(key)
+        case .byoCLISDK: try await ClaudeSubscription.checkAccess(key)
+        case .managedTinfoil: throw CancellationError()
+        }
+        return [:]
+    }
+
+    #if DEBUG
+    func setTestProbe(_ check: @escaping @Sendable (ProviderMode, String) async throws -> [String: Int]) {
+        probe = check
+    }
+    #endif
+
     let savedClaudeToken: @Sendable () throws -> String?
     private let numesAccess = RouterAccess()
     private var numesExpiry: Task<Void, Never>?
@@ -437,7 +453,7 @@ public actor LocalAgentHostEngine {
     func grantRouter(_ grant: RouterGrant, numes: Bool = false) async throws {
         let command = SettingsCommand(owner: grant.owner, origin: grant.origin, agent: grant.agent, link: false, edit: nil)
         guard try accountSettings(command) != nil else { throw LocalAgentError.message("Link this agent first.") }
-        guard grant.token == nil || (networkSatisfied && !isShutDown && (try? db.providerConfig())?.mode == (numes ? .byoNumes : .byoOpenRouter)) else {
+        guard grant.token == nil || (networkSatisfied && !isShutDown) else {
             throw LocalAgentError.message("OpenRouter access unavailable.")
         }
         if numes {
@@ -449,7 +465,7 @@ public actor LocalAgentHostEngine {
                 guard !Task.isCancelled else { return }
                 await self?.invalidateRouter(expiredOnly: true)
             }
-            if changed { await cancelRouterWorkers() }
+            if changed { await cancelRouterWorkers(.byoNumes) }
             return
         }
         let changed = try await routerAccess.replace(grant.token, revision: grant.revision)
@@ -461,22 +477,22 @@ public actor LocalAgentHostEngine {
                 await self?.invalidateRouter(expiredOnly: true)
             }
         }
-        if changed { await cancelRouterWorkers() }
+        if changed { await cancelRouterWorkers(.byoOpenRouter) }
     }
 
     private func invalidateRouter(expiredOnly: Bool = false) async {
-        if await numesAccess.invalidate(expiredOnly: expiredOnly) { numesModels = [:]; await cancelRouterWorkers() }
-        if await routerAccess.invalidate(expiredOnly: expiredOnly) { await cancelRouterWorkers() }
+        if await numesAccess.invalidate(expiredOnly: expiredOnly) { numesModels = [:]; await cancelRouterWorkers(.byoNumes) }
+        if await routerAccess.invalidate(expiredOnly: expiredOnly) { await cancelRouterWorkers(.byoOpenRouter) }
     }
 
-    private func cancelRouterWorkers() async {
+    private func cancelRouterWorkers(_ mode: ProviderMode) async {
         for (id, worker) in workers {
-            if await worker.pi?.isRunningRouter == true {
+            if await worker.pi?.isRunningRouter(mode) == true {
                 tasks[id]?.cancel()
-                await worker.pi?.cancelRouter()
+                await worker.pi?.cancelRouter(mode)
             }
         }
-        await piRunner?.cancelRouter()
+        await piRunner?.cancelRouter(mode)
     }
 
     func setOpenRouterAPIKey(_ key: String) throws {
@@ -493,11 +509,39 @@ public actor LocalAgentHostEngine {
 
     /// Deletes this agent's signing key and provider key from the Keychain (agent removal). Never touches files in its folder.
     public func destroyKeys() throws {
-        try secretStore.delete(service: KeychainLocalAgentSecretStore.providerService, account: claudeAccount)
-        try secretStore.delete(service: RemoteLaunch.service, account: "remote-launch-" + identity.publicKeyHex)
-        try secretStore.delete(service: Self.receiptService, account: identity.publicKeyHex)
-        try secretStore.delete(service: KeychainLocalAgentSecretStore.identityService, account: identityAccount)
-        try secretStore.delete(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount)
+        _ = try removeKeysForRegistry()
+    }
+
+    // Keep the recovery material in memory only until the registry write commits.
+    func removeKeysForRegistry() throws -> @Sendable () throws -> Void {
+        let store = secretStore
+        let slots = [
+            (KeychainLocalAgentSecretStore.providerService, claudeAccount),
+            (RemoteLaunch.service, "remote-launch-" + identity.publicKeyHex),
+            (KeychainLocalAgentSecretStore.providerService, providerAccount),
+            (Self.receiptService, identity.publicKeyHex),
+            (KeychainLocalAgentSecretStore.identityService, identityAccount)
+        ]
+        let values = try slots.map { try store.read(service: $0.0, account: $0.1) }
+        let restore: @Sendable () throws -> Void = {
+            var failed = false
+            for ((service, account), value) in zip(slots, values) {
+                guard let value else { continue }
+                do {
+                    if try store.read(service: service, account: account) == nil {
+                        try store.insert(service: service, account: account, data: value)
+                    }
+                } catch { failed = true }
+            }
+            if failed { throw LocalAgentError.message("Agent key recovery incomplete. Check the vault before restarting.") }
+        }
+        do {
+            for (service, account) in slots { try store.delete(service: service, account: account) }
+        } catch {
+            try restore()
+            throw LocalAgentError.message("Agent key cleanup failed. Unlock the vault and retry deletion.")
+        }
+        return restore
     }
 
     public func clearOpenRouterAPIKey() throws {
@@ -664,11 +708,12 @@ public actor LocalAgentHostEngine {
         return editableBinding(binding)
     }
 
-    public func revokeWorkspaceEnrollment(bindingId: String) async throws {
+    public func revokeWorkspaceEnrollment(bindingId: String, requireConfirmation: Bool = false) async throws {
         let bindings = try db.listBindings()
         guard let binding = bindings.first(where: { $0.id == bindingId }) else { return }
         if let subId = binding.subscriptionId {
-            try? await nstackClient.revokeSubscription(binding: binding, subscriptionId: subId)
+            do { try await nstackClient.revokeSubscription(binding: binding, subscriptionId: subId) }
+            catch { if requireConfirmation { throw LocalAgentError.message("Cannot confirm subscription removal. Reconnect and retry deletion.") } }
         }
         try db.removeBinding(id: bindingId)
         try db.setSetting("pending_consumer:" + Self.enrolmentKey(binding), value: "")
@@ -2361,10 +2406,35 @@ public struct ManagementCommand: Codable, Sendable {
 }
 
 extension LocalAgentHostEngine {
+    private struct NeedsAccess: Error { let mode: ProviderMode; var path: String? = nil }
+
+    private func verifyAccess(_ mode: ProviderMode, path: String?) async -> Bool {
+        guard networkSatisfied, !isShutDown else { return false }
+        do {
+            let lease = mode == .byoNumes ? numesAccess : routerAccess
+            let token = mode.usesRouter ? await lease.current() : try savedClaudeToken()
+            guard let token else { return false }
+            if mode == .byoCLISDK, !(await cliAdapter.signedClaudeLauncher(path)) { return false }
+            let models = try await probe(mode, token)
+            let current = mode.usesRouter ? await lease.current() : try savedClaudeToken()
+            guard current == token, networkSatisfied, !isShutDown, !Task.isCancelled else { return false }
+            if mode == .byoNumes { numesModels = models }
+            return true
+        } catch { return false }
+    }
+
     func management(_ command: ManagementCommand, device: String) async throws -> NostrEvent {
         var effect: ManagementProfile.Action?
         let routerReady = await ((try? db.providerConfig())?.mode == .byoNumes ? numesAccess : routerAccess).current() != nil
-        let response = try managementTransaction(command, device: device, routerReady: routerReady, effect: &effect)
+        let response: NostrEvent
+        do {
+            response = try managementTransaction(command, device: device, routerReady: routerReady, effect: &effect)
+        } catch let challenge as NeedsAccess {
+            // Never hold SQLite across a network probe. Repeat signature, replay and base checks.
+            let verified = await verifyAccess(challenge.mode, path: challenge.path)
+            response = try managementTransaction(command, device: device, routerReady: routerReady,
+                                                 verified: verified, effect: &effect)
+        }
         switch effect {
         case .stop: try await stop()
         case .start: try await start()
@@ -2380,7 +2450,7 @@ extension LocalAgentHostEngine {
         return try managementTransaction(read, device: device, routerReady: routerReady, effect: &ignored)
     }
 
-    private func managementTransaction(_ command: ManagementCommand, device: String, routerReady: Bool,
+    private func managementTransaction(_ command: ManagementCommand, device: String, routerReady: Bool, verified: Bool? = nil,
                                        effect: inout ManagementProfile.Action?) throws -> NostrEvent {
         let invalid = ManagementProfile.Failure.invalid
         guard !profileSaving, !device.isEmpty, command.snapshotRevision > 0 else { throw invalid }
@@ -2394,7 +2464,7 @@ extension LocalAgentHostEngine {
             let target = ManagementProfile.Target(origin: binding.origin, owner: receipt.owner,
                 host: SHA256Hex.of(device), agent: identity.publicKeyHex, workspace: binding.workspaceId, app: binding.appNpub)
             if command.controls {
-                return try runtimeManagement(command, target: target, routerReady: routerReady, receipt: &receipt, binding: binding, effect: &effect)
+                return try runtimeManagement(command, target: target, routerReady: routerReady, verified: verified, receipt: &receipt, binding: binding, effect: &effect)
             }
             var event = try db.loadJSON(NostrEvent.self, key: Self.profileKey)
             var profile = LocalAgentProfile(content: event?.content ?? "{}")
@@ -2434,13 +2504,13 @@ extension LocalAgentHostEngine {
 }
 
 extension LocalAgentHostEngine {
-    private func runtimeManagement(_ command: ManagementCommand, target: ManagementProfile.Target, routerReady: Bool,
+    private func runtimeManagement(_ command: ManagementCommand, target: ManagementProfile.Target, routerReady: Bool, verified: Bool?,
                                    receipt: inout HostReceipt, binding: WorkspaceEnrollmentBinding,
                                    effect: inout ManagementProfile.Action?) throws -> NostrEvent {
         let invalid = ManagementProfile.Failure.invalid
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        func project() throws -> ManagementRuntime {
+        func project(routerReady: Bool) throws -> ManagementRuntime {
             let state = try stateSnapshot()
             var value = ManagementRuntime()
             value.version = state.health.version
@@ -2472,7 +2542,7 @@ extension LocalAgentHostEngine {
                 value.models = numesModels.keys.sorted()
             }
             value.routerAvailable = routerReady
-            value.claudeAvailable = state.claudeTokenStored == true
+            value.claudeAvailable = hasClaudeToken()
             value.piAvailable = state.piRuntimeAvailable
             value.activity = state.recentJobs.filter { $0.bindingId == binding.id }.prefix(10).map {
                 ["queued","running","completed","failed","cancelled","interrupted","waiting"].contains($0.status) ? $0.status : "unknown"
@@ -2502,7 +2572,7 @@ extension LocalAgentHostEngine {
             let edit = try ManagementProfile.parse(proof.content, target: target, revision: command.editRevision,
                                                    snapshot: false, controls: true)
             guard edit.durable || proof.created_at >= now - 180, let action = ManagementProfile.Action(rawValue: edit.name) else { throw invalid }
-            let before = try project()
+            let before = try project(routerReady: routerReady)
             let destination = edit.displayName
             let connected = before.workspaces?.contains(destination) == true
             if let completed = command.completedWorkspaceEvent {
@@ -2527,17 +2597,28 @@ extension LocalAgentHostEngine {
                         receipt.workspaceReservation = proof.id
                         authorization = proof.id
                     }
-                } else if try applyControl(action, edit, binding: binding, before: before, verifiedMember: command.verifiedMember) {
-                    receipt.generation = UUID()
-                    receipt.controlsStatus = "applied"
-                    effect = action
                 } else {
-                    receipt.controlsStatus = "rejected"
+                    let destinationMode = ProviderMode(rawValue: destination)
+                    let claude = (action == .cli && destination == BYOCLIKind.claudeCode.rawValue) ||
+                        (action == .cliPath && edit.about == BYOCLIKind.claudeCode.rawValue)
+                    if verified == nil {
+                        if claude { throw NeedsAccess(mode: .byoCLISDK, path: action == .cliPath && destination != "automatic" ? destination : nil) }
+                        if action == .provider, let mode = destinationMode, mode.usesRouter {
+                            throw NeedsAccess(mode: mode)
+                        }
+                    }
+                    if verified != false, try applyControl(action, edit, binding: binding, before: before, verifiedMember: command.verifiedMember) {
+                        receipt.generation = UUID()
+                        receipt.controlsStatus = "applied"
+                        effect = action
+                    } else {
+                        receipt.controlsStatus = "rejected"
+                    }
                 }
             }
             try saveReceipt(receipt, create: false)
         }
-        var projection = try project()
+        var projection = try project(routerReady: effect == .provider ? verified == true : routerReady)
         projection.workspaceAuthorization = authorization
         var result = ManagementProfile(target: target, revision: command.snapshotRevision,
             base: try base(projection, receipt.generation), request: receipt.controlsRequest ?? "",
@@ -2563,7 +2644,13 @@ extension LocalAgentHostEngine {
         case .provider:
             guard let mode = ProviderMode(rawValue: argument), mode != .byoCLISDK,
                   before.piAvailable else { return false }
-            try db.setProviderConfig(provider.switching(to: mode))
+            provider = provider.switching(to: mode)
+            if mode == .byoNumes {
+                guard let first = numesModels.keys.sorted().first else { return false }
+                if numesModels[provider.modelId] == nil { provider.modelId = first }
+                provider.routerContext = numesModels[provider.modelId]
+            }
+            try db.setProviderConfig(provider)
         case .routerModel:
             guard provider.mode.usesRouter, MachineModels.valid(argument), argument.contains("/"),
                   let context = Int(edit.about), (8192...16777216).contains(context) else { return false }
@@ -2579,7 +2666,7 @@ extension LocalAgentHostEngine {
             provider.defaultApproveAll = true
             try db.setProviderConfig(provider)
         case .cliPath:
-            guard let kind = BYOCLIKind(rawValue: edit.about), !provider.defaultApproveAll, !provider.unrestrictedLocalExecution else { return false }
+            guard let kind = BYOCLIKind(rawValue: edit.about), kind != .claudeCode || before.claudeAvailable, !provider.defaultApproveAll, !provider.unrestrictedLocalExecution else { return false }
             if argument == "automatic" {
                 guard provider.mode == .byoCLISDK, (provider.cliKind ?? .claudeCode) == kind else { return false }
                 provider.cliExecutablePath = nil
@@ -2593,6 +2680,7 @@ extension LocalAgentHostEngine {
             try db.setProviderConfig(provider)
         case .cli:
             guard before.installed.contains(argument), let cli = BYOCLIKind(rawValue: argument),
+                  cli != .claudeCode || before.claudeAvailable,
                   !provider.unrestrictedLocalExecution, !provider.defaultApproveAll else { return false }
             provider = provider.switching(to: .byoCLISDK)
             provider.cliKind = cli

@@ -13,6 +13,13 @@ public struct AdministrationRow: Codable, Sendable, Equatable, Identifiable {
     let effectiveMemberNpubs: Set<String>?
     public let filters: [String: [String]]
 
+    /// Host availability and mailbox ownership do not determine workspace membership.
+    public func removableAgentNpub(owner: String?, signer: String) -> String? {
+        guard fields["kind"] == "agent", let npub = fields["npub"], !npub.isEmpty,
+              npub != signer, npub != owner, UUID(uuidString: id) != nil else { return nil }
+        return npub
+    }
+
     public var channelPermissions: [String] {
         guard let object = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] else { return [] }
         return (object["permissions"] as? [String] ?? [object["permission"] as? String ?? ""]).filter { !$0.isEmpty }.sorted()

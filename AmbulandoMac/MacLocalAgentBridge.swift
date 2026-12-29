@@ -548,8 +548,24 @@ final class MacLocalAgentBridge {
 
     func removeAgent(_ id: String) async {
         guard let rootClient, id != "primary" else { return }
-        do { try await rootClient.removeAgent(id: id); if selectedAgentId == id { selectedAgentId = nil; state = nil } }
-        catch { lastError = Self.describe(error) }
+        do {
+            guard let row = try await rootClient.agents().first(where: { $0.id == id }),
+                  let connection = personalModel?.connection,
+                  let owner = AmbulandoCore.NostrKeys.publicKeyHex(npub: connection.signerNpub),
+                  let key = AmbulandoCore.NostrKeys.publicKeyHex(npub: row.agentNpub) else {
+                throw LocalAgentError.message("Reconnect before deleting the local agent.")
+            }
+            _ = try await rootClient.scoped(to: id).accountSettings(owner: owner, origin: connection.origin, agent: key)
+            try await RouterOverrideSlot.deleteAgent(origin: connection.origin, owner: owner, agent: key) {
+                try await rootClient.removeAgent(id: id)
+            }
+            if selectedAgentId == id { selectedAgentId = nil; state = nil }
+        }
+        catch {
+            await refresh()
+            lastError = (error as? RouterOverrideSlot.RecoveryError)?.localizedDescription ?? Self.describe(error)
+            return
+        }
         await refresh()
     }
 

@@ -3,6 +3,18 @@ import XCTest
 @testable import AmbulandoCore
 
 final class WorkspaceAdministrationTests: XCTestCase {
+    func testOfflineAgentRemovalCandidates() throws {
+        let agent = try removalNpub()
+        let row = AdministrationRow(["actor": ["kind": "agent", "id": Fixtures.scopeA, "npub": agent]])
+        XCTAssertEqual(row.removableAgentNpub(owner: TestKeys.npub, signer: TestKeys.npub), agent)
+        XCTAssertNil(row.removableAgentNpub(owner: agent, signer: TestKeys.npub))
+        XCTAssertNil(row.removableAgentNpub(owner: nil, signer: agent))
+        for kind in ["human", "unknown"] {
+            XCTAssertNil(AdministrationRow(["kind": kind, "id": Fixtures.scopeA, "npub": agent])
+                .removableAgentNpub(owner: nil, signer: TestKeys.npub))
+        }
+    }
+
     private func removalNpub() throws -> String {
         try XCTUnwrap(NostrKeys.npub(publicKeyHex: String(repeating: "2", count: 64)))
     }
@@ -24,7 +36,7 @@ final class WorkspaceAdministrationTests: XCTestCase {
         do { _ = try await manager.previewMemberRemoval(h.connection, protected, actor: Fixtures.scopeA, npub: other); XCTFail("owner") } catch {}
         XCTAssertTrue(transport.recorded.isEmpty)
         do { _ = try await manager.previewMemberRemoval(h.connection, h.workspace, actor: Fixtures.scopeA, npub: other); XCTFail("mismatch") } catch {}
-        XCTAssertEqual(transport.recorded.count, 1)
+        XCTAssertEqual(transport.recorded.filter { !$0.url!.path.hasSuffix("/sync-encryption") }.count, 1)
     }
 
     func testRemovalAccessDenialBlockedPreviewAndMutationFailureKeepMembership() async throws {
@@ -33,6 +45,7 @@ final class WorkspaceAdministrationTests: XCTestCase {
             let npub = try removalNpub()
             let actor: [String: String] = ["id": Fixtures.scopeA, "npub": npub]
             let transport = StubTransport { request in
+                if request.url!.path.hasSuffix("/sync-encryption") { return (200, ["enabled": false]) }
                 if request.url!.path.hasSuffix("/access") { return (200, ["actor": actor, "can_administer": failure != "access"]) }
                 if request.url!.path.hasSuffix("/removal-preview") {
                     var preview: [String: Any] = ["actor": actor, "confirmation_token": "token"]
@@ -52,7 +65,7 @@ final class WorkspaceAdministrationTests: XCTestCase {
             } catch {}
             let removed = try await h.store.reader.removedMemberNpubs(workspace: h.workspace.id)
             XCTAssertTrue(removed.isEmpty)
-            XCTAssertEqual(transport.recorded.count, failure == "access" ? 1 : failure == "blocked" ? 2 : 3)
+            XCTAssertEqual(transport.recorded.filter { !$0.url!.path.hasSuffix("/sync-encryption") }.count, failure == "access" ? 1 : failure == "blocked" ? 2 : 3)
         }
     }
 
@@ -68,10 +81,11 @@ final class WorkspaceAdministrationTests: XCTestCase {
         let actor: [String: String] = ["id": Fixtures.scopeA, "npub": npub]
         let transport = StubTransport { request in
             XCTAssertTrue(request.value(forHTTPHeaderField: "Authorization")?.hasPrefix("Nostr ") == true)
+            if request.url!.path.hasSuffix("/sync-encryption") { return (200, ["enabled": false]) }
             if request.url!.path.hasSuffix("/access") { return (200, ["actor": actor, "can_administer": true]) }
             if request.url!.path.hasSuffix("/removal-preview") { return (200, ["preview": ["actor": actor, "confirmation_token": "exact-token", "direct_grants": [["id": Fixtures.scopeA, "permission": "channel.read"]], "groups": [["id": Fixtures.scopeB, "name": "Editors"]], "subscriptions": [["manager_actor_id": Fixtures.scopeA]], "agent_manager": true, "consequences": ["Historical content is preserved"]]]) }
             XCTAssertTrue(request.url!.path.hasSuffix("/remove")); XCTAssertEqual(request.httpMethod, "POST")
-            let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: String]
+            let body = try JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody, request.url!.path)) as! [String: String]
             XCTAssertEqual(body, ["confirmation_token": "exact-token", "confirm_npub": npub])
             return (200, ["removed": true, "actor": actor])
         }
@@ -81,7 +95,7 @@ final class WorkspaceAdministrationTests: XCTestCase {
         XCTAssertEqual(preview.subscriptionCount, 1); XCTAssertTrue(preview.agentManager)
         XCTAssertEqual(preview.consequences, ["Historical content is preserved"])
         do { try await manager.removeMember(preview, confirmNpub: npub + " "); XCTFail("exact confirmation") } catch {}
-        XCTAssertEqual(transport.recorded.count, 2)
+        XCTAssertEqual(transport.recorded.filter { !$0.url!.path.hasSuffix("/sync-encryption") }.count, 2)
         try await manager.removeMember(preview, confirmNpub: npub)
         // A refresh started before the removal may still return the old member.
         try await h.store.writer.replaceMembers(workspaceId: h.workspace.id, [member], read: oldRead)
@@ -89,13 +103,14 @@ final class WorkspaceAdministrationTests: XCTestCase {
         XCTAssertTrue(choices.isEmpty)
         let people = try await h.store.reader.people(workspaceId: h.workspace.id)
         XCTAssertEqual(people.name(npub), "Historical name")
+        XCTAssertNil(people.assignmentNames[npub])
         XCTAssertFalse(people.memberNpubs.contains(npub)); XCTAssertFalse(people.isAgent(npub))
         let kept = try await h.store.reader.members(workspaceId: h.workspace.id, includingRemoved: true)
         XCTAssertEqual(kept.count, 1)
         let other = try await h.store.reader.removedMemberNpubs(workspace: Fixtures.scopeB)
         XCTAssertTrue(other.isEmpty)
         do { _ = try await manager.createDirectMessage(h.connection, h.workspace, scopeId: Fixtures.scopeA, participantNpub: npub); XCTFail("removed DM") } catch {}
-        XCTAssertEqual(transport.recorded.count, 3)
+        XCTAssertEqual(transport.recorded.filter { !$0.url!.path.hasSuffix("/sync-encryption") }.count, 3)
         let reopened = try LocalStore(directory: URL(fileURLWithPath: h.store.path).deletingLastPathComponent())
         let durable = try await reopened.reader.removedMemberNpubs(workspace: h.workspace.id)
         XCTAssertTrue(durable.contains(npub))

@@ -25,6 +25,7 @@ final class MacAccountAgents {
     /// A v2 read or cache exists for this partition. Without it no edit is offered.
     private(set) var currentKnown = false
     private(set) var entries = [OwnedAgentEntry]()
+    private(set) var localHosts = [String: String]()
     private(set) var linked = [String: String]()
     private(set) var unbound = [String: String]()
     private(set) var unavailable = false
@@ -139,6 +140,13 @@ final class MacAccountAgents {
                                                     editRevision: pending?.value.revision ?? 0, event: event, controls: controls, verifiedMember: verifiedMember)
                     let proof: AmbulandoLocalAgent.NostrEvent
                     do {
+                        if controls, let pending, pending.value.name == "provider",
+                           let mode = ProviderMode(rawValue: pending.value.displayName),
+                           mode == .byoNumes || mode == .byoOpenRouter, mode != local.0.providerMode {
+                            let account = mode == .byoNumes ? numes : router
+                            try await account.prepareSwitch(.init(client: local.1, owner: owner, origin: target.origin,
+                                                                  agent: target.agent, numes: mode == .byoNumes), active: active)
+                        }
                         let response = try await local.1.management(command)
                         if controls, let pending, let event, let destination,
                            ["enrolWorkspace", "revokeWorkspace"].contains(pending.value.name),
@@ -363,6 +371,7 @@ final class MacAccountAgents {
         var verified = [String: String]()
         for (row, _, _, _) in locals { verified[row.id] = row.agentNpub }
         let previouslyLinked = linked
+        localHosts = Dictionary(locals.map { ($0.2, AmbulandoCore.SHA256Hex.of($0.0.deviceId)) }, uniquingKeysWith: { _, _ in "" })
         if linked != verified { linked = verified }
         if unbound != available { unbound = available }
 
@@ -1012,7 +1021,8 @@ struct MacAccountControls: View {
     @State private var failed = false
     @State private var submitting = false
     @State private var folder = ""
-    @State private var confirmRouter = false
+    @State private var checkingProvider = false
+    @State private var providerNotice = ""
     @State private var confirmAutomatic = false
     @State private var launcher: BYOCLIKind = .claudeCode
 
@@ -1152,7 +1162,7 @@ struct MacAccountControls: View {
             LabeledContent("Harness", value: runtime.cli)
             LabeledContent("Model", value: runtime.provider == ProviderMode.byoCLISDK.rawValue || runtime.model.isEmpty ? "default" : runtime.model)
             LabeledContent("Pi runtime", value: runtime.piAvailable ? "Available" : "Unavailable")
-            LabeledContent("Claude login", value: runtime.claudeAvailable ? "Stored" : "Absent")
+            LabeledContent("Claude login", value: runtime.claudeAvailable ? "Stored" : "Missing")
             if let limit = runtime.callLimit {
                 providerControls(runtime, limit: limit)
                     .disabled(pending || submitting || entry.hosts.count != 1 || roster.account != scope)
@@ -1162,28 +1172,95 @@ struct MacAccountControls: View {
         }
     }
 
-    @ViewBuilder private func providerControls(_ runtime: AmbulandoSyncCrypto.ManagementRuntime, limit: Int) -> some View {
-        Text("Model access").font(.headline)
-        HStack {
-            action("Use Numes", .provider, argument: ProviderMode.byoNumes.rawValue)
-                .disabled(!runtime.piAvailable || runtime.provider == ProviderMode.byoNumes.rawValue)
-            Button("OpenRouter") { confirmRouter = true }
-                .disabled(!runtime.piAvailable || runtime.provider == ProviderMode.byoOpenRouter.rawValue)
-                .confirmationDialog("Use OpenRouter for this agent?", isPresented: $confirmRouter) {
-                    action("Use OpenRouter", .provider, argument: ProviderMode.byoOpenRouter.rawValue)
-                } message: {
-                    Text("OpenRouter and its provider receive prompts and context. Retention may differ and OpenRouter bills you directly.")
+    private func overrideSlot(numes: Bool) -> RouterOverrideSlot? {
+        guard let target = snapshot?.target, let scope, scope == model.agentAccount, scope == roster.account,
+              let npub = AmbulandoCore.NostrKeys.npub(publicKeyHex: entry.agent),
+              roster.localHosts[entry.agent] == target.host, roster.linked.values.contains(npub), let origin = model.connection?.origin,
+              origin == target.origin, entry.hosts.count == 1 else { return nil }
+        return RouterOverrideSlot(origin: origin, owner: target.owner, agent: entry.agent, numes: numes)
+    }
+
+    private func checkRouter(_ mode: ProviderMode) {
+        let account = mode == .byoNumes ? roster.numes : roster.router
+        guard let scope, scope == roster.account, model.agentAccount == scope,
+              let original = snapshot, !checkingProvider, !pending, !submitting,
+              let record = account.record, let revision = account.revision, !account.saving else {
+            providerNotice = "Wait for account sync and try again."
+            return
+        }
+        checkingProvider = true
+        providerNotice = "Testing the saved key…"
+        Task {
+            defer { checkingProvider = false }
+            do {
+                let saved = try await record.read()
+                guard let slot = overrideSlot(numes: mode == .byoNumes) else {
+                    providerNotice = "Test the effective key on the home Mac."
+                    return
                 }
+                let local = try slot.read()
+                guard saved.revision == revision, let token = local?.token ?? saved.token else {
+                    providerNotice = "Connect a key or refresh the account first."
+                    return
+                }
+                if mode == .byoNumes { _ = try await RouterDirectory.numesModels(token) }
+                else { try await RouterDirectory.validate(token) }
+                guard let currentSlot = overrideSlot(numes: mode == .byoNumes),
+                      try currentSlot.read()?.token == local?.token, roster.account == scope, model.agentAccount == scope,
+                      !account.saving, account.revision == revision,
+                      snapshot?.request == original.request, snapshot?.target.host == original.target.host,
+                      !pending, !submitting, entry.hosts.count == 1 else {
+                    providerNotice = "Settings changed. Review them and test again."
+                    return
+                }
+                providerNotice = "Provider key verified. No inference request was made."
+            } catch {
+                providerNotice = "Could not verify the saved key. Check the connection and credential. Provider unchanged."
+            }
+        }
+    }
+
+    @ViewBuilder private func accountKeys(_ runtime: AmbulandoSyncCrypto.ManagementRuntime) -> some View {
+        DisclosureGroup("Manage credentials") {
+            ForEach([false, true], id: \.self) { numes in
+                RouterKeyControls(numes: numes)
+                if let slot = overrideSlot(numes: numes) {
+                    AgentRouterOverride(numes: numes, slot: slot, roster: roster, scope: scope, agent: entry.agent)
+                        .id(entry.agent + (scope ?? "") + String(numes))
+                }
+                Button(numes ? "Test effective Numes key" : "Test effective OpenRouter key") {
+                    checkRouter(numes ? .byoNumes : .byoOpenRouter)
+                }.disabled((numes ? roster.numes : roster.router).revision == nil)
+                Divider()
+            }
+            Text("Claude Code uses the subscription token on the home Mac. Edit it under Advanced → Maintenance on this Mac there.")
+        }
+        if !providerNotice.isEmpty { Text(providerNotice).font(.callout) }
+    }
+
+    @ViewBuilder private func providerControls(_ runtime: AmbulandoSyncCrypto.ManagementRuntime, limit: Int) -> some View {
+        Text("Edit agent").font(.headline)
+        accountKeys(runtime)
+        Text("The home Mac checks the destination credential before switching.").font(.caption)
+        HStack {
+            action("Numes", .provider, argument: ProviderMode.byoNumes.rawValue)
+                .disabled(!runtime.piAvailable || runtime.provider == ProviderMode.byoNumes.rawValue)
+            action("OpenRouter", .provider, argument: ProviderMode.byoOpenRouter.rawValue)
+                .disabled(!runtime.piAvailable || runtime.provider == ProviderMode.byoOpenRouter.rawValue)
+        }
+        HStack {
             action("Tinfoil", .provider, argument: ProviderMode.managedTinfoil.rawValue)
                 .disabled(!runtime.piAvailable || runtime.provider == ProviderMode.managedTinfoil.rawValue)
             Menu("Use installed CLI") {
                 ForEach(runtime.installed, id: \.self) { value in
                     action(BYOCLIKind(rawValue: value)?.title ?? value, .cli, argument: value)
+                        .disabled(value == BYOCLIKind.claudeCode.rawValue && !runtime.claudeAvailable)
                 }
             }.disabled(runtime.installed.isEmpty || runtime.automatic)
         }
         if !runtime.piAvailable { Text("Install Pi on the home Mac for Numes, OpenRouter or Tinfoil.") }
         if runtime.installed.isEmpty { Text("No supported CLI detected on the home Mac.") }
+        if !runtime.claudeAvailable { Text("Claude switching requires verified access on the home Mac.") }
         DisclosureGroup("Custom CLI on the home Mac") {
             Picker("CLI", selection: $launcher) {
                 ForEach(BYOCLIKind.allCases, id: \.self) { kind in Text(kind.title).tag(kind) }
@@ -1192,6 +1269,7 @@ struct MacAccountControls: View {
             CLIPathEditor(kind: launcher, saved: runtime.cli == launcher.rawValue ? runtime.executablePath : nil) { path in
                 submit(.cliPath, argument: path ?? "automatic", subject: launcher.rawValue)
             }.id(launcher.rawValue + (runtime.executablePath ?? ""))
+            .disabled(launcher == .claudeCode && !runtime.claudeAvailable)
         }.disabled(runtime.automatic)
         .onAppear { launcher = BYOCLIKind(rawValue: runtime.cli) ?? .claudeCode }
         if runtime.automatic {
@@ -1199,8 +1277,8 @@ struct MacAccountControls: View {
             Text("Require approvals before switching CLI or executable.")
         }
         if runtime.provider == ProviderMode.byoNumes.rawValue {
-            if !runtime.routerAvailable { Text("Connect your Numes key in Agents settings.") }
-            RouterControls(numes: true, currentModel: runtime.model) { id, context in
+            if !runtime.routerAvailable { Text("Connect your Numes key under Manage credentials.") }
+            RouterControls(numes: true, localSlot: overrideSlot(numes: true), currentModel: runtime.model) { id, context in
                 submit(.routerModel, argument: id, subject: String(context))
             }.id("numes")
         } else if runtime.provider == ProviderMode.byoOpenRouter.rawValue {
@@ -1236,12 +1314,18 @@ struct MacAccountControls: View {
                 if roster.managementError { Text("Sync failed. Last verified state shown.").foregroundStyle(.orange) }
                 if tab != .activity { Text("Signed settings sync through NStack and apply when the home Mac reconnects. Start, stop and workspace commands expire after three minutes.").font(.caption) }
                 switch tab {
-                case .overview: overview(snapshot)
+                case .overview:
+                    overview(snapshot)
+                    if let runtime = snapshot.runtime, let limit = runtime.callLimit {
+                        DisclosureGroup("Edit agent and manage credentials") {
+                            providerControls(runtime, limit: limit)
+                        }
+                    }
                 case .access: access(snapshot)
                 case .activity: activity(snapshot)
                 case .advanced: advanced(snapshot)
                 }
-            }
+            }.disabled(checkingProvider || scope == nil || roster.account != scope || model.agentAccount != scope)
         } else if tab == .access {
             Text("Waiting for signed access settings from the home Mac.")
         }

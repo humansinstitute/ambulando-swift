@@ -16,6 +16,17 @@ final class MacRouterAccount {
         let owner, origin, agent: String
 
         var numes = false
+        func renew(_ shared: String?, revision: UInt64, models: [String: Int]? = nil) async throws {
+            let slot = RouterOverrideSlot(origin: origin, owner: owner, agent: agent, numes: numes)
+            do {
+                let local = try slot.read()
+                try await send(local?.token ?? shared, revision: revision, models: local?.models ?? models)
+            } catch {
+                try await send(nil, revision: revision)
+                throw error
+            }
+        }
+
         func send(_ key: String?, revision: UInt64, models: [String: Int]? = nil) async throws {
             try await client.grantRouter(owner: owner, origin: origin, agent: agent, revision: revision, token: key, numes: numes, models: models)
         }
@@ -29,6 +40,17 @@ final class MacRouterAccount {
     private(set) var error: String?
     private(set) var saving = false
 
+    private func revoke(_ list: [Target], revision: UInt64) async -> Bool {
+        var confirmed = true
+        for target in list {
+            do { try await target.send(nil, revision: revision) }
+            catch { confirmed = false }
+        }
+        return confirmed
+    }
+
+    private let revokeWarning = "Helper revocation unconfirmed. Reconnect or wait 45 seconds for the previous lease to expire."
+
     func reset() {
         let old = targets
         let last = revision ?? 0
@@ -41,7 +63,19 @@ final class MacRouterAccount {
         error = nil
         saving = false
         targets = []
-        Task { for target in old { try? await target.send(nil, revision: last) } }
+        let stamp = generation
+        Task {
+            if !(await revoke(old, revision: last)), generation == stamp { error = revokeWarning }
+        }
+    }
+
+    func prepareSwitch(_ target: Target, active: () -> Bool) async throws {
+        let stamp = generation
+        guard !saving, let record, active() else { throw CancellationError() }
+        let value = try await record.read()
+        guard active(), stamp == generation, !saving, revision == value.revision else { throw CancellationError() }
+        if !targets.contains(where: { $0.agent == target.agent }) { targets.append(target) }
+        try await target.renew(value.token, revision: value.revision)
     }
 
     func refresh(_ next: [Target], active: () -> Bool) async {
@@ -49,9 +83,8 @@ final class MacRouterAccount {
         let stamp = generation
         let previous = targets
         targets = next
-        for target in previous where !next.contains(where: { $0.agent == target.agent }) {
-            try? await target.send(nil, revision: revision ?? 0)
-        }
+        let removed = previous.filter { target in !next.contains(where: { $0.agent == target.agent }) }
+        let revoked = await revoke(removed, revision: revision ?? 0)
         do {
             let value = try await record.read()
             guard active(), stamp == generation else { return }
@@ -67,16 +100,41 @@ final class MacRouterAccount {
             }
             revision = value.revision
             mask = value.token.map { "•••• " + $0.suffix(4) }
-            error = nil
+            error = revoked ? nil : revokeWarning
             for target in next {
                 guard active(), stamp == generation else { return }
-                do { try await target.send(value.token, revision: value.revision, models: numes ? advertised : nil) }
+                do { try await target.renew(value.token, revision: value.revision, models: numes ? advertised : nil) }
                 catch { self.error = "Cannot update the agent helper. Check its version and connection." }
             }
         } catch {
             guard active(), stamp == generation else { return }
             self.error = "Cannot verify provider access. Reconnect and unlock Ambulando."
-            for target in next { try? await target.send(nil, revision: revision ?? 0) }
+            if !(await revoke(next, revision: revision ?? 0)), stamp == generation { self.error = revokeWarning }
+        }
+    }
+
+    func changeOverride(_ slot: RouterOverrideSlot, token: String?, models: [String: Int],
+                        active: () -> Bool) async throws {
+        guard active(), !saving, let record, let revision,
+              let target = targets.first(where: {
+                  RouterOverrideSlot(origin: $0.origin, owner: $0.owner, agent: $0.agent, numes: numes).account == slot.account
+              }) else { throw CancellationError() }
+        saving = true
+        generation = UUID()
+        let stamp = generation
+        defer { if stamp == generation { saving = false } }
+        let shared = try await record.read()
+        guard active(), generation == stamp, shared.revision == revision else { throw CancellationError() }
+        try await slot.commit(token, models: models) {
+            try await target.send(token ?? shared.token, revision: revision,
+                                  models: token == nil ? (numes ? advertised : nil) : models)
+            guard active(), generation == stamp else { throw CancellationError() }
+        } rollback: {
+            if active(), generation == stamp {
+                try await target.renew(shared.token, revision: revision, models: numes ? advertised : nil)
+            } else {
+                try await target.send(nil, revision: revision)
+            }
         }
     }
 
@@ -96,14 +154,14 @@ final class MacRouterAccount {
             error = nil
             for target in targets {
                 guard active(), generation == stamp else { return false }
-                do { try await target.send(key, revision: expected + 1) }
+                do { try await target.renew(key, revision: expected + 1) }
                 catch { self.error = "Saved. Waiting for the agent helper to reconnect." }
             }
             return true
         } catch {
             guard generation == stamp else { return false }
             self.error = "Couldn’t confirm this change. Check the synced key before trying again."
-            for target in targets { try? await target.send(nil, revision: expected) }
+            if !(await revoke(targets, revision: expected)), stamp == generation { self.error = revokeWarning }
             return false
         }
     }
@@ -130,12 +188,13 @@ struct RouterKeyControls: View {
         let remote = ui.accountAgents.current.records.values.filter {
             !numes && $0.key == $0.id && $0.usesOpenRouter == true && $0.status != "offline"
         }.map { $0.name + " · " + $0.machine }
-        return "Known agents using this key — " + Set(local + remote).sorted().joined(separator: ", ") +
+        return "Known provider users (local overrides take priority) — " + Set(local + remote).sorted().joined(separator: ", ") +
             ". Offline devices may have other agents. Changes apply when each device reconnects. Revoke old keys separately at \(label)."
     }
 
     var body: some View {
         LabeledContent("\(label) key", value: router.mask ?? (router.revision == nil ? "Waiting for sync" : "Not connected"))
+        if router.mask != nil { Text(affected).font(.caption).foregroundStyle(.secondary) }
         if let error = router.error { Text(error).foregroundStyle(.orange) }
         Text("Ambulando encrypts your key locally. Macs signed in to this server with the same unlocked identity can use it. Keep Ambulando unlocked and connected for background work.")
             .font(.caption).foregroundStyle(.secondary)
@@ -210,6 +269,7 @@ struct RouterControls: View {
     var numes = false
     private var label: String { numes ? "Numes" : "OpenRouter" }
     @Environment(AppModel.self) private var model
+    var localSlot: RouterOverrideSlot? = nil
     let currentModel: String
     let select: (String, Int) -> Void
     @State private var query = ""
@@ -249,6 +309,11 @@ struct RouterControls: View {
             recent = UserDefaults.standard.stringArray(forKey: historyKey) ?? []
             if numes {
                 do {
+                    if let local = try localSlot?.read() {
+                        models = try await RouterDirectory.numesModels(local.token)
+                        error = false
+                        return
+                    }
                     guard let record = ui.accountAgents.numes.record, let token = try await record.read().token else {
                         models = []
                         error = true
@@ -276,5 +341,78 @@ struct RouterControls: View {
         if error { Text("Catalogue refresh failed. Your saved model is unchanged.") }
         Button("Refresh models") { refresh += 1 }
         LabeledContent("Billed by", value: "\(label) · Your credits")
+    }
+}
+
+struct AgentRouterOverride: View {
+    @Environment(AppModel.self) private var model
+    let numes: Bool
+    let slot: RouterOverrideSlot
+    let roster: MacAccountAgents
+    let scope: String?
+    let agent: String
+    @State private var draft = ""
+    @State private var stored = false
+    @State private var busy = false
+    @State private var notice = ""
+    @State private var confirm = false
+
+    private var authorized: Bool {
+        guard let scope, model.agentAccount == scope, roster.account == scope,
+              let npub = AmbulandoCore.NostrKeys.npub(publicKeyHex: agent) else { return false }
+        return roster.linked.values.contains(npub)
+    }
+
+    var body: some View {
+        DisclosureGroup(stored ? "Agent override active on this Mac" : "Override for this agent on this Mac") {
+            Text("The local key takes priority over the shared key. Changing credentials can interrupt running jobs.")
+            SecureField(numes ? "Private Numes key" : "Private OpenRouter key", text: $draft)
+            Button("Test and save override") {
+                let input = draft
+                busy = true
+                Task {
+                    defer { busy = false }
+                    do {
+                        var models = [String: Int]()
+                        if numes {
+                            let catalogue = try await RouterDirectory.numesModels(input)
+                            for item in catalogue.prefix(64) { models[item.id] = item.context_length }
+                        } else { try await RouterDirectory.validate(input) }
+                        guard authorized, draft == input else { return }
+                        try await (numes ? roster.numes : roster.router).changeOverride(slot, token: input, models: models) { authorized && draft == input }
+                        draft = ""
+                        stored = true
+                        notice = "Verified and accepted by the helper."
+                        roster.requestRefresh()
+                    } catch let failure as RouterOverrideSlot.RecoveryError { notice = failure.localizedDescription } catch { notice = "Could not verify or apply this key. Check the home helper connection." }
+                }
+            }.disabled(draft.isEmpty)
+            if stored {
+                Button("Remove override…", role: .destructive) { confirm = true }
+                    .confirmationDialog("Return to shared credentials?", isPresented: $confirm) {
+                        Button("Remove local override", role: .destructive) {
+                            guard authorized else { return }
+                            busy = true
+                            Task {
+                                defer { busy = false }
+                                do {
+                                    try await (numes ? roster.numes : roster.router).changeOverride(slot, token: nil, models: [:]) { authorized }
+                                    stored = false
+                                    notice = "Override removed."
+                                    roster.requestRefresh()
+                                } catch let failure as RouterOverrideSlot.RecoveryError { notice = failure.localizedDescription } catch { notice = "Could not remove the override." }
+                            }
+                        }
+                    } message: { Text("Without a shared key, this agent cannot use the provider.") }
+            }
+            Text(notice).font(.caption)
+        }
+        .disabled(busy || !authorized)
+        .task {
+            guard authorized else { return }
+            do { stored = try slot.read() != nil }
+            catch { notice = "Could not check the local Keychain." }
+        }
+        .onDisappear { draft = "" }
     }
 }

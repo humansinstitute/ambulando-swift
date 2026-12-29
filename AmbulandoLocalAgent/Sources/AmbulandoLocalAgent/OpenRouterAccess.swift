@@ -138,3 +138,83 @@ public actor RouterDirectory {
         return data
     }
 }
+
+/// An override is local to this signed-in owner, server, agent and provider.
+/// The helper still receives only short-lived leases from an unlocked app.
+public struct RouterOverrideSlot: Sendable {
+    private let service = "studio.otherstuff.ambulando.mac.router-override.v1"
+    public let account: String
+    private let store: any LocalAgentSecretStore
+
+    public init(origin: String, owner: String, agent: String, numes: Bool,
+                store: any LocalAgentSecretStore = KeychainLocalAgentSecretStore()) {
+        self.store = store
+        account = [origin, owner, agent, numes ? "numes" : "router"]
+            .map { "\($0.utf8.count):\($0)" }.joined()
+    }
+
+    public struct Value: Codable, Sendable {
+        public let token: String
+        public let models: [String: Int]
+    }
+
+    public func read() throws -> Value? {
+        guard let bytes = try store.read(service: service, account: account) else { return nil }
+        return try JSONDecoder().decode(Value.self, from: bytes)
+    }
+
+    public func save(_ token: String, models: [String: Int]) throws {
+        try store.upsert(service: service, account: account,
+                         data: JSONEncoder().encode(Value(token: token, models: models)))
+    }
+
+    public func clear() throws { try store.delete(service: service, account: account) }
+
+    @MainActor public func commit(_ token: String?, models: [String: Int],
+                                  acknowledge: () async throws -> Void,
+                                  rollback: () async throws -> Void) async throws {
+        do {
+            try await acknowledge()
+            if let token { try save(token, models: models) }
+            else { try clear() }
+        } catch {
+            do { try await rollback() }
+            catch { throw RecoveryError.rollback }
+            throw error
+        }
+    }
+
+    public enum RecoveryError: LocalizedError {
+        case rollback, cleanup, restore
+        public var errorDescription: String? {
+            switch self {
+            case .rollback: "Helper rollback failed. Reconnect and verify the effective key before running this agent."
+            case .cleanup: "Override cleanup failed. Unlock Keychain and retry deletion."
+            case .restore: "Could not restore all overrides. Unlock Keychain and re-enter the affected keys."
+            }
+        }
+    }
+
+    @MainActor public static func deleteAgent(origin: String, owner: String, agent: String,
+        store: any LocalAgentSecretStore = KeychainLocalAgentSecretStore(),
+        remove: () async throws -> Void) async throws {
+        let slots = [false, true].map { Self(origin: origin, owner: owner, agent: agent, numes: $0, store: store) }
+        let backup: [Value?]
+        do { backup = try slots.map { try $0.read() } }
+        catch { throw RecoveryError.cleanup }
+        do {
+            do { for slot in slots { try slot.clear() } }
+            catch { throw RecoveryError.cleanup }
+            try await remove()
+        } catch {
+            var failed = false
+            for (slot, value) in zip(slots, backup) {
+                guard let value else { continue }
+                do { try slot.save(value.token, models: value.models) }
+                catch { failed = true }
+            }
+            if failed { throw RecoveryError.restore }
+            throw error
+        }
+    }
+}

@@ -243,6 +243,11 @@ public struct PeopleDirectory: Sendable, Equatable {
     public func name(_ npub: String?, senderLabel: String? = nil) -> String { person(npub, senderLabel: senderLabel).name }
 
     /// Name map for screens that only show text (tasks, documents).
+    /// Keep historical labels available while excluding former members from new assignments.
+    public var assignmentNames: [String: String] {
+        resolved.filter { memberNpubs.contains($0.key) }.mapValues(\.name)
+    }
+
     public var names: [String: String] { resolved.mapValues(\.name) }
 
     public var count: Int { resolved.count }

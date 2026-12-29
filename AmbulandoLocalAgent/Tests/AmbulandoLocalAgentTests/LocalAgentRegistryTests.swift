@@ -127,6 +127,22 @@ final class LocalAgentRegistryTests: XCTestCase {
         try fm.removeItem(at: registryFile)
         let retry = try await registry.create(name: "Claude", claudeToken: "synthetic-second")
         XCTAssertNotEqual(retry.id, id)
+        let engine = try await registry.engine(id: retry.id)
+        let binding = WorkspaceEnrollmentBinding(origin: "https://example.invalid", workspaceId: UUID().uuidString,
+            appNpub: engine.identity.npub, agentNpub: engine.identity.npub, cursor: "saved", enabled: false)
+        try engine.db.saveBinding(binding)
+        try engine.db.setDesiredState(.enabled)
+        try fm.removeItem(at: registryFile)
+        try fm.createDirectory(at: registryFile, withIntermediateDirectories: false)
+        do {
+            try await registry.remove(id: retry.id)
+            XCTFail("Deletion should fail when the registry cannot be saved")
+        } catch {}
+        XCTAssertEqual(try engine.db.listBindings().first?.cursor, "saved")
+        XCTAssertEqual(try engine.db.desiredState(), .enabled)
+        XCTAssertTrue(secrets.hasSecret(service: KeychainLocalAgentSecretStore.identityService, account: "agent-\(retry.id)"))
+        try fm.removeItem(at: registryFile)
+        try await registry.remove(id: retry.id)
         await registry.shutdownAll()
     }
 

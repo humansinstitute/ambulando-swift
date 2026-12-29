@@ -548,7 +548,9 @@ public actor LocalAgentHostClient {
 
     public func removeAgent(id: String) async throws {
         struct Ack: Decodable { let ok: Bool }
-        _ = try await send("POST", path: "/v1/agents/\(id)/remove", timeout: 60, as: Ack.self)
+        guard try await send("POST", path: "/v1/agents/\(id)/remove", timeout: 60, as: Ack.self).ok else {
+            throw LocalAgentError.message("Helper rejected the request.")
+        }
     }
 
     public func health() async throws -> AgentHealthSnapshot {
@@ -665,7 +667,9 @@ public actor LocalAgentHostClient {
     public func grantRouter(owner: String, origin: String, agent: String, revision: UInt64, token: String?, numes: Bool = false, models: [String: Int]? = nil) async throws {
         struct Ack: Decodable { let ok: Bool }
         let grant = RouterGrant(owner: owner, origin: origin, agent: agent, revision: revision, token: token, models: models)
-        _ = try await send("POST", path: numes ? "/v1/provider/numes-access" : "/v1/provider/openrouter-access", body: try JSONEncoder().encode(grant), as: Ack.self)
+        guard try await send("POST", path: numes ? "/v1/provider/numes-access" : "/v1/provider/openrouter-access", body: try JSONEncoder().encode(grant), as: Ack.self).ok else {
+            throw LocalAgentError.message("Helper rejected the request.")
+        }
     }
 
     public func clearOpenRouterKey() async throws {
