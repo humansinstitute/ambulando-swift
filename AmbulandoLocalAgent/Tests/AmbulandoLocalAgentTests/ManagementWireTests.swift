@@ -219,8 +219,12 @@ final class ManagementWireTests: XCTestCase {
         let unauthorizedChange = ManagementCommand(workspace: target.workspace, app: target.app,
             snapshotRevision: 17, editRevision: 16, event: wrongOwner, controls: true)
         do { _ = try await submit(unauthorizedChange); XCTFail("Wrong owner") } catch {}
-        let router = try await submit(control(change, age: 90000))
-        XCTAssertEqual(router.status, "applied")
+        let blocked = try await submit(control(change, age: 90000))
+        XCTAssertEqual(blocked.status, "rejected")
+        XCTAssertEqual(blocked.runtime?.provider, ProviderMode.managedTinfoil.rawValue)
+        let configBeforeSwitch = try reopened.db.providerConfig()
+        try await reopened.setProviderConfig(configBeforeSwitch.switching(to: .byoOpenRouter))
+        let router = try await submit(read)
         XCTAssertEqual(router.runtime?.provider, ProviderMode.byoOpenRouter.rawValue)
         var selection = router.command(.routerModel, argument: "example/test", subject: "32768", sequence: 17)
         selection.durable = true

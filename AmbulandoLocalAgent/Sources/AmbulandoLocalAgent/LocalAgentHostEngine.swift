@@ -2472,7 +2472,7 @@ extension LocalAgentHostEngine {
                 value.models = numesModels.keys.sorted()
             }
             value.routerAvailable = routerReady
-            value.claudeAvailable = state.claudeTokenStored == true
+            value.claudeAvailable = false // Storage alone cannot attest a live subscription.
             value.piAvailable = state.piRuntimeAvailable
             value.activity = state.recentJobs.filter { $0.bindingId == binding.id }.prefix(10).map {
                 ["queued","running","completed","failed","cancelled","interrupted","waiting"].contains($0.status) ? $0.status : "unknown"
@@ -2561,7 +2561,7 @@ extension LocalAgentHostEngine {
             let current = try db.internetGrant()
             try db.setInternetGrant(.granted(mode, previousRevision: current.revision))
         case .provider:
-            guard let mode = ProviderMode(rawValue: argument), mode != .byoCLISDK,
+            guard let mode = ProviderMode(rawValue: argument), mode == .managedTinfoil,
                   before.piAvailable else { return false }
             try db.setProviderConfig(provider.switching(to: mode))
         case .routerModel:

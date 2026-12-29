@@ -143,7 +143,7 @@ public actor RouterDirectory {
 /// The helper still receives only short-lived leases from an unlocked app.
 public struct RouterOverrideSlot: Sendable {
     private let service = "studio.otherstuff.ambulando.mac.router-override.v1"
-    private let account: String
+    public let account: String
     private let store: any LocalAgentSecretStore
 
     public init(origin: String, owner: String, agent: String, numes: Bool,
@@ -169,4 +169,29 @@ public struct RouterOverrideSlot: Sendable {
     }
 
     public func clear() throws { try store.delete(service: service, account: account) }
+
+    @MainActor public func commit(_ token: String?, models: [String: Int],
+                                  acknowledge: () async throws -> Void,
+                                  rollback: () async -> Void) async throws {
+        do {
+            try await acknowledge()
+            if let token { try save(token, models: models) }
+            else { try clear() }
+        } catch {
+            await rollback()
+            throw error
+        }
+    }
+
+    @MainActor public static func deleteAgent(origin: String, owner: String, agent: String,
+        store: any LocalAgentSecretStore = KeychainLocalAgentSecretStore(),
+        remove: () async throws -> Void) async throws {
+        try await remove()
+        var failure: Error?
+        for numes in [false, true] {
+            do { try Self(origin: origin, owner: owner, agent: agent, numes: numes, store: store).clear() }
+            catch { failure = error }
+        }
+        if let failure { throw failure }
+    }
 }

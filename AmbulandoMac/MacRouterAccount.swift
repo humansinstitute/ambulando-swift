@@ -91,6 +91,31 @@ final class MacRouterAccount {
         }
     }
 
+    func changeOverride(_ slot: RouterOverrideSlot, token: String?, models: [String: Int],
+                        active: () -> Bool) async throws {
+        guard active(), !saving, let record, let revision,
+              let target = targets.first(where: {
+                  RouterOverrideSlot(origin: $0.origin, owner: $0.owner, agent: $0.agent, numes: numes).account == slot.account
+              }) else { throw CancellationError() }
+        saving = true
+        generation = UUID()
+        let stamp = generation
+        defer { if stamp == generation { saving = false } }
+        let shared = try await record.read()
+        guard active(), generation == stamp, shared.revision == revision else { throw CancellationError() }
+        try await slot.commit(token, models: models) {
+            try await target.send(token ?? shared.token, revision: revision,
+                                  models: token == nil ? (numes ? advertised : nil) : models)
+            guard active(), generation == stamp else { throw CancellationError() }
+        } rollback: {
+            if active(), generation == stamp {
+                try? await target.renew(shared.token, revision: revision, models: numes ? advertised : nil)
+            } else {
+                try? await target.send(nil, revision: revision)
+            }
+        }
+    }
+
     func save(_ key: String?, expected: UInt64, active: () -> Bool) async -> Bool {
         guard active(), let record, revision == expected, !saving else { return false }
         saving = true
@@ -332,12 +357,12 @@ struct AgentRouterOverride: View {
                             for item in catalogue.prefix(64) { models[item.id] = item.context_length }
                         } else { try await RouterDirectory.validate(input) }
                         guard authorized, draft == input else { return }
-                        try slot.save(input, models: models)
+                        try await (numes ? roster.numes : roster.router).changeOverride(slot, token: input, models: models) { authorized && draft == input }
                         draft = ""
                         stored = true
-                        notice = "Verified and saved. Waiting for helper refresh."
+                        notice = "Verified and accepted by the helper."
                         roster.requestRefresh()
-                    } catch { notice = "Could not test or save this key." }
+                    } catch { notice = "Could not verify or apply this key. Check that the provider is active on this Mac." }
                 }
             }.disabled(draft.isEmpty)
             if stored {
@@ -345,12 +370,16 @@ struct AgentRouterOverride: View {
                     .confirmationDialog("Return to shared credentials?", isPresented: $confirm) {
                         Button("Remove local override", role: .destructive) {
                             guard authorized else { return }
-                            do {
-                                try slot.clear()
-                                stored = false
-                                notice = "Override removed. Waiting for helper refresh."
-                                roster.requestRefresh()
-                            } catch { notice = "Could not remove the override." }
+                            busy = true
+                            Task {
+                                defer { busy = false }
+                                do {
+                                    try await (numes ? roster.numes : roster.router).changeOverride(slot, token: nil, models: [:]) { authorized }
+                                    stored = false
+                                    notice = "Override removed."
+                                    roster.requestRefresh()
+                                } catch { notice = "Could not remove the override." }
+                            }
                         }
                     } message: { Text("Without a shared key, this agent cannot use the provider.") }
             }

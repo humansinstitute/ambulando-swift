@@ -25,6 +25,7 @@ final class MacAccountAgents {
     /// A v2 read or cache exists for this partition. Without it no edit is offered.
     private(set) var currentKnown = false
     private(set) var entries = [OwnedAgentEntry]()
+    private(set) var localHosts = [String: String]()
     private(set) var linked = [String: String]()
     private(set) var unbound = [String: String]()
     private(set) var unavailable = false
@@ -363,6 +364,7 @@ final class MacAccountAgents {
         var verified = [String: String]()
         for (row, _, _, _) in locals { verified[row.id] = row.agentNpub }
         let previouslyLinked = linked
+        localHosts = Dictionary(locals.map { ($0.2, AmbulandoCore.SHA256Hex.of($0.0.deviceId)) }, uniquingKeysWith: { _, _ in "" })
         if linked != verified { linked = verified }
         if unbound != available { unbound = available }
 
@@ -1014,7 +1016,6 @@ struct MacAccountControls: View {
     @State private var folder = ""
     @State private var checkingProvider = false
     @State private var providerNotice = ""
-    @State private var confirmRouter = false
     @State private var confirmAutomatic = false
     @State private var launcher: BYOCLIKind = .claudeCode
 
@@ -1154,7 +1155,7 @@ struct MacAccountControls: View {
             LabeledContent("Harness", value: runtime.cli)
             LabeledContent("Model", value: runtime.provider == ProviderMode.byoCLISDK.rawValue || runtime.model.isEmpty ? "default" : runtime.model)
             LabeledContent("Pi runtime", value: runtime.piAvailable ? "Available" : "Unavailable")
-            LabeledContent("Claude login", value: runtime.claudeAvailable ? "Stored" : "Absent")
+            LabeledContent("Claude login", value: runtime.claudeAvailable ? "Verified" : "Unverified")
             if let limit = runtime.callLimit {
                 providerControls(runtime, limit: limit)
                     .disabled(pending || submitting || entry.hosts.count != 1 || roster.account != scope)
@@ -1167,12 +1168,12 @@ struct MacAccountControls: View {
     private func overrideSlot(numes: Bool) -> RouterOverrideSlot? {
         guard let target = snapshot?.target, let scope, scope == model.agentAccount, scope == roster.account,
               let npub = AmbulandoCore.NostrKeys.npub(publicKeyHex: entry.agent),
-              roster.linked.values.contains(npub), let origin = model.connection?.origin,
+              roster.localHosts[entry.agent] == target.host, roster.linked.values.contains(npub), let origin = model.connection?.origin,
               origin == target.origin, entry.hosts.count == 1 else { return nil }
         return RouterOverrideSlot(origin: origin, owner: target.owner, agent: entry.agent, numes: numes)
     }
 
-    private func checkRouter(_ mode: ProviderMode, apply: Bool) {
+    private func checkRouter(_ mode: ProviderMode) {
         let account = mode == .byoNumes ? roster.numes : roster.router
         guard let scope, scope == roster.account, model.agentAccount == scope,
               let original = snapshot, !checkingProvider, !pending, !submitting,
@@ -1186,16 +1187,19 @@ struct MacAccountControls: View {
             defer { checkingProvider = false }
             do {
                 let saved = try await record.read()
-                let slot = overrideSlot(numes: mode == .byoNumes)
-                let local = try slot?.read()
+                guard let slot = overrideSlot(numes: mode == .byoNumes) else {
+                    providerNotice = "Test the effective key on the home Mac."
+                    return
+                }
+                let local = try slot.read()
                 guard saved.revision == revision, let token = local?.token ?? saved.token else {
                     providerNotice = "Connect a key or refresh the account first."
                     return
                 }
                 if mode == .byoNumes { _ = try await RouterDirectory.numesModels(token) }
                 else { try await RouterDirectory.validate(token) }
-                let current = try overrideSlot(numes: mode == .byoNumes)?.read()
-                guard current?.token == local?.token, roster.account == scope, model.agentAccount == scope,
+                guard let currentSlot = overrideSlot(numes: mode == .byoNumes),
+                      try currentSlot.read()?.token == local?.token, roster.account == scope, model.agentAccount == scope,
                       !account.saving, account.revision == revision,
                       snapshot?.request == original.request, snapshot?.target.host == original.target.host,
                       !pending, !submitting, entry.hosts.count == 1 else {
@@ -1203,7 +1207,6 @@ struct MacAccountControls: View {
                     return
                 }
                 providerNotice = "Provider key verified. No inference request was made."
-                if apply { submit(.provider, argument: mode.rawValue) }
             } catch {
                 providerNotice = "Could not verify the saved key. Check the connection and credential. Provider unchanged."
             }
@@ -1219,7 +1222,7 @@ struct MacAccountControls: View {
                         .id(entry.agent + (scope ?? "") + String(numes))
                 }
                 Button(numes ? "Test effective Numes key" : "Test effective OpenRouter key") {
-                    checkRouter(numes ? .byoNumes : .byoOpenRouter, apply: false)
+                    checkRouter(numes ? .byoNumes : .byoOpenRouter)
                 }.disabled((numes ? roster.numes : roster.router).revision == nil)
                 Divider()
             }
@@ -1231,17 +1234,8 @@ struct MacAccountControls: View {
     @ViewBuilder private func providerControls(_ runtime: AmbulandoSyncCrypto.ManagementRuntime, limit: Int) -> some View {
         Text("Edit agent").font(.headline)
         accountKeys(runtime)
-        Text("Switching tests the local override or shared key. Remote Macs use their own overrides if set. Choose a model after the home Mac confirms the change.").font(.caption)
+        Text("Numes and OpenRouter switching is unavailable until the home helper can verify the destination key.").font(.caption)
         HStack {
-            Button("Use Numes") { checkRouter(.byoNumes, apply: true) }
-                .disabled(!runtime.piAvailable || runtime.provider == ProviderMode.byoNumes.rawValue)
-            Button("OpenRouter") { confirmRouter = true }
-                .disabled(!runtime.piAvailable || runtime.provider == ProviderMode.byoOpenRouter.rawValue)
-                .confirmationDialog("Use OpenRouter for this agent?", isPresented: $confirmRouter) {
-                    Button("Use OpenRouter") { checkRouter(.byoOpenRouter, apply: true) }
-                } message: {
-                    Text("OpenRouter and its provider receive prompts and context. Retention may differ and OpenRouter bills you directly.")
-                }
             action("Tinfoil", .provider, argument: ProviderMode.managedTinfoil.rawValue)
                 .disabled(!runtime.piAvailable || runtime.provider == ProviderMode.managedTinfoil.rawValue)
             Menu("Use installed CLI") {
@@ -1253,7 +1247,7 @@ struct MacAccountControls: View {
         }
         if !runtime.piAvailable { Text("Install Pi on the home Mac for Numes, OpenRouter or Tinfoil.") }
         if runtime.installed.isEmpty { Text("No supported CLI detected on the home Mac.") }
-        if !runtime.claudeAvailable { Text("Save a Claude subscription token on the home Mac before selecting Claude Code.") }
+        if !runtime.claudeAvailable { Text("Claude switching requires verified access on the home Mac.") }
         DisclosureGroup("Custom CLI on the home Mac") {
             Picker("CLI", selection: $launcher) {
                 ForEach(BYOCLIKind.allCases, id: \.self) { kind in Text(kind.title).tag(kind) }
