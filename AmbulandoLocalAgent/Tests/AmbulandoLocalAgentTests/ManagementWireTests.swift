@@ -246,5 +246,13 @@ final class ManagementWireTests: XCTestCase {
         let state = try await restarted.stateSnapshot()
         XCTAssertEqual(state.defaultDirectory, grant.canonicalPath)
         XCTAssertEqual(state.health.agentNpub, engine.identity.npub)
+
+        // Switching to Claude keeps the router preference for later, but Claude chooses its own model.
+        var cli = state.provider.switching(to: .byoCLISDK)
+        cli.cliKind = .claudeCode
+        try await reopened.setProviderConfig(cli)
+        let claude = try await submit(read)
+        XCTAssertEqual(claude.runtime?.provider, ProviderMode.byoCLISDK.rawValue)
+        XCTAssertEqual(claude.runtime?.model, "")
     }
 }

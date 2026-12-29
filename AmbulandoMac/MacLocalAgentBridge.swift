@@ -503,8 +503,8 @@ final class MacLocalAgentBridge {
     }
 
     /// Creates an agent with its own identity and base folder on this computer (the host does the work), then selects it.
-    func createAgent(model: AppModel, scope: WorkspaceBoundary?, name: String, baseFolder: String?, cli: BYOCLIKind? = nil, claudeToken: String? = nil, numesModel: String? = nil, numesContext: Int = 0) async -> Bool {
-        guard let rootClient, !busy else { return false }
+    func createAgent(model: AppModel, scope: WorkspaceBoundary?, name: String, baseFolder: String?, cli: BYOCLIKind? = nil, claudeToken: String? = nil, numesModel: String? = nil, numesContext: Int = 0) async -> (id: String, npub: String, linked: Bool)? {
+        guard let rootClient, !busy else { return nil }
         busy = true; defer { busy = false }
         do {
             guard let scope, model.agentAccount != nil, scope == model.selectedWorkspaceBoundary else {
@@ -532,11 +532,13 @@ final class MacLocalAgentBridge {
                 }
                 try await model.verifyAgent(host, npub: created.agentNpub, scope: scope, link: true)
             } catch {
+                await refresh()
                 lastError = "Agent created. Check account linking and Model access. " + error.localizedDescription
+                return (created.id, created.agentNpub, false)
             }
             await refresh()
-            return true
-        } catch { lastError = Self.describe(error); return false }
+            return (created.id, created.agentNpub, true)
+        } catch { lastError = Self.describe(error); return nil }
     }
 
     func openHome(_ id: String) async throws {
@@ -586,18 +588,19 @@ final class MacLocalAgentBridge {
 
     /// Adds the host's public key as an agent member of the selected workspace (owner only), then enrols the host for that
     /// workspace's addressed notifications. Both steps report their exact failure.
-    func enrol(model: AppModel) async {
-        guard let client, let npub = agentNpub else { lastError = "Start the local agent first."; return }
-        guard !busy else { return }
+    @discardableResult func enrol(model: AppModel) async -> Bool {
+        guard let client, let npub = agentNpub else { lastError = "Start the local agent first."; return false }
+        guard !busy else { return false }
         busy = true; defer { busy = false }
         lastError = nil; notice = nil; enrolmentError = nil
         guard let boundary = model.selectedWorkspaceBoundary, let workspace = model.selectedWorkspace,
               let connection = model.connection, let manager = model.manager else {
             lastError = "Select and unlock the workspace before enrolling."
-            return
+            return false
         }
         defer { enrolmentProgress = nil }
         func current() -> Bool { model.isUnlocked && boundary == model.selectedWorkspaceBoundary && npub == agentNpub }
+        var confirmed = false
         var step = "Workspace membership and key delivery"
         do {
             guard let owner = workspace.ownerNpub, owner == boundary.signerNpub else { throw IdentityError.locked }
@@ -606,15 +609,15 @@ final class MacLocalAgentBridge {
             }
             enrolmentProgress = (boundary, step)
             let target = try await model.addLocalAgentMember(agentNpub: npub)
-            guard target.ownerNpub == owner, target.humanNpub == owner, current() else { return }
+            guard target.ownerNpub == owner, target.humanNpub == owner, current() else { return false }
             step = "Automatic group membership"
             enrolmentProgress = (boundary, step)
             try await manager.confirmAgentGroups(connection, workspace, npub: npub, encrypted: target.encrypted)
-            guard current() else { return }
+            guard current() else { return false }
             step = "Notification profile, subscription and connection"
             enrolmentProgress = (boundary, step)
             let binding = try await client.enroll(origin: target.origin, workspaceId: target.workspaceId, appNpub: target.appNpub, trustedAuthors: [target.humanNpub], encrypted: target.encrypted)
-            guard current() else { return }
+            guard current() else { return false }
             guard binding.enabled, binding.agentNpub == npub, binding.origin == target.origin,
                   binding.appNpub == target.appNpub, binding.workspaceId == target.workspaceId,
                   binding.subscriptionId != nil, binding.cursor != nil else {
@@ -625,11 +628,12 @@ final class MacLocalAgentBridge {
                 do { try await manager.fillAgentName(connection, workspace, npub: npub, name: summary.name) }
                 catch { result += " Refresh the directory to check the agent name." }
             }
-            if current() { notice = result }
+            if current() { notice = result; confirmed = true }
         } catch {
             if current() { enrolmentError = (boundary, "\(step) · \(Self.describeEnrolment(error))") }
         }
         await refresh()
+        return confirmed && current()
     }
 
     func revokeEnrolment(_ id: String) async {

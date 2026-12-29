@@ -374,6 +374,9 @@ struct MacCreateAgentSheet: View {
     @Environment(MacUI.self) private var ui
     @Environment(\.dismiss) private var dismiss
     @State private var reviewing = false
+    @State private var pending: (id: String, npub: String, linked: Bool, scope: WorkspaceBoundary)?
+    @State private var submitting = false
+    @State private var problem: String?
     @State private var name = ""
     @State private var provider = "managed"
     @State private var numesModel = ""
@@ -406,7 +409,8 @@ struct MacCreateAgentSheet: View {
                 LabeledContent("Paid by", value: "Owner (you)")
                 Text(numes ? "This agent uses your Numes balance." : "Spending starts off. Allow access to your shared credit in Model access.")
                     .font(.caption).foregroundStyle(.secondary)
-                Text("The agent can read AGENTS.md and installed skills here. Review workspace enrolment, trusted authors, folders and internet access in Access after creation.")
+                LabeledContent("Enrol in", value: model.selectedWorkspace?.label ?? "Select a workspace")
+                Text("The agent can read AGENTS.md and installed skills here. Review trusted authors, folders and internet access in Access after creation.")
             } else {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Name").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
@@ -456,33 +460,61 @@ struct MacCreateAgentSheet: View {
             }
             LabeledContent("Runs on", value: agent.device.map { "\($0.name) (this computer)" } ?? "This computer")
             if let problem = agent.bundleProblem { Text(problem).font(.amb(.caption)).foregroundStyle(Amb.destructive).fixedSize(horizontal: false, vertical: true) }
-            if let error = agent.lastError { Text(error).font(.amb(.caption)).foregroundStyle(Amb.destructive) }
+            if let error = problem ?? agent.lastError { Text(error).font(.amb(.caption)).foregroundStyle(Amb.destructive) }
             HStack {
                 Spacer()
-                Button("Cancel") { claudeToken = ""; dismiss() }.keyboardShortcut(.cancelAction).disabled(agent.busy).accessibilityIdentifier("agents.new.cancel")
-                if reviewing { Button("Back") { reviewing = false }.disabled(agent.busy) }
+                Button(pending == nil ? "Cancel" : "Close") { claudeToken = ""; dismiss() }.keyboardShortcut(.cancelAction).disabled(agent.busy).accessibilityIdentifier("agents.new.cancel")
+                if reviewing && pending == nil { Button("Back") { reviewing = false }.disabled(agent.busy) }
                 if !reviewing {
                     Button("Review access") { reviewing = true }.keyboardShortcut(.defaultAction)
                         .disabled(slug.isEmpty || (numes && (numesModel.isEmpty || ui.accountAgents.numes.mask == nil))).accessibilityIdentifier("agents.new.review")
-                } else {
-                    Button("Create agent") { Task {
-                        let scope = model.selectedWorkspaceBoundary
-                        if agent.reachability != .connected { await agent.turnOn() }
-                        if await agent.createAgent(model: model, scope: scope, name: name, baseFolder: chosenFolder, cli: cli, claudeToken: subscription, numesModel: numes ? numesModel : nil, numesContext: numesContext) {
-                            claudeToken = ""
-                            if let id = agent.selectedAgentId {
-                                ui.accountAgents.requestRefresh()
-                                created(id)
-                            }
-                            dismiss()
-                        }
-                    } }
+                } else if pending?.linked != false {
+                    Button(pending == nil ? "Create and enrol" : "Retry enrolment") {
+                        Task { await submit() }
+                    }
                         .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent).tint(Amb.primary)
                         .disabled(slug.isEmpty || agent.busy || agent.bundleProblem != nil).accessibilityIdentifier("agents.new.create")
                 }
             }
         }
+        .disabled(submitting)
+        .interactiveDismissDisabled(submitting)
         .padding(24).frame(width: 480).background(Amb.background)
+    }
+
+    @MainActor private func submit() async {
+        guard !submitting, let scope = model.selectedWorkspaceBoundary else {
+            problem = "Select and unlock a workspace first."
+            return
+        }
+        submitting = true
+        defer { submitting = false }
+        problem = nil
+        if pending == nil {
+            if agent.reachability != .connected { await agent.turnOn() }
+            guard let result = await agent.createAgent(model: model, scope: scope, name: name, baseFolder: chosenFolder,
+                cli: cli, claudeToken: subscription, numesModel: numes ? numesModel : nil, numesContext: numesContext) else { return }
+            pending = (result.id, result.npub, result.linked, scope)
+            claudeToken = ""
+            ui.accountAgents.requestRefresh()
+            guard result.linked else { problem = agent.lastError; return }
+        }
+        guard let pending, pending.linked else { return }
+        await agent.refresh()
+        guard scope == pending.scope, model.selectedWorkspaceBoundary == scope,
+              agent.selectedAgentId == pending.id, agent.agentNpub == pending.npub else {
+            problem = "Agent created. Return to the original workspace and agent to finish enrolment."
+            return
+        }
+        let confirmed = await agent.enrol(model: model)
+        ui.accountAgents.requestRefresh()
+        guard model.selectedWorkspaceBoundary == scope, agent.agentNpub == pending.npub,
+              confirmed else {
+            problem = "Agent created. " + (agent.enrolmentError?.message ?? agent.lastError ?? "Enrolment unconfirmed.")
+            return
+        }
+        created(pending.id)
+        dismiss()
     }
 
     private func choose() {

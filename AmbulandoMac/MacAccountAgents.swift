@@ -1150,7 +1150,7 @@ struct MacAccountControls: View {
             LabeledContent("Helper version", value: runtime.version + " · " + runtime.build)
             LabeledContent("Provider", value: runtime.provider)
             LabeledContent("Harness", value: runtime.cli)
-            LabeledContent("Model", value: runtime.model)
+            LabeledContent("Model", value: runtime.provider == ProviderMode.byoCLISDK.rawValue || runtime.model.isEmpty ? "default" : runtime.model)
             LabeledContent("Pi runtime", value: runtime.piAvailable ? "Available" : "Unavailable")
             LabeledContent("Claude login", value: runtime.claudeAvailable ? "Stored" : "Absent")
             if let limit = runtime.callLimit {

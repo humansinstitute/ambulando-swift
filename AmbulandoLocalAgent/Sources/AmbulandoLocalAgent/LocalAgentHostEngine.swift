@@ -2388,7 +2388,7 @@ extension LocalAgentHostEngine {
             value.desired = state.health.desiredState.rawValue
             value.connection = state.health.connectionState.rawValue
             value.provider = state.provider.mode.rawValue
-            value.model = MachineModels.valid(state.provider.modelId) ? state.provider.modelId : ""
+            value.model = state.provider.mode != .byoCLISDK && MachineModels.valid(state.provider.modelId) ? state.provider.modelId : ""
             value.cli = state.provider.cliKind?.rawValue ?? ""
             value.automatic = state.provider.defaultApproveAll || state.provider.unrestrictedLocalExecution
             value.internet = state.internet.isCurrentlyAllowed() ? state.internet.mode.rawValue : "off"

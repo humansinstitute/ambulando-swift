@@ -442,7 +442,7 @@ struct MacRemoteAgentEditorSheet: View {
                     }
                     Button("Copy to another machine…") { copy(agent) }.disabled(working).accessibilityIdentifier("agents.remote.copy")
                 }
-                Button(agent == nil ? "Create" : "Save") { save() }
+                Button(agent == nil ? "Create and enrol" : "Save") { save() }
                     .keyboardShortcut(.defaultAction).disabled(working || problem != nil).accessibilityIdentifier("agents.remote.save")
             }
         }
