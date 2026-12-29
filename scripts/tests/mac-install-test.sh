@@ -117,6 +117,13 @@ setup() {
     T=$WORK/$1
     ROOT=$T/repo BIN=$T/bin
     mkdir -p "$ROOT/scripts" "$ROOT/Config" "$ROOT/Ambulando.xcodeproj" "$BIN" "$T/home" "$T/Applications" "$T/cs-meta"
+    stub git '
+case $1 in
+    rev-parse) if [[ $2 == --show-toplevel ]]; then pwd; else print fixture; fi ;;
+    symbolic-ref) print refs/heads/main ;;
+    status|fetch) ;;
+    *) exit 1 ;;
+esac'
     cp "$REPO/scripts/mac-install.sh" "$ROOT/scripts/"
     cp "$REPO/scripts/build-diagnostics.sh" "$ROOT/scripts/"
     # No test fixture may invoke the native login-keychain prompt.
@@ -418,6 +425,14 @@ start() { CASE=$1; STUB_ENV=("${@:2}"); setup "$CASE"; print -r -- "- $CASE" }
 # The xcodebuild stub sources this to create the built app.
 functions write_app > "$WORK/write_app.zsh"
 
+start downgrade STUB_BUILD_NUMBER=425
+enable_valid_dpk
+write_app "$T/Applications/Ambulando.app" 0.1.0 448
+run --no-open
+check "blocks 448 to 425" has "Refusing downgrade from build 448 to 425"
+check "preserves 448" [ "$(installed_build)" = 448 ]
+check "never quits" not called osascript
+
 for state in unsigned valid linked; do
     start "stale-helper-$state" STUB_BUILD=noerror AMBULANDO_SIGN_IDENTITY=-
     helper=$ROOT/build/mac-release-arm64/Build/Products/Release/Ambulando.app/Contents/Helpers/AmbulandoAgentHost.app
@@ -595,12 +610,12 @@ check "succeeds" [ $RC -eq 0 ]
 check "warns about Xcode 26" has "built and tested with Xcode 26"
 check "uses ad-hoc local build mode" has "Signing mode: Ad-hoc local build"
 
-start local-adhoc-308 STUB_IDENTITIES=none
+start local-adhoc-308 STUB_IDENTITIES=none STUB_BUILD_NUMBER=449
 write_app "$T/Applications/Ambulando.app" 0.1.0 308
 run --local
 check "local ad-hoc upgrade succeeds" [ $RC -eq 0 ]
 check "explains Routines" has "Routines: unlock Ambulando, turn on Agents and enrol this Mac"
-check "upgrades unprovisioned 308" [ "$(installed_build)" = 5 ]
+check "upgrades unprovisioned 308" [ "$(installed_build)" = 449 ]
 
 start reject-stripped-xpc STUB_XPC_STRIP=1
 enable_valid_dpk
@@ -639,7 +654,7 @@ check "reject missing third profile" [ $RC -ne 0 ]
 check "names missing profile" has "Routine service provisioning profile check failed"
 
 # The second identity matches the vault profiles. Keep it when neither has all three.
-start vault-pair-only STUB_IDENTITIES=ambiguous
+start vault-pair-only STUB_IDENTITIES=ambiguous STUB_BUILD_NUMBER=449
 write_app "$T/Applications/Ambulando.app" 0.1.0 308
 write_profile "$T/Applications/Ambulando.app/Contents/embedded.provisionprofile" TEAM123456 studio.otherstuff.ambulando.mac
 prof_dir="$T/home/Library/Developer/Xcode/UserData/Provisioning Profiles"
@@ -651,7 +666,7 @@ run --preflight
 check "Routine preflight rejects pair" [ $RC -ne 0 ]
 run --no-open
 check "pair installs by default" [ $RC -eq 0 ]
-check "protected installation upgraded" [ "$(installed_build)" = 5 ]
+check "protected installation upgraded" [ "$(installed_build)" = 449 ]
 check "app protected" [ -f "$T/Applications/Ambulando.app/Contents/embedded.provisionprofile" ]
 check "host protected" [ -f "$T/Applications/Ambulando.app/Contents/Helpers/AmbulandoAgentHost.app/Contents/embedded.provisionprofile" ]
 check "XPC has no protected group" called "ENTITLEMENTS[studio.otherstuff.ambulando.mac.routines.xpc]=none"
@@ -864,7 +879,7 @@ check "asked it to quit politely" called "tell application id \"studio.otherstuf
 check "existing app untouched" [ "$(installed_build)" = 2 ]
 
 # 14. A running copy elsewhere is quit too; a Debug build (other bundle id) is ignored.
-start isolated-upgrade STUB_QUIT=no
+start isolated-upgrade STUB_QUIT=no STUB_BUILD_NUMBER=449
 write_app "$T/home/Applications/Ambulando.app" 0.1.0 317
 write_app "$T/Applications/Ambulando.app" 0.1.0 317
 print -r -- "777 $T/home/Applications/Ambulando.app/Contents/MacOS/Ambulando" > "$T/procs"

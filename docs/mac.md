@@ -131,8 +131,13 @@ bun upgrade                                # update an existing bun
 From the same checkout on `main`, run:
 
 ```sh
-git pull --ff-only && ./scripts/mac-install.sh
+./scripts/mac-install.sh
 ```
+
+The installer fetches origin/main and fast-forwards a clean main checkout.
+It stops if it cannot verify freshness, if local commits or edits need review,
+or if the destination has a newer build. If main changes during a build, rerun
+the installer. To package a pinned revision, use `--package --no-install`.
 
 This builds, signs, verifies, installs and opens a Release app for this Mac's CPU only.
 For a build and signature check without installing, quitting or opening anything, use

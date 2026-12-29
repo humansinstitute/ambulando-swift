@@ -135,6 +135,38 @@ print_dpk_setup_hint() {
 }
 
 [[ $(uname -s) == Darwin ]] || fail "macOS is required."
+# Only installation follows main. Release jobs package a specific checkout.
+check_checkout() {
+    local changes
+    [[ $(git rev-parse --show-toplevel) == "$ROOT" && $(git symbolic-ref -q HEAD) == refs/heads/main ]] ||
+        fail "Install from a main checkout. Use --no-install for pinned builds."
+    changes=$(git status --porcelain --untracked-files=all --ignore-submodules=none) || fail "Cannot inspect checkout."
+    [[ -z $changes ]] || fail "Dirty checkout. Preserve your edits and review git status before installing."
+}
+
+fetch_main() {
+    git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main ||
+        fail "Cannot refresh origin/main. Refusing a potentially stale install."
+    latest=$(git rev-parse --verify refs/remotes/origin/main) || fail "Cannot identify origin/main."
+}
+
+if (( install && ! preflight && ! check_signing )); then
+    stage="updating main"
+    check_checkout
+    fetch_main
+    check_checkout
+    source_commit=$(git rev-parse HEAD)
+    if [[ $source_commit != "$latest" ]]; then
+        git merge-base --is-ancestor "$source_commit" "$latest" ||
+            fail "Local main is ahead or divergent. Review git log origin/main...HEAD."
+        git merge --ff-only --no-autostash --no-overwrite-ignore "$latest" ||
+            fail "Cannot safely fast-forward main."
+        # Reload the updated script and its options.
+        exec /bin/zsh "$ROOT/scripts/mac-install.sh" "$@"
+    fi
+    print "==> Building main at $source_commit"
+fi
+
 mkdir -p "$ROOT/build"
 # Local and universal installs share staging paths and the board editor.
 zmodload zsh/system
@@ -581,6 +613,25 @@ elif [[ ! -w /Applications ]]; then
     print "==> /Applications is not writable for this account; installing to $target instead."
 fi
 
+stage="checking source and installed build"
+fetch_main
+check_checkout
+[[ $source_commit == "$latest" && $(git rev-parse HEAD) == "$source_commit" ]] ||
+    fail "Main changed during the build. Run the installer again."
+
+check_downgrade() {
+    local existing
+    [[ $build == <-> ]] || fail "Invalid candidate build number."
+    [[ -d $1 ]] || return 0
+    existing=$(plist_value "$1" CFBundleVersion) || fail "Cannot read installed build at $1."
+    [[ $existing == <-> ]] || fail "Invalid installed build number at $1."
+    is-at-least "$existing" "$build" || fail "Refusing downgrade from build $existing to $build."
+}
+check_downgrade "$dest"
+if [[ ! -e $dest ]]; then
+    check_downgrade "$target/.Ambulando.app.previous"
+fi
+
 stage="quitting the running Ambulando"
 if (( isolated )); then
     while read -r pid running; do
@@ -615,6 +666,7 @@ copy_out=$( { ditto "$APP" "$staged" && codesign --verify --strict --deep "$stag
     fail "could not copy the app to $target."
 }
 if [[ -d $dest ]]; then
+    check_downgrade "$dest"
     print "    replacing $dest, currently $(describe_app "$dest")"
     mv "$dest" "$previous"
 fi
