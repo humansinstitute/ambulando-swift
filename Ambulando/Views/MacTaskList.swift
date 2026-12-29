@@ -220,7 +220,7 @@ struct MacTaskList: View {
         .clipped()
         .sheet(item: $assigning) { row in
             MacIdentitySearch(label: "Assign task", choices: recipients, selected: row.assignee) { key in
-                if let fresh = current(row), canEdit(fresh) {
+                if snapshot.assignmentNames[key] != nil, let fresh = current(row), canEdit(fresh) {
                     send(fresh.assignIntent(key))
                 }
                 assigning = nil
@@ -228,7 +228,7 @@ struct MacTaskList: View {
         }
         .sheet(isPresented: $bulkAssign) {
             MacIdentitySearch(label: "Assign selected tasks", choices: recipients) { key in
-                bulk { $0.assignIntent(key) }
+                if snapshot.assignmentNames[key] != nil { bulk { $0.assignIntent(key) } }
                 bulkAssign = false
             }.padding().frame(width: 380)
         }
@@ -417,7 +417,7 @@ struct MacTaskList: View {
 
     private func name(_ npub: String) -> String { displayName(npub, snapshot.names, me: me) }
 
-    private var people: [String] { cache.people(snapshot.names, me: me) }
+    private var people: [String] { cache.people(snapshot.assignmentNames, me: me) }
 
     /// Everything you can do to one task in its ••• and right-click menus. A tick marks the current value.
     private func actions(_ row: TaskRow) -> [NativeMessageAction] {

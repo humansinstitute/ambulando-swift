@@ -222,6 +222,7 @@ struct RouterControls: View {
     var numes = false
     private var label: String { numes ? "Numes" : "OpenRouter" }
     @Environment(AppModel.self) private var model
+    var localSlot: RouterOverrideSlot? = nil
     let currentModel: String
     let select: (String, Int) -> Void
     @State private var query = ""
@@ -261,6 +262,11 @@ struct RouterControls: View {
             recent = UserDefaults.standard.stringArray(forKey: historyKey) ?? []
             if numes {
                 do {
+                    if let local = try localSlot?.read() {
+                        models = try await RouterDirectory.numesModels(local.token)
+                        error = false
+                        return
+                    }
                     guard let record = ui.accountAgents.numes.record, let token = try await record.read().token else {
                         models = []
                         error = true

@@ -101,6 +101,7 @@ final class WorkspaceAdministrationTests: XCTestCase {
         XCTAssertTrue(choices.isEmpty)
         let people = try await h.store.reader.people(workspaceId: h.workspace.id)
         XCTAssertEqual(people.name(npub), "Historical name")
+        XCTAssertNil(people.assignmentNames[npub])
         XCTAssertFalse(people.memberNpubs.contains(npub)); XCTAssertFalse(people.isAgent(npub))
         let kept = try await h.store.reader.members(workspaceId: h.workspace.id, includingRemoved: true)
         XCTAssertEqual(kept.count, 1)

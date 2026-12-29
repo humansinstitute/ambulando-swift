@@ -1231,7 +1231,7 @@ struct MacAccountControls: View {
     @ViewBuilder private func providerControls(_ runtime: AmbulandoSyncCrypto.ManagementRuntime, limit: Int) -> some View {
         Text("Edit agent").font(.headline)
         accountKeys(runtime)
-        Text("Switching to Numes or OpenRouter tests the saved account key first. Choose a model after the home Mac confirms the change.").font(.caption)
+        Text("Switching tests the local override or shared key. Remote Macs use their own overrides if set. Choose a model after the home Mac confirms the change.").font(.caption)
         HStack {
             Button("Use Numes") { checkRouter(.byoNumes, apply: true) }
                 .disabled(!runtime.piAvailable || runtime.provider == ProviderMode.byoNumes.rawValue)
@@ -1262,6 +1262,7 @@ struct MacAccountControls: View {
             CLIPathEditor(kind: launcher, saved: runtime.cli == launcher.rawValue ? runtime.executablePath : nil) { path in
                 submit(.cliPath, argument: path ?? "automatic", subject: launcher.rawValue)
             }.id(launcher.rawValue + (runtime.executablePath ?? ""))
+            .disabled(launcher == .claudeCode && !runtime.claudeAvailable)
         }.disabled(runtime.automatic)
         .onAppear { launcher = BYOCLIKind(rawValue: runtime.cli) ?? .claudeCode }
         if runtime.automatic {
@@ -1270,7 +1271,7 @@ struct MacAccountControls: View {
         }
         if runtime.provider == ProviderMode.byoNumes.rawValue {
             if !runtime.routerAvailable { Text("Connect your Numes key under Manage credentials.") }
-            RouterControls(numes: true, currentModel: runtime.model) { id, context in
+            RouterControls(numes: true, localSlot: overrideSlot(numes: true), currentModel: runtime.model) { id, context in
                 submit(.routerModel, argument: id, subject: String(context))
             }.id("numes")
         } else if runtime.provider == ProviderMode.byoOpenRouter.rawValue {

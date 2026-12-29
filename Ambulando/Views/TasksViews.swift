@@ -76,6 +76,7 @@ struct TasksSnapshot: Sendable, Equatable {
     init(rows: [TaskRow] = [], choice: ScopeChoice = ScopeChoice(), names: [String: String] = [:]) {
         self.choice = choice
         self.names = names
+        self.assignmentNames = names
         replaceRows(rows)
     }
 
@@ -106,6 +107,7 @@ struct TasksSnapshot: Sendable, Equatable {
     var creating: [WriteItem] = []
     var choice = ScopeChoice()
     var names: [String: String] = [:]
+    var assignmentNames: [String: String] = [:]
     var agents: [MemberRecord] = []
     var boardWrites: [WriteItem] = []
 }
@@ -575,7 +577,9 @@ struct TasksView: View {
                 result.choice = try await scopeChoice(store, w)
             }
             if full || !tables.isDisjoint(with: [.members, .agents, .profiles]) {
-                result.names = try await directoryNames(store, w)
+                let people = try await store.reader.people(workspaceId: w)
+                result.names = people.names
+                result.assignmentNames = people.assignmentNames
             }
             if full || tables.contains(.members) {
                 result.agents = try await store.reader.members(workspaceId: w).filter { $0.kind == "agent" }
@@ -872,6 +876,7 @@ struct TaskDetailView: View {
     }
 
     private func assign(_ row: TaskRow, _ npub: String?) {
+        if let npub, !snapshot.value.members.contains(where: { $0.npub == npub }) { return }
         submit(.taskAssign, ["assigned_to_npub": npub ?? "", "base_row_version": row.task.rowVersion, "base_assigned_to_npub": row.task.assignedToNpub ?? ""])
     }
 

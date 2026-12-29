@@ -2579,7 +2579,7 @@ extension LocalAgentHostEngine {
             provider.defaultApproveAll = true
             try db.setProviderConfig(provider)
         case .cliPath:
-            guard let kind = BYOCLIKind(rawValue: edit.about), !provider.defaultApproveAll, !provider.unrestrictedLocalExecution else { return false }
+            guard let kind = BYOCLIKind(rawValue: edit.about), kind != .claudeCode || before.claudeAvailable, !provider.defaultApproveAll, !provider.unrestrictedLocalExecution else { return false }
             if argument == "automatic" {
                 guard provider.mode == .byoCLISDK, (provider.cliKind ?? .claudeCode) == kind else { return false }
                 provider.cliExecutablePath = nil
@@ -2593,6 +2593,7 @@ extension LocalAgentHostEngine {
             try db.setProviderConfig(provider)
         case .cli:
             guard before.installed.contains(argument), let cli = BYOCLIKind(rawValue: argument),
+                  cli != .claudeCode || before.claudeAvailable,
                   !provider.unrestrictedLocalExecution, !provider.defaultApproveAll else { return false }
             provider = provider.switching(to: .byoCLISDK)
             provider.cliKind = cli
