@@ -1100,6 +1100,36 @@ private struct AgentRemovalReview: View {
         model.selectedWorkspace?.appNpub == workspace.appNpub && model.membership?.isAdmin == true
     }
 
+    private var selectionSection: some View {
+        Section("Select agents") {
+            ForEach(agents) { row in
+                Toggle(isOn: Binding(get: { selected.contains(row.id) }, set: { enabled in
+                    if enabled { selected.insert(row.id) } else { selected.remove(row.id) }
+                })) {
+                    Text(row.title)
+                    Text(row.fields["npub"] ?? "").font(.caption)
+                }
+            }
+            Button("Preview removal (\(selected.count))") { Task { await preview() } }
+                .disabled(selected.isEmpty)
+        }
+    }
+
+    private func previewSection(_ item: WorkspaceMemberRemoval) -> some View {
+        Section(agents.first(where: { $0.id == item.actor })?.title ?? "Agent") {
+            Text(item.npub).textSelection(.enabled)
+            if submitted {
+                Text(completed.contains(item.actor) ? "Removed" : "Removal unconfirmed")
+            } else {
+                WorkspaceMemberRemovalConsequences(preview: item)
+                TextField("Enter the exact full npub", text: Binding(
+                    get: { confirmations[item.actor] ?? "" },
+                    set: { confirmations[item.actor] = $0 }
+                )).noCapitalization()
+            }
+        }
+    }
+
     var body: some View {
         Form {
             Section(workspace.label) {
@@ -1107,29 +1137,10 @@ private struct AgentRemovalReview: View {
                 if !current { Text("Access or workspace changed. Close and reopen this review.") }
             }
             if previews.isEmpty {
-                Section("Select agents") {
-                    ForEach(agents) { row in
-                        Toggle(isOn: Binding(get: { selected.contains(row.id) }, set: { enabled in
-                            if enabled { selected.insert(row.id) } else { selected.remove(row.id) }
-                        })) {
-                            Text(row.title)
-                            Text(row.fields["npub"] ?? "").font(.caption)
-                        }
-                    }
-                    Button("Preview removal (\(selected.count))") { Task { await preview() } }
-                        .disabled(selected.isEmpty)
-                }
+                selectionSection
             } else {
                 ForEach(previews, id: \.actor) { item in
-                    Section(agents.first(where: { $0.id == item.actor })?.title ?? "Agent") {
-                        Text(item.npub).textSelection(.enabled)
-                        if submitted {
-                            Text(completed.contains(item.actor) ? "Removed" : "Removal unconfirmed")
-                        } else {
-                            WorkspaceMemberRemovalConsequences(preview: item)
-                            TextField("Enter the exact full npub", text: $confirmations[item.actor, default: ""]).noCapitalization()
-                        }
-                    }
+                    previewSection(item)
                 }
                 if !submitted {
                     Button("Remove from workspace", role: .destructive) { confirm = true }
