@@ -577,6 +577,12 @@ extension AgentsView {
                                 .font(.amb(.footnote))
                         }
                     }
+                    if let workspace = model.selectedWorkspace, let connection = model.connection,
+                       let npub, model.membership?.isAdmin == true {
+                        Section("Workspace access") {
+                            AgentRemovalButton(workspace: workspace, connection: connection, initial: npub)
+                        }
+                    }
                     if let owned = row.owned { MacAccountAgentDetail(entry: owned, now: tick) }
                     if let source = row.workspace {
                         Section("In this workspace") {

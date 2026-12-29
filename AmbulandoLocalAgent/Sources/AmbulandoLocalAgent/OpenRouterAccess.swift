@@ -138,3 +138,35 @@ public actor RouterDirectory {
         return data
     }
 }
+
+/// An override is local to this signed-in owner, server, agent and provider.
+/// The helper still receives only short-lived leases from an unlocked app.
+public struct RouterOverrideSlot: Sendable {
+    private let service = "studio.otherstuff.ambulando.mac.router-override.v1"
+    private let account: String
+    private let store: any LocalAgentSecretStore
+
+    public init(origin: String, owner: String, agent: String, numes: Bool,
+                store: any LocalAgentSecretStore = KeychainLocalAgentSecretStore()) {
+        self.store = store
+        account = [origin, owner, agent, numes ? "numes" : "router"]
+            .map { "\($0.utf8.count):\($0)" }.joined()
+    }
+
+    public struct Value: Codable, Sendable {
+        public let token: String
+        public let models: [String: Int]
+    }
+
+    public func read() throws -> Value? {
+        guard let bytes = try store.read(service: service, account: account) else { return nil }
+        return try JSONDecoder().decode(Value.self, from: bytes)
+    }
+
+    public func save(_ token: String, models: [String: Int]) throws {
+        try store.upsert(service: service, account: account,
+                         data: JSONEncoder().encode(Value(token: token, models: models)))
+    }
+
+    public func clear() throws { try store.delete(service: service, account: account) }
+}

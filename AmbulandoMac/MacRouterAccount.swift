@@ -16,6 +16,17 @@ final class MacRouterAccount {
         let owner, origin, agent: String
 
         var numes = false
+        func renew(_ shared: String?, revision: UInt64, models: [String: Int]? = nil) async throws {
+            let slot = RouterOverrideSlot(origin: origin, owner: owner, agent: agent, numes: numes)
+            do {
+                let local = try slot.read()
+                try await send(local?.token ?? shared, revision: revision, models: local?.models ?? models)
+            } catch {
+                try? await send(nil, revision: revision)
+                throw error
+            }
+        }
+
         func send(_ key: String?, revision: UInt64, models: [String: Int]? = nil) async throws {
             try await client.grantRouter(owner: owner, origin: origin, agent: agent, revision: revision, token: key, numes: numes, models: models)
         }
@@ -70,7 +81,7 @@ final class MacRouterAccount {
             error = nil
             for target in next {
                 guard active(), stamp == generation else { return }
-                do { try await target.send(value.token, revision: value.revision, models: numes ? advertised : nil) }
+                do { try await target.renew(value.token, revision: value.revision, models: numes ? advertised : nil) }
                 catch { self.error = "Cannot update the agent helper. Check its version and connection." }
             }
         } catch {
@@ -96,7 +107,7 @@ final class MacRouterAccount {
             error = nil
             for target in targets {
                 guard active(), generation == stamp else { return false }
-                do { try await target.send(key, revision: expected + 1) }
+                do { try await target.renew(key, revision: expected + 1) }
                 catch { self.error = "Saved. Waiting for the agent helper to reconnect." }
             }
             return true
@@ -130,12 +141,13 @@ struct RouterKeyControls: View {
         let remote = ui.accountAgents.current.records.values.filter {
             !numes && $0.key == $0.id && $0.usesOpenRouter == true && $0.status != "offline"
         }.map { $0.name + " · " + $0.machine }
-        return "Known agents using this key — " + Set(local + remote).sorted().joined(separator: ", ") +
+        return "Known provider users (local overrides take priority) — " + Set(local + remote).sorted().joined(separator: ", ") +
             ". Offline devices may have other agents. Changes apply when each device reconnects. Revoke old keys separately at \(label)."
     }
 
     var body: some View {
         LabeledContent("\(label) key", value: router.mask ?? (router.revision == nil ? "Waiting for sync" : "Not connected"))
+        if router.mask != nil { Text(affected).font(.caption).foregroundStyle(.secondary) }
         if let error = router.error { Text(error).foregroundStyle(.orange) }
         Text("Ambulando encrypts your key locally. Macs signed in to this server with the same unlocked identity can use it. Keep Ambulando unlocked and connected for background work.")
             .font(.caption).foregroundStyle(.secondary)
@@ -276,5 +288,74 @@ struct RouterControls: View {
         if error { Text("Catalogue refresh failed. Your saved model is unchanged.") }
         Button("Refresh models") { refresh += 1 }
         LabeledContent("Billed by", value: "\(label) · Your credits")
+    }
+}
+
+struct AgentRouterOverride: View {
+    @Environment(AppModel.self) private var model
+    let numes: Bool
+    let slot: RouterOverrideSlot
+    let roster: MacAccountAgents
+    let scope: String?
+    let agent: String
+    @State private var draft = ""
+    @State private var stored = false
+    @State private var busy = false
+    @State private var notice = ""
+    @State private var confirm = false
+
+    private var authorized: Bool {
+        guard let scope, model.agentAccount == scope, roster.account == scope,
+              let npub = AmbulandoCore.NostrKeys.npub(publicKeyHex: agent) else { return false }
+        return roster.linked.values.contains(npub)
+    }
+
+    var body: some View {
+        DisclosureGroup(stored ? "Agent override active on this Mac" : "Override for this agent on this Mac") {
+            Text("The local key takes priority over the shared key. Changing credentials can interrupt running jobs.")
+            SecureField(numes ? "Private Numes key" : "Private OpenRouter key", text: $draft)
+            Button("Test and save override") {
+                let input = draft
+                busy = true
+                Task {
+                    defer { busy = false }
+                    do {
+                        var models = [String: Int]()
+                        if numes {
+                            let catalogue = try await RouterDirectory.numesModels(input)
+                            for item in catalogue.prefix(64) { models[item.id] = item.context_length }
+                        } else { try await RouterDirectory.validate(input) }
+                        guard authorized, draft == input else { return }
+                        try slot.save(input, models: models)
+                        draft = ""
+                        stored = true
+                        notice = "Verified and saved. Waiting for helper refresh."
+                        roster.requestRefresh()
+                    } catch { notice = "Could not test or save this key." }
+                }
+            }.disabled(draft.isEmpty)
+            if stored {
+                Button("Remove override…", role: .destructive) { confirm = true }
+                    .confirmationDialog("Return to shared credentials?", isPresented: $confirm) {
+                        Button("Remove local override", role: .destructive) {
+                            guard authorized else { return }
+                            do {
+                                try slot.clear()
+                                stored = false
+                                notice = "Override removed. Waiting for helper refresh."
+                                roster.requestRefresh()
+                            } catch { notice = "Could not remove the override." }
+                        }
+                    } message: { Text("Without a shared key, this agent cannot use the provider.") }
+            }
+            Text(notice).font(.caption)
+        }
+        .disabled(busy || !authorized)
+        .task {
+            guard authorized else { return }
+            do { stored = try slot.read() != nil }
+            catch { notice = "Could not check the local Keychain." }
+        }
+        .onDisappear { draft = "" }
     }
 }

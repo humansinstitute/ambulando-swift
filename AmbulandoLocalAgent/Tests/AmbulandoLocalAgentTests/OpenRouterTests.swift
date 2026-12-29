@@ -44,3 +44,22 @@ final class OpenRouterTests: XCTestCase {
         XCTAssertTrue(first.details.contains("$1 in / $2 out"))
     }
 }
+
+extension OpenRouterTests {
+    func testOverrideScopeAndClear() throws {
+        let store = InMemorySecretStore()
+        func slot(_ origin: String = "a", _ owner: String = "b", _ agent: String = "c", _ numes: Bool = true) -> RouterOverrideSlot {
+            .init(origin: origin, owner: owner, agent: agent, numes: numes, store: store)
+        }
+        try slot().save("first", models: ["model": 8192])
+        XCTAssertEqual(try slot().read()?.models["model"], 8192)
+        XCTAssertNil(try slot("other").read())
+        XCTAssertNil(try slot("a", "other").read())
+        XCTAssertNil(try slot("a", "b", "other").read())
+        XCTAssertNil(try slot("a", "b", "c", false).read())
+        try slot().save("second", models: [:])
+        XCTAssertEqual(try slot().read()?.token, "second")
+        try slot().clear()
+        XCTAssertNil(try slot().read())
+    }
+}

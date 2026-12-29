@@ -337,15 +337,15 @@ struct MacLocalAgentDetail: View {
                 MacLocalAgentSettingsSection(tab: tab, maintenance: maintenance)
                 if tab == .advanced && agentId != "primary" {
                     Section {
-                        Button("Remove agent", role: .destructive) { confirmRemove = true }
-                    } footer: { Text("Deletes this agent's keys from this Mac and unsubscribes it. Its base folder and files stay where they are.") }
+                        Button("Delete agent from this Mac", role: .destructive) { confirmRemove = true }
+                    } footer: { Text("Deletes this agent's keys from this Mac and unsubscribes it. Its files stay in place. Remove workspace access separately.") }
                 }
             } else {
                 ProgressView()
             }
         }
-        .confirmationDialog("Remove this agent?", isPresented: $confirmRemove) {
-            Button("Remove agent", role: .destructive) { Task { await agent.removeAgent(agentId) } }
+        .confirmationDialog("Delete this agent’s keys from this Mac?", isPresented: $confirmRemove) {
+            Button("Delete agent from this Mac", role: .destructive) { Task { await agent.removeAgent(agentId) } }
         }
         .task(id: agentId) {
             guard !Task.isCancelled else { return }

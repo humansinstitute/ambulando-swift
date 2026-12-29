@@ -3,6 +3,18 @@ import XCTest
 @testable import AmbulandoCore
 
 final class WorkspaceAdministrationTests: XCTestCase {
+    func testOfflineAgentRemovalCandidates() throws {
+        let agent = try removalNpub()
+        let row = AdministrationRow(["actor": ["kind": "agent", "id": Fixtures.scopeA, "npub": agent]])
+        XCTAssertEqual(row.removableAgentNpub(owner: TestKeys.npub, signer: TestKeys.npub), agent)
+        XCTAssertNil(row.removableAgentNpub(owner: agent, signer: TestKeys.npub))
+        XCTAssertNil(row.removableAgentNpub(owner: nil, signer: agent))
+        for kind in ["human", "unknown"] {
+            XCTAssertNil(AdministrationRow(["kind": kind, "id": Fixtures.scopeA, "npub": agent])
+                .removableAgentNpub(owner: nil, signer: TestKeys.npub))
+        }
+    }
+
     private func removalNpub() throws -> String {
         try XCTUnwrap(NostrKeys.npub(publicKeyHex: String(repeating: "2", count: 64)))
     }
