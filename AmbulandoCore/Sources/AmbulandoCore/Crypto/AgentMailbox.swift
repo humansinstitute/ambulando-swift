@@ -269,18 +269,19 @@ public actor OpenRouterRecord {
     private let owner, domain: String
     private let identity: IdentityService
     private let client: TowerClient
-    private static let path = "/api/v4/user/private/ambulando-openrouter-v1"
+    private let path: String
     private var highest: UInt64 = 0
 
-    public init(origin: TowerOrigin, owner: String, identity: IdentityService, transport: HTTPTransport) {
+    public init(origin: TowerOrigin, owner: String, identity: IdentityService, transport: HTTPTransport, numes: Bool = false) {
+        path = numes ? "/api/v4/user/private/ambulando-numes-v1" : "/api/v4/user/private/ambulando-openrouter-v1"
         self.owner = owner
-        domain = origin.description + Self.path + "/key"
+        domain = origin.description + path + "/key"
         self.identity = identity
         client = TowerClient(origin: origin, transport: transport, signer: AccountSigner(identity: identity, owner: owner))
     }
 
     public func read() async throws -> (revision: UInt64, token: String?) {
-        let data = try await client.request(path: Self.path)
+        let data = try await client.request(path: path)
         let page = try JSONDecoder().decode(AgentMailbox.Page.self, from: data)
         guard page.next_after == nil, page.items.count <= 1 else { throw AgentMailbox.invalid }
         guard let item = page.items.first else {
@@ -301,7 +302,7 @@ public actor OpenRouterRecord {
         let json = String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
         let cipher = try await identity.nip44(.encrypt(peer: owner, plaintext: json), expectedPublicKey: owner)
         let body = try JSONEncoder().encode(["expected_revision": String(expected), "ciphertext": cipher])
-        let data = try await client.request(method: "PUT", path: Self.path + "/key", jsonBody: body)
+        let data = try await client.request(method: "PUT", path: path + "/key", jsonBody: body)
         let result = try JSONDecoder().decode(AgentMailbox.Item.self, from: data)
         guard result.key == "key", result.ciphertext == cipher, result.revision == value.revision else { throw AgentMailbox.invalid }
         highest = max(highest, expected + 1)

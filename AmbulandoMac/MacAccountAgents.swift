@@ -37,6 +37,7 @@ final class MacAccountAgents {
     private var generation = UUID()
     private var spendingCache: (scope: String, date: Date, account: ManagedRelayAccount, history: Data)?
     private weak var spendingModel: AppModel?
+    let numes = MacRouterAccount(numes: true)
     let router = MacRouterAccount()
     private var refreshRequested = false
 
@@ -228,6 +229,7 @@ final class MacAccountAgents {
 
     func run(_ model: AppModel) async {
         router.reset()
+        numes.reset()
         spendingCache = nil
         spendingModel = model
         let token = UUID()
@@ -259,6 +261,7 @@ final class MacAccountAgents {
         func active() -> Bool { !Task.isCancelled && generation == token && model.agentAccount == account }
         while model.sync == nil && active() { try? await Task.sleep(for: .seconds(1)) }
         guard active(), let sync = model.sync else { return }
+        numes.record = OpenRouterRecord(origin: origin, owner: owner, identity: sync.identity, transport: sync.transport, numes: true)
         router.record = OpenRouterRecord(origin: origin, owner: owner, identity: sync.identity, transport: sync.transport)
         let boxes = Boxes(
             legacy: AgentMailbox(origin: origin, owner: owner, identity: sync.identity, transport: sync.transport, namespace: .v1),
@@ -367,6 +370,11 @@ final class MacAccountAgents {
             MacRouterAccount.Target(client: $0.1, owner: owner, origin: connection.origin, agent: $0.2)
         }
         await router.refresh(destinations, active: active)
+        guard active() else { return }
+        let numesTargets = locals.filter { $0.0.providerMode == .byoNumes }.map {
+            MacRouterAccount.Target(client: $0.1, owner: owner, origin: connection.origin, agent: $0.2, numes: true)
+        }
+        await numes.refresh(numesTargets, active: active)
         guard active() else { return }
 
         // v2 first, so legacy drafts for agents whose host already moved stay local for review.
@@ -1157,6 +1165,8 @@ struct MacAccountControls: View {
     @ViewBuilder private func providerControls(_ runtime: AmbulandoSyncCrypto.ManagementRuntime, limit: Int) -> some View {
         Text("Model access").font(.headline)
         HStack {
+            action("Use Numes", .provider, argument: ProviderMode.byoNumes.rawValue)
+                .disabled(!runtime.piAvailable || runtime.provider == ProviderMode.byoNumes.rawValue)
             Button("OpenRouter") { confirmRouter = true }
                 .disabled(!runtime.piAvailable || runtime.provider == ProviderMode.byoOpenRouter.rawValue)
                 .confirmationDialog("Use OpenRouter for this agent?", isPresented: $confirmRouter) {
@@ -1172,7 +1182,7 @@ struct MacAccountControls: View {
                 }
             }.disabled(runtime.installed.isEmpty || runtime.automatic)
         }
-        if !runtime.piAvailable { Text("Install Pi on the home Mac for OpenRouter or Tinfoil.") }
+        if !runtime.piAvailable { Text("Install Pi on the home Mac for Numes, OpenRouter or Tinfoil.") }
         if runtime.installed.isEmpty { Text("No supported CLI detected on the home Mac.") }
         DisclosureGroup("Custom CLI on the home Mac") {
             Picker("CLI", selection: $launcher) {
@@ -1188,7 +1198,12 @@ struct MacAccountControls: View {
             action("Require approvals", .ask)
             Text("Require approvals before switching CLI or executable.")
         }
-        if runtime.provider == ProviderMode.byoOpenRouter.rawValue {
+        if runtime.provider == ProviderMode.byoNumes.rawValue {
+            if !runtime.routerAvailable { Text("Connect your Numes key in Agents settings.") }
+            RouterControls(numes: true, currentModel: runtime.model) { id, context in
+                submit(.routerModel, argument: id, subject: String(context))
+            }.id("numes")
+        } else if runtime.provider == ProviderMode.byoOpenRouter.rawValue {
             if !runtime.routerAvailable { Text("Waiting for the home Mac to receive OpenRouter account access.") }
             RouterControls(currentModel: runtime.model) { id, context in
                 submit(.routerModel, argument: id, subject: String(context))

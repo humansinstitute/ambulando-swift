@@ -390,6 +390,10 @@ public final class HostControlServer: @unchecked Sendable {
                 try await engine.updateClaudeToken(nil)
                 return (200, Data("{\"ok\":true}".utf8))
 
+            case ("POST", "/v1/provider/numes-access"):
+                try await engine.grantRouter(decoder.decode(RouterGrant.self, from: body), numes: true)
+                return (200, Data("{\"ok\":true}".utf8))
+
             case ("POST", "/v1/provider/openrouter-access"):
                 try await engine.grantRouter(decoder.decode(RouterGrant.self, from: body))
                 return (200, Data("{\"ok\":true}".utf8))
@@ -658,10 +662,10 @@ public actor LocalAgentHostClient {
         _ = try await send("POST", path: path, body: body, as: Ack.self)
     }
 
-    public func grantRouter(owner: String, origin: String, agent: String, revision: UInt64, token: String?) async throws {
+    public func grantRouter(owner: String, origin: String, agent: String, revision: UInt64, token: String?, numes: Bool = false, models: [String: Int]? = nil) async throws {
         struct Ack: Decodable { let ok: Bool }
-        let grant = RouterGrant(owner: owner, origin: origin, agent: agent, revision: revision, token: token)
-        _ = try await send("POST", path: "/v1/provider/openrouter-access", body: try JSONEncoder().encode(grant), as: Ack.self)
+        let grant = RouterGrant(owner: owner, origin: origin, agent: agent, revision: revision, token: token, models: models)
+        _ = try await send("POST", path: numes ? "/v1/provider/numes-access" : "/v1/provider/openrouter-access", body: try JSONEncoder().encode(grant), as: Ack.self)
     }
 
     public func clearOpenRouterKey() async throws {

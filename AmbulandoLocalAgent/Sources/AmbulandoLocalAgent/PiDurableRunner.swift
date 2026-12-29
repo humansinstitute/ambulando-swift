@@ -167,7 +167,7 @@ public actor PiDurableRunner {
     private let identity: LocalAgentIdentity
     private let db: LocalAgentDatabase
     private let providerAccount: String
-    private let routerKey: (@Sendable () async -> String?)?
+    private let routerKey: (@Sendable (ProviderMode) async -> String?)?
     private var usingRouter = false
     private let session: URLSession
     private var activeProcess: ManagedProcess?
@@ -179,7 +179,7 @@ public actor PiDurableRunner {
         identity: LocalAgentIdentity,
         db: LocalAgentDatabase,
         providerAccount: String = "openrouter",
-        routerKey: (@Sendable () async -> String?)? = nil,
+        routerKey: (@Sendable (ProviderMode) async -> String?)? = nil,
         urlSession: URLSession? = nil
     ) {
         self.providerAccount = providerAccount
@@ -290,6 +290,7 @@ public actor PiDurableRunner {
         progress: AsyncStream<LocalAgentProgress>.Continuation? = nil,
         onEvent: (@Sendable (String) -> Void)? = nil
     ) async throws -> PiDurableRunOutput {
+        if provider.mode == .byoNumes && provider.modelId.isEmpty { throw LocalAgentError.message("Select a Numes model before running this agent.") }
         guard activeProcess == nil else {
             throw LocalAgentError.message("Another Pi Durable job is already running.")
         }
@@ -299,13 +300,13 @@ public actor PiDurableRunner {
         defer { try? FileManager.default.removeItem(at: scratch) }
 
         if let routineSave {
-            guard routineOnly, confineWritesToGrants, provider.mode == .byoOpenRouter,
+            guard routineOnly, confineWritesToGrants, provider.mode.usesRouter,
                   ["initial", "repair"].contains(routineSave) else { throw RoutineError.unsupportedAuthority }
         }
         if routineOnly {
             guard folders.isEmpty, !internetGrant.isCurrentlyAllowed(), !provider.unrestrictedLocalExecution,
                   onHostTool == nil, history.isEmpty,
-                  provider.mode == .byoOpenRouter || provider.mode == .managedTinfoil
+                  provider.mode.usesRouter || provider.mode == .managedTinfoil
             else { throw RoutineError.unsupportedAuthority }
         }
         let internetAllowedNow = internetGrant.isCurrentlyAllowed()
@@ -329,7 +330,7 @@ public actor PiDurableRunner {
             environment: cleanChildEnvironment(scratchDir: scratch),
             directory: routineSave == nil ? workDir : scratch.path
         )
-        usingRouter = provider.mode == .byoOpenRouter
+        usingRouter = provider.mode.usesRouter
         activeProcess = proc
         activeRunHadInternet = internetAllowedNow
 
@@ -359,7 +360,7 @@ public actor PiDurableRunner {
             "managedCallLimit": provider.managedCallLimit,
             "model": [
                 "id": provider.modelId,
-                "contextWindow": provider.mode == .byoOpenRouter ? (provider.routerContext ?? 128_000) : 128_000,
+                "contextWindow": provider.mode.usesRouter ? (provider.routerContext ?? 128_000) : 128_000,
             ],
             "workDir": routineSave == nil ? canonicalFilesystemPath(workDir) : scratch.path,
             "sessionDb": sessionDb,
@@ -599,12 +600,13 @@ public actor PiDurableRunner {
             var request: URLRequest
 
             switch provider.mode {
-            case .byoOpenRouter:
+            case .byoOpenRouter, .byoNumes:
                 let live = try db.providerConfig()
-                var endpoint = URL(string: "https://openrouter.ai/api/v1/chat/completions")!
-                var credential = await routerKey?()
+                let numes = provider.mode == .byoNumes
+                var endpoint = URL(string: numes ? "https://api.numes.ai/api/v1/chat/completions" : "https://openrouter.ai/api/v1/chat/completions")!
+                var credential = await routerKey?(provider.mode)
                 // Loopback fixtures may use only an explicitly seeded, in-memory test secret.
-                if let fixture = secretStore as? InMemorySecretStore,
+                if !numes, let fixture = secretStore as? InMemorySecretStore,
                    let url = URL(string: provider.openRouterBaseURL + "/chat/completions"),
                    url.scheme == "http", url.host == "127.0.0.1" {
                     endpoint = url
@@ -613,9 +615,9 @@ public actor PiDurableRunner {
                             .map { String(decoding: $0, as: UTF8.self) }
                     }
                 }
-                guard !Task.isCancelled, activeProcess === proc, live.mode == .byoOpenRouter, live.modelId == provider.modelId,
+                guard !Task.isCancelled, activeProcess === proc, live.mode == provider.mode, live.modelId == provider.modelId,
                       let apiKey = credential, !apiKey.isEmpty else {
-                    sendFrame(["t": "gw_error", "id": reqId, "status": 401, "code": "missing_openrouter_key", "message": "Unlock Ambulando and check this agent’s OpenRouter access."], to: proc)
+                    sendFrame(["t": "gw_error", "id": reqId, "status": 401, "code": "missing_openrouter_key", "message": "Unlock Ambulando and check this agent’s provider access."], to: proc)
                     return "missing_openrouter_key"
                 }
                 request = URLRequest(url: endpoint)
@@ -719,7 +721,7 @@ public actor PiDurableRunner {
                     message = event.managedMessage
                 } else {
                     code = "upstream_http_\(http.statusCode)"
-                    message = OpenRouterAPI.failure(http.statusCode)
+                    message = OpenRouterAPI.failure(http.statusCode).replacingOccurrences(of: "OpenRouter", with: provider.mode == .byoNumes ? "Numes" : "OpenRouter")
                 }
                 var failure = try ManagedResponseJournal.failureFrame(
                     id: reqId, call: journalId, status: http.statusCode, code: code, message: message, db: db)
@@ -758,7 +760,7 @@ public actor PiDurableRunner {
         } catch {
             if let journalId { try? db.updateSideEffect(id: journalId, status: "uncertain", result: "transport error") }
             if managed { managedFailure = .init(stage: stage, reason: localReason ?? RuntimeEvent.transport(error)) }
-            let safe = managedFailure?.managedMessage ?? "OpenRouter connection failed. Check your network."
+            let safe = managedFailure?.managedMessage ?? "Provider connection failed. Check your network."
             let code = managedFailure?.reason.rawValue ?? "gateway_transport_error"
             sendFrame(["t": "gw_error", "id": reqId, "status": 502, "code": code, "message": safe], to: proc)
             return code

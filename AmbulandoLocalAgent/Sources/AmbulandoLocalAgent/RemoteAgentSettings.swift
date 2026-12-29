@@ -57,7 +57,7 @@ extension LocalAgentStateSnapshot {
         let harness: String, model: String
         switch provider.mode {
         case .byoCLISDK: harness = (provider.cliKind ?? .claudeCode).rawValue; model = ""
-        case .managedTinfoil, .byoOpenRouter: harness = "pi"; model = provider.modelId
+        case .managedTinfoil, .byoNumes, .byoOpenRouter: harness = "pi"; model = provider.modelId
         }
         let instructors = homeBinding(workspaceId: workspaceId, owner: owner).map { Array($0.trustedAuthors.dropFirst()) } ?? []
         let mode = internet.revokedAt == nil && (internet.expiresAt.map { $0 > Date() } ?? true) ? internet.mode : .off

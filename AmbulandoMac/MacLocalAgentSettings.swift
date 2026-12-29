@@ -32,6 +32,7 @@ struct MacLocalAgentSettingsSection: View {
                 enrolSection(state)
             }
             Section("OpenRouter") { RouterKeyControls() }
+            Section("Numes") { RouterKeyControls(numes: true) }
             hostCredentials(state).disabled(agent.busy)
             if agent.optedIn || agent.registrationStatus == .enabled {
                 Button("Remove helper", role: .destructive) { Task { await agent.removeHelper() } }
@@ -61,6 +62,7 @@ struct MacLocalAgentSettingsSection: View {
                     foldersSection(state)
                     internetSection(state)
                     Section("OpenRouter") { RouterKeyControls() }
+                    Section("Numes") { RouterKeyControls(numes: true) }
                 case .activity: taskSection(state)
                 case .advanced:
                     Section("Default agent directory") {
@@ -90,7 +92,7 @@ struct MacLocalAgentSettingsSection: View {
         Section {
             LabeledContent("Status", value: statusText).accessibilityIdentifier("localAgent.status")
             if let state = agent.state {
-                LabeledContent("Inference", value: state.provider.mode == .byoOpenRouter ? "OpenRouter · " + state.provider.modelId : (state.provider.mode == .managedTinfoil ? "Tinfoil" : "Installed CLI"))
+                LabeledContent("Inference", value: state.provider.mode == .byoNumes ? "Numes · " + state.provider.modelId : state.provider.mode == .byoOpenRouter ? "OpenRouter · " + state.provider.modelId : (state.provider.mode == .managedTinfoil ? "Tinfoil" : "Installed CLI"))
                 LabeledContent("Starts at login", value: loginText)
                 if let error = state.health.lastError { errorRow(error) }
             }

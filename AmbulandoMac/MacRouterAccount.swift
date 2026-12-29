@@ -4,12 +4,20 @@ import SwiftUI
 
 @MainActor @Observable
 final class MacRouterAccount {
+    let numes: Bool
+    init(numes: Bool = false) { self.numes = numes }
+    private var catalogue = [RouterModel]()
+    private var loaded: Date?
+    private var advertised: [String: Int] {
+        Dictionary(uniqueKeysWithValues: catalogue.prefix(64).map { ($0.id, $0.context_length) })
+    }
     struct Target {
         let client: LocalAgentHostClient
         let owner, origin, agent: String
 
-        func send(_ key: String?, revision: UInt64) async throws {
-            try await client.grantRouter(owner: owner, origin: origin, agent: agent, revision: revision, token: key)
+        var numes = false
+        func send(_ key: String?, revision: UInt64, models: [String: Int]? = nil) async throws {
+            try await client.grantRouter(owner: owner, origin: origin, agent: agent, revision: revision, token: key, numes: numes, models: models)
         }
     }
 
@@ -25,6 +33,8 @@ final class MacRouterAccount {
         let old = targets
         let last = revision ?? 0
         generation = UUID()
+        catalogue = []
+        loaded = nil
         record = nil
         revision = nil
         mask = nil
@@ -45,17 +55,27 @@ final class MacRouterAccount {
         do {
             let value = try await record.read()
             guard active(), stamp == generation else { return }
+            if numes, revision != value.revision {
+                catalogue = []
+                loaded = nil
+            }
+            if numes, let key = value.token, !next.isEmpty, (loaded?.timeIntervalSinceNow ?? -3601) < -3600 {
+                let result = try? await RouterDirectory.numesModels(key)
+                guard active(), stamp == generation else { return }
+                catalogue = result ?? []
+                loaded = result == nil ? nil : Date()
+            }
             revision = value.revision
             mask = value.token.map { "•••• " + $0.suffix(4) }
             error = nil
             for target in next {
                 guard active(), stamp == generation else { return }
-                do { try await target.send(value.token, revision: value.revision) }
+                do { try await target.send(value.token, revision: value.revision, models: numes ? advertised : nil) }
                 catch { self.error = "Cannot update the agent helper. Check its version and connection." }
             }
         } catch {
             guard active(), stamp == generation else { return }
-            self.error = "Cannot verify OpenRouter access. Reconnect and unlock Ambulando."
+            self.error = "Cannot verify provider access. Reconnect and unlock Ambulando."
             for target in next { try? await target.send(nil, revision: revision ?? 0) }
         }
     }
@@ -69,6 +89,8 @@ final class MacRouterAccount {
         do {
             try await record.replace(key, expected: expected)
             guard active(), generation == stamp else { return false }
+            catalogue = []
+            loaded = nil
             revision = expected + 1
             mask = key.map { "•••• " + $0.suffix(4) }
             error = nil
@@ -98,20 +120,22 @@ struct RouterKeyControls: View {
     @State private var notice = ""
     @State private var expected: UInt64 = 0
 
-    private var router: MacRouterAccount { ui.accountAgents.router }
+    var numes = false
+    private var label: String { numes ? "Numes" : "OpenRouter" }
+    private var router: MacRouterAccount { numes ? ui.accountAgents.numes : ui.accountAgents.router }
     private var affected: String {
         let local = ui.localAgent.agents.filter {
-            ui.accountAgents.linked[$0.id] == $0.agentNpub && $0.providerMode == .byoOpenRouter
+            ui.accountAgents.linked[$0.id] == $0.agentNpub && $0.providerMode == (numes ? .byoNumes : .byoOpenRouter)
         }.map { $0.name + " · " + $0.deviceName }
         let remote = ui.accountAgents.current.records.values.filter {
-            $0.key == $0.id && $0.usesOpenRouter == true && $0.status != "offline"
+            !numes && $0.key == $0.id && $0.usesOpenRouter == true && $0.status != "offline"
         }.map { $0.name + " · " + $0.machine }
         return "Known agents using this key — " + Set(local + remote).sorted().joined(separator: ", ") +
-            ". Offline devices may have other agents. Changes apply when each device reconnects. Revoke old keys separately at OpenRouter."
+            ". Offline devices may have other agents. Changes apply when each device reconnects. Revoke old keys separately at \(label)."
     }
 
     var body: some View {
-        LabeledContent("OpenRouter key", value: router.mask ?? (router.revision == nil ? "Waiting for sync" : "Not connected"))
+        LabeledContent("\(label) key", value: router.mask ?? (router.revision == nil ? "Waiting for sync" : "Not connected"))
         if let error = router.error { Text(error).foregroundStyle(.orange) }
         Text("Ambulando encrypts your key locally. Macs signed in to this server with the same unlocked identity can use it. Keep Ambulando unlocked and connected for background work.")
             .font(.caption).foregroundStyle(.secondary)
@@ -133,10 +157,10 @@ struct RouterKeyControls: View {
         } message: { Text(affected) }
         .sheet(isPresented: $editing, onDismiss: { key = ""; tested = false; notice = "" }) {
             VStack(alignment: .leading, spacing: 14) {
-                Text(router.mask == nil ? "Connect OpenRouter" : "Replace OpenRouter key").font(.title2.bold())
-                Text("Prompts and context go to OpenRouter and the chosen model provider. Their retention policies may differ from Tinfoil. OpenRouter bills you directly.")
+                Text(router.mask == nil ? "Connect \(label)" : "Replace \(label) key").font(.title2.bold())
+                if !numes { Text("Prompts and context go to OpenRouter and the chosen model provider. Their retention policies may differ from Tinfoil. OpenRouter bills you directly.") }
                 if router.mask != nil { Text(affected).font(.callout) }
-                SecureField("OpenRouter API key", text: $key)
+                SecureField("\(label) API key", text: $key)
                     .onChange(of: key) { tested = false; notice = "" }
                     .disabled(testing || router.saving)
                 Text(notice).font(.callout)
@@ -150,7 +174,8 @@ struct RouterKeyControls: View {
                         Task {
                             defer { testing = false }
                             do {
-                                try await RouterDirectory.validate(input)
+                                if numes { _ = try await RouterDirectory.numesModels(input) }
+                                else { try await RouterDirectory.validate(input) }
                                 guard editing, key == input else { return }
                                 tested = true
                                 notice = "Key verified. No inference request was made."
@@ -181,6 +206,9 @@ struct RouterKeyControls: View {
 }
 
 struct RouterControls: View {
+    @Environment(MacUI.self) private var ui
+    var numes = false
+    private var label: String { numes ? "Numes" : "OpenRouter" }
     @Environment(AppModel.self) private var model
     let currentModel: String
     let select: (String, Int) -> Void
@@ -190,7 +218,7 @@ struct RouterControls: View {
     @State private var choice: RouterModel?
     @State private var refresh = 0
     @State private var error = false
-    private var historyKey: String { "router.recent." + (model.agentAccount ?? "") }
+    private var historyKey: String { label + ".recent." + (model.agentAccount ?? "") }
     private var matches: [RouterModel] {
         let filtered = models.filter {
             query.isEmpty || ($0.name + " " + $0.id + " " + $0.details).localizedCaseInsensitiveContains(query)
@@ -219,6 +247,18 @@ struct RouterControls: View {
         }.frame(height: 195)
         .task(id: refresh) {
             recent = UserDefaults.standard.stringArray(forKey: historyKey) ?? []
+            if numes {
+                do {
+                    guard let record = ui.accountAgents.numes.record, let token = try await record.read().token else {
+                        models = []
+                        error = true
+                        return
+                    }
+                    models = try await RouterDirectory.numesModels(token)
+                    error = false
+                } catch { self.error = true }
+                return
+            }
             models = await RouterDirectory.shared.cached()
             do {
                 models = try await RouterDirectory.shared.refresh(force: refresh > 0)
@@ -235,6 +275,6 @@ struct RouterControls: View {
             }
         if error { Text("Catalogue refresh failed. Your saved model is unchanged.") }
         Button("Refresh models") { refresh += 1 }
-        LabeledContent("Billed by", value: "OpenRouter · Your credits")
+        LabeledContent("Billed by", value: "\(label) · Your credits")
     }
 }

@@ -98,9 +98,12 @@ public struct InternetPermissionGrant: Codable, Sendable, Equatable {
 }
 
 public enum ProviderMode: String, Codable, Sendable, Equatable {
+    case byoNumes = "byo_numes"
     case byoOpenRouter = "byo_openrouter"
     case byoCLISDK = "byo_cli_sdk"
     case managedTinfoil = "managed_tinfoil"
+
+    public var usesRouter: Bool { self == .byoOpenRouter || self == .byoNumes }
 
     public var requiresAmbulandoBillingAccount: Bool {
         self == .managedTinfoil
@@ -139,6 +142,7 @@ public struct ProviderConfiguration: Codable, Sendable, Equatable {
     public var modelId: String
     // Optional for configurations saved before the provider picker remembered separate models.
     private var previousTinfoilModel: String?
+    private var previousNumesModel: String?
     private var previousOpenRouterModel: String?
     public var routerContext: Int?
 
@@ -147,11 +151,14 @@ public struct ProviderConfiguration: Codable, Sendable, Equatable {
         var next = self
         if mode == .managedTinfoil { next.previousTinfoilModel = modelId }
         if mode == .byoOpenRouter { next.previousOpenRouterModel = modelId }
+        if mode == .byoNumes { next.previousNumesModel = modelId }
+        next.routerContext = nil
         next.mode = target
         switch target {
         case .managedTinfoil:
             next.modelId = next.previousTinfoilModel ?? Self.managedDefault.modelId
             next.tinfoilRelayOrigin = Self.managedDefault.tinfoilRelayOrigin
+        case .byoNumes: next.modelId = next.previousNumesModel ?? ""
         case .byoOpenRouter: next.modelId = next.previousOpenRouterModel ?? Self().modelId
         case .byoCLISDK: break
         }

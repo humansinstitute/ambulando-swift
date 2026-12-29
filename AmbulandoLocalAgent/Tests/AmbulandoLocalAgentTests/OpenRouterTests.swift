@@ -2,6 +2,19 @@ import XCTest
 @testable import AmbulandoLocalAgent
 
 final class OpenRouterTests: XCTestCase {
+    func testNumesSelectionKeepsModelsSeparate() throws {
+        let original = ProviderConfiguration(mode: .byoOpenRouter, modelId: "open/example")
+        var numes = original.switching(to: .byoNumes)
+        XCTAssertEqual(numes.mode.rawValue, "byo_numes")
+        XCTAssertTrue(numes.modelId.isEmpty)
+        numes.modelId = "numes/example"
+        numes.routerContext = 32768
+        let returned = numes.switching(to: .byoOpenRouter)
+        XCTAssertNil(returned.routerContext)
+        XCTAssertEqual(returned.modelId, original.modelId)
+        XCTAssertEqual(returned.switching(to: .byoNumes).modelId, numes.modelId)
+    }
+
     func testLeaseRotationAndLock() async throws {
         let access = RouterAccess()
         _ = try await access.replace("a", revision: 1)

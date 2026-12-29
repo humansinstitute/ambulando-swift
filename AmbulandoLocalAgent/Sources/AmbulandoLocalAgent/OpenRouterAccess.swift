@@ -4,6 +4,7 @@ struct RouterGrant: Codable, Sendable {
     let owner, origin, agent: String
     let revision: UInt64
     let token: String?
+    var models: [String: Int]? = nil
 }
 
 /// One instance per host agent. Never copied into provider preferences or job state.
@@ -49,6 +50,7 @@ public struct RouterModel: Decodable, Identifiable, Sendable {
     struct Pricing: Decodable { let prompt, completion: String }
     public let id, name: String
     public let context_length: Int
+    let billing_currency: String?
     let architecture: Architecture?
     let supported_parameters: [String]?
     let pricing: Pricing?
@@ -61,7 +63,7 @@ public struct RouterModel: Decodable, Identifiable, Sendable {
     public var details: String {
         func price(_ value: String?) -> String {
             guard let value, let number = Double(value), number >= 0, number.isFinite else { return "variable" }
-            return String(format: "$%.4g", number * 1_000_000)
+            return (billing_currency == "BTC" ? "BTC " : "$") + String(format: "%.4g", number * 1_000_000)
         }
         return "\(context_length.formatted()) context · Tools" + (vision ? " · Vision" : "") +
             " · \(price(pricing?.prompt)) in / \(price(pricing?.completion)) out per 1M tokens"
@@ -114,15 +116,25 @@ public actor RouterDirectory {
         if let available = info.limit_remaining, available <= 0 { throw LocalAgentError.message(OpenRouterAPI.failure(402)) }
     }
 
-    private static func get(_ path: String, token: String?) async throws -> Data {
-        var request = URLRequest(url: URL(string: "https://openrouter.ai/api/v1/" + path)!)
+    public static func numesModels(_ key: String) async throws -> [RouterModel] {
+        guard (16...512).contains(key.utf8.count), !key.hasPrefix("sk-or-"),
+              key.utf8.allSatisfy({ (33...126).contains($0) }) else { throw LocalAgentError.message("Check the Numes key format.") }
+        let data = try await get("models", token: key, numes: true)
+        let models = try RouterModel.catalogue(data)
+        guard !models.isEmpty else { throw LocalAgentError.message("No compatible Numes models available.") }
+        return models
+    }
+
+    private static func get(_ path: String, token: String?, numes: Bool = false) async throws -> Data {
+        let base = numes ? "https://api.numes.ai/api/v1/" : "https://openrouter.ai/api/v1/"
+        var request = URLRequest(url: URL(string: base + path)!)
         request.timeoutInterval = 15
         if let token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
         let (data, response) = try await session.data(for: request, delegate: RelayNoRedirect())
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        guard http.statusCode == 200 else { throw LocalAgentError.message(OpenRouterAPI.failure(http.statusCode)) }
+        guard http.statusCode == 200 else { throw LocalAgentError.message(OpenRouterAPI.failure(http.statusCode).replacingOccurrences(of: "OpenRouter", with: numes ? "Numes" : "OpenRouter")) }
         return data
     }
 }

@@ -21,6 +21,9 @@ public actor LocalAgentHostEngine {
     /// every other agent has its own identity and provider-key accounts.
     public nonisolated let agentKey: String
     private let claudeAccount: String
+    private let numesAccess = RouterAccess()
+    private var numesExpiry: Task<Void, Never>?
+    private var numesModels = [String: Int]()
     private let routerAccess = RouterAccess()
     private var routerExpiry: Task<Void, Never>?
     public nonisolated let providerAccount: String
@@ -102,12 +105,12 @@ public actor LocalAgentHostEngine {
 
         let resolvedPaths = piPaths ?? PiDurablePaths.locateDefault(hostPrivateRoot: protectedRoot ?? privateRoot)
         self.capacity = capacity
-        let access = routerAccess
+        let access = routerAccess, numes = numesAccess
         let account = providerAccount
         self.makeWorkers = {
             let pi = resolvedPaths.map {
                 PiDurableRunner(paths: $0, secretStore: resolvedSecretStore, identity: localIdentity,
-                                db: localDB, providerAccount: account, routerKey: { await access.current() }, urlSession: urlSession)
+                                db: localDB, providerAccount: account, routerKey: { mode in await (mode == .byoNumes ? numes : access).current() }, urlSession: urlSession)
             }
             let cli = CLISDKAdapter(db: localDB, hostPrivateRoot: protectedRoot ?? privateRoot) {
                 try resolvedSecretStore.read(service: KeychainLocalAgentSecretStore.providerService, account: claudeAccount)
@@ -117,7 +120,7 @@ public actor LocalAgentHostEngine {
         }
         capacity.register(localDB)
         if let resolvedPaths {
-            self.piRunner = PiDurableRunner(paths: resolvedPaths, secretStore: resolvedSecretStore, identity: localIdentity, db: localDB, providerAccount: providerAccount, routerKey: { await access.current() }, urlSession: urlSession)
+            self.piRunner = PiDurableRunner(paths: resolvedPaths, secretStore: resolvedSecretStore, identity: localIdentity, db: localDB, providerAccount: providerAccount, routerKey: { mode in await (mode == .byoNumes ? numes : access).current() }, urlSession: urlSession)
         } else {
             self.piRunner = nil
         }
@@ -373,11 +376,23 @@ public actor LocalAgentHostEngine {
         try secretStore.upsert(service: service, account: claudeAccount, data: Data(trimmed.utf8))
     }
 
-    func grantRouter(_ grant: RouterGrant) async throws {
+    func grantRouter(_ grant: RouterGrant, numes: Bool = false) async throws {
         let command = SettingsCommand(owner: grant.owner, origin: grant.origin, agent: grant.agent, link: false, edit: nil)
         guard try accountSettings(command) != nil else { throw LocalAgentError.message("Link this agent first.") }
-        guard grant.token == nil || (networkSatisfied && !isShutDown && (try? db.providerConfig())?.mode == .byoOpenRouter) else {
+        guard grant.token == nil || (networkSatisfied && !isShutDown && (try? db.providerConfig())?.mode == (numes ? .byoNumes : .byoOpenRouter)) else {
             throw LocalAgentError.message("OpenRouter access unavailable.")
+        }
+        if numes {
+            let changed = try await numesAccess.replace(grant.token, revision: grant.revision)
+            numesModels = grant.token == nil ? [:] : grant.models ?? [:]
+            numesExpiry?.cancel()
+            numesExpiry = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(45))
+                guard !Task.isCancelled else { return }
+                await self?.invalidateRouter(expiredOnly: true)
+            }
+            if changed { await cancelRouterWorkers() }
+            return
         }
         let changed = try await routerAccess.replace(grant.token, revision: grant.revision)
         routerExpiry?.cancel()
@@ -392,6 +407,7 @@ public actor LocalAgentHostEngine {
     }
 
     private func invalidateRouter(expiredOnly: Bool = false) async {
+        if await numesAccess.invalidate(expiredOnly: expiredOnly) { numesModels = [:]; await cancelRouterWorkers() }
         if await routerAccess.invalidate(expiredOnly: expiredOnly) { await cancelRouterWorkers() }
     }
 
@@ -1122,8 +1138,8 @@ public actor LocalAgentHostEngine {
                   (try? db.getJob(job.id))?.status == "queued" else { return }
             // Release the capacity permit without claiming the durable job. The next
             // pump retries after the unlocked app has verified account access.
-            if let config = try? db.providerConfig(), config.mode == .byoOpenRouter,
-               await routerAccess.current() == nil,
+            if let config = try? db.providerConfig(), config.mode.usesRouter,
+               await (config.mode == .byoNumes ? numesAccess : routerAccess).current() == nil,
                !(secretStore is InMemorySecretStore && config.openRouterBaseURL.hasPrefix("http://127.0.0.1:") &&
                  secretStore.hasSecret(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount)) {
                 return
@@ -1167,7 +1183,7 @@ public actor LocalAgentHostEngine {
             var errorCode: String?
 
             switch provider.mode {
-            case .byoOpenRouter, .managedTinfoil:
+            case .byoOpenRouter, .byoNumes, .managedTinfoil:
                 // Offline SDK fixtures use ephemeral identities and a loopback relay.
                 let fixture = secretStore is InMemorySecretStore &&
                     URL(string: provider.tinfoilRelayOrigin ?? "")?.host == "127.0.0.1"
@@ -2121,7 +2137,7 @@ extension LocalAgentHostEngine {
                    let stepDataClient, let occurrence, let stepKey {
                     // The general SDK runner needs network and writable provider state.
                     // Never fall back to it for a repair. Only dedicated Pi saves and test fixtures qualify.
-                    guard cliStepRunner != nil || (piSave && original.mode == .byoOpenRouter && savedRecord?.ref != nil) else {
+                    guard cliStepRunner != nil || (piSave && original.mode.usesRouter && savedRecord?.ref != nil) else {
                         throw RoutineStepFailure(step: stepKey, code: "repair_unavailable",
                             message: "Validation failed. An isolated repair runner is unavailable.",
                             fatalAuthority: false, partial: parsed1.result, partialData: savedRecord?.data,
@@ -2287,7 +2303,7 @@ public struct ManagementCommand: Codable, Sendable {
 extension LocalAgentHostEngine {
     func management(_ command: ManagementCommand, device: String) async throws -> NostrEvent {
         var effect: ManagementProfile.Action?
-        let routerReady = await routerAccess.current() != nil
+        let routerReady = await ((try? db.providerConfig())?.mode == .byoNumes ? numesAccess : routerAccess).current() != nil
         let response = try managementTransaction(command, device: device, routerReady: routerReady, effect: &effect)
         switch effect {
         case .stop: try await stop()
@@ -2392,6 +2408,9 @@ extension LocalAgentHostEngine {
             }
             value.executablePath = state.provider.cliExecutablePath
             value.callLimit = state.provider.managedCallLimit
+            if state.provider.mode == .byoNumes && routerReady {
+                value.models = numesModels.keys.sorted()
+            }
             value.routerAvailable = routerReady
             value.claudeAvailable = state.claudeTokenStored == true
             value.piAvailable = state.piRuntimeAvailable
@@ -2486,7 +2505,7 @@ extension LocalAgentHostEngine {
                   before.piAvailable else { return false }
             try db.setProviderConfig(provider.switching(to: mode))
         case .routerModel:
-            guard provider.mode == .byoOpenRouter, MachineModels.valid(argument), argument.contains("/"),
+            guard provider.mode.usesRouter, MachineModels.valid(argument), argument.contains("/"),
                   let context = Int(edit.about), (8192...16777216).contains(context) else { return false }
             provider.modelId = argument
             provider.routerContext = context
@@ -2520,6 +2539,12 @@ extension LocalAgentHostEngine {
             provider.cliExecutablePath = nil
             try db.setProviderConfig(provider)
         case .model:
+            if provider.mode == .byoNumes, before.models.contains(argument), let context = numesModels[argument] {
+                provider.modelId = argument
+                provider.routerContext = context
+                try db.setProviderConfig(provider)
+                return true
+            }
             guard provider.mode == .managedTinfoil, provider.permitsSpending(at: Date()),
                   provider.managedWorkspace == binding.workspaceId,
                   before.models.contains(argument) else { return false }
