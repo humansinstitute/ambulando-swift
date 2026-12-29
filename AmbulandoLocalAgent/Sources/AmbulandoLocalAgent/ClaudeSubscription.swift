@@ -48,3 +48,23 @@ enum ClaudeSubscription {
         return text.replacingOccurrences(of: token, with: "[redacted]")
     }
 }
+
+extension ClaudeSubscription {
+    static func checkAccess(_ token: String) async throws {
+        var request = URLRequest(url: URL(string: "https://api.anthropic.com/v1/models?limit=1")!)
+        request.timeoutInterval = 10
+        request.setValue("Bearer " + (try validated(token)), forHTTPHeaderField: "Authorization")
+        request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let (data, response) = try await session.data(for: request, delegate: RelayNoRedirect())
+        struct Catalogue: Decodable {
+            struct Model: Decodable { let id: String }
+            let data: [Model]
+        }
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              try JSONDecoder().decode(Catalogue.self, from: data).data.first?.id.isEmpty == false
+        else { throw CancellationError() }
+    }
+}

@@ -22,7 +22,7 @@ final class MacRouterAccount {
                 let local = try slot.read()
                 try await send(local?.token ?? shared, revision: revision, models: local?.models ?? models)
             } catch {
-                try? await send(nil, revision: revision)
+                try await send(nil, revision: revision)
                 throw error
             }
         }
@@ -40,6 +40,17 @@ final class MacRouterAccount {
     private(set) var error: String?
     private(set) var saving = false
 
+    private func revoke(_ list: [Target], revision: UInt64) async -> Bool {
+        var confirmed = true
+        for target in list {
+            do { try await target.send(nil, revision: revision) }
+            catch { confirmed = false }
+        }
+        return confirmed
+    }
+
+    private let revokeWarning = "Helper revocation unconfirmed. Reconnect or wait 45 seconds for the previous lease to expire."
+
     func reset() {
         let old = targets
         let last = revision ?? 0
@@ -52,7 +63,10 @@ final class MacRouterAccount {
         error = nil
         saving = false
         targets = []
-        Task { for target in old { try? await target.send(nil, revision: last) } }
+        let stamp = generation
+        Task {
+            if !(await revoke(old, revision: last)), generation == stamp { error = revokeWarning }
+        }
     }
 
     func refresh(_ next: [Target], active: () -> Bool) async {
@@ -60,9 +74,8 @@ final class MacRouterAccount {
         let stamp = generation
         let previous = targets
         targets = next
-        for target in previous where !next.contains(where: { $0.agent == target.agent }) {
-            try? await target.send(nil, revision: revision ?? 0)
-        }
+        let removed = previous.filter { target in !next.contains(where: { $0.agent == target.agent }) }
+        let revoked = await revoke(removed, revision: revision ?? 0)
         do {
             let value = try await record.read()
             guard active(), stamp == generation else { return }
@@ -78,7 +91,7 @@ final class MacRouterAccount {
             }
             revision = value.revision
             mask = value.token.map { "•••• " + $0.suffix(4) }
-            error = nil
+            error = revoked ? nil : revokeWarning
             for target in next {
                 guard active(), stamp == generation else { return }
                 do { try await target.renew(value.token, revision: value.revision, models: numes ? advertised : nil) }
@@ -87,7 +100,7 @@ final class MacRouterAccount {
         } catch {
             guard active(), stamp == generation else { return }
             self.error = "Cannot verify provider access. Reconnect and unlock Ambulando."
-            for target in next { try? await target.send(nil, revision: revision ?? 0) }
+            if !(await revoke(next, revision: revision ?? 0)), stamp == generation { self.error = revokeWarning }
         }
     }
 
@@ -109,9 +122,9 @@ final class MacRouterAccount {
             guard active(), generation == stamp else { throw CancellationError() }
         } rollback: {
             if active(), generation == stamp {
-                try? await target.renew(shared.token, revision: revision, models: numes ? advertised : nil)
+                try await target.renew(shared.token, revision: revision, models: numes ? advertised : nil)
             } else {
-                try? await target.send(nil, revision: revision)
+                try await target.send(nil, revision: revision)
             }
         }
     }
@@ -139,7 +152,7 @@ final class MacRouterAccount {
         } catch {
             guard generation == stamp else { return false }
             self.error = "Couldn’t confirm this change. Check the synced key before trying again."
-            for target in targets { try? await target.send(nil, revision: expected) }
+            if !(await revoke(targets, revision: expected)), stamp == generation { self.error = revokeWarning }
             return false
         }
     }
@@ -362,7 +375,7 @@ struct AgentRouterOverride: View {
                         stored = true
                         notice = "Verified and accepted by the helper."
                         roster.requestRefresh()
-                    } catch { notice = "Could not verify or apply this key. Check that the provider is active on this Mac." }
+                    } catch let failure as RouterOverrideSlot.RecoveryError { notice = failure.localizedDescription } catch { notice = "Could not verify or apply this key. Check the home helper connection." }
                 }
             }.disabled(draft.isEmpty)
             if stored {
@@ -378,7 +391,7 @@ struct AgentRouterOverride: View {
                                     stored = false
                                     notice = "Override removed."
                                     roster.requestRefresh()
-                                } catch { notice = "Could not remove the override." }
+                                } catch let failure as RouterOverrideSlot.RecoveryError { notice = failure.localizedDescription } catch { notice = "Could not remove the override." }
                             }
                         }
                     } message: { Text("Without a shared key, this agent cannot use the provider.") }

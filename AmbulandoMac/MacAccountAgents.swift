@@ -368,12 +368,12 @@ final class MacAccountAgents {
         if linked != verified { linked = verified }
         if unbound != available { unbound = available }
 
-        let destinations = locals.filter { $0.0.providerMode == .byoOpenRouter }.map {
+        let destinations = locals.map {
             MacRouterAccount.Target(client: $0.1, owner: owner, origin: connection.origin, agent: $0.2)
         }
         await router.refresh(destinations, active: active)
         guard active() else { return }
-        let numesTargets = locals.filter { $0.0.providerMode == .byoNumes }.map {
+        let numesTargets = locals.map {
             MacRouterAccount.Target(client: $0.1, owner: owner, origin: connection.origin, agent: $0.2, numes: true)
         }
         await numes.refresh(numesTargets, active: active)
@@ -1155,7 +1155,7 @@ struct MacAccountControls: View {
             LabeledContent("Harness", value: runtime.cli)
             LabeledContent("Model", value: runtime.provider == ProviderMode.byoCLISDK.rawValue || runtime.model.isEmpty ? "default" : runtime.model)
             LabeledContent("Pi runtime", value: runtime.piAvailable ? "Available" : "Unavailable")
-            LabeledContent("Claude login", value: runtime.claudeAvailable ? "Verified" : "Unverified")
+            LabeledContent("Claude login", value: runtime.claudeAvailable ? "Stored" : "Missing")
             if let limit = runtime.callLimit {
                 providerControls(runtime, limit: limit)
                     .disabled(pending || submitting || entry.hosts.count != 1 || roster.account != scope)
@@ -1234,7 +1234,13 @@ struct MacAccountControls: View {
     @ViewBuilder private func providerControls(_ runtime: AmbulandoSyncCrypto.ManagementRuntime, limit: Int) -> some View {
         Text("Edit agent").font(.headline)
         accountKeys(runtime)
-        Text("Numes and OpenRouter switching is unavailable until the home helper can verify the destination key.").font(.caption)
+        Text("The home Mac checks the destination credential before switching.").font(.caption)
+        HStack {
+            action("Numes", .provider, argument: ProviderMode.byoNumes.rawValue)
+                .disabled(!runtime.piAvailable || runtime.provider == ProviderMode.byoNumes.rawValue)
+            action("OpenRouter", .provider, argument: ProviderMode.byoOpenRouter.rawValue)
+                .disabled(!runtime.piAvailable || runtime.provider == ProviderMode.byoOpenRouter.rawValue)
+        }
         HStack {
             action("Tinfoil", .provider, argument: ProviderMode.managedTinfoil.rawValue)
                 .disabled(!runtime.piAvailable || runtime.provider == ProviderMode.managedTinfoil.rawValue)

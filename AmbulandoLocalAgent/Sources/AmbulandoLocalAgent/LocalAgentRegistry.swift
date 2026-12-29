@@ -352,7 +352,8 @@ public actor LocalAgentRegistry {
             try persist()
         } catch {
             records.removeAll { $0.id == record.id }
-            try? await engine.destroyKeys()
+            do { try await engine.destroyKeys() }
+            catch { throw LocalAgentError.message("Agent setup failed and key cleanup could not finish. Check the agent vault.") }
             throw error
         }
         engines[record.id] = engine
@@ -366,17 +367,29 @@ public actor LocalAgentRegistry {
 
     /// Removes the agent: stops it and deletes its Keychain keys and registry entry. Its base folder and its state inside it are
     /// left on disk, so no human data is deleted; the original agent cannot be removed.
+    private var removing = Set<String>()
+
     public func remove(id: String) async throws {
         guard id != "primary" else { throw LocalAgentError.message("The original Mac agent cannot be removed; stop it instead.") }
         guard let engine = engines[id] else { return }
+        guard removing.insert(id).inserted else { throw LocalAgentError.message("Agent removal in progress.") }
+        defer { removing.remove(id) }
         // Release the agent's server-side subscriptions first so a removed agent stops receiving addressed notifications.
-        for binding in (try? engine.db.listBindings()) ?? [] { try? await engine.revokeWorkspaceEnrollment(bindingId: binding.id) }
+        for binding in try engine.db.listBindings() {
+            try await engine.revokeWorkspaceEnrollment(bindingId: binding.id, requireConfirmation: true)
+        }
         try await engine.stop()
         await engine.shutdown()
-        try? await engine.destroyKeys()
-        engines[id] = nil
+        let restore = try await engine.removeKeysForRegistry()
+        let previous = records
         records.removeAll { $0.id == id }
-        try persist()
+        do { try persist() }
+        catch {
+            records = previous
+            try restore()
+            throw LocalAgentError.message("Registry update failed. Keys restored. Retry deletion.")
+        }
+        engines[id] = nil
     }
 
     func remoteRecord(definitionId: String) -> LocalAgentRecord? {

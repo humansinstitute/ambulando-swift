@@ -172,26 +172,49 @@ public struct RouterOverrideSlot: Sendable {
 
     @MainActor public func commit(_ token: String?, models: [String: Int],
                                   acknowledge: () async throws -> Void,
-                                  rollback: () async -> Void) async throws {
+                                  rollback: () async throws -> Void) async throws {
         do {
             try await acknowledge()
             if let token { try save(token, models: models) }
             else { try clear() }
         } catch {
-            await rollback()
+            do { try await rollback() }
+            catch { throw RecoveryError.rollback }
             throw error
+        }
+    }
+
+    public enum RecoveryError: LocalizedError {
+        case rollback, cleanup, restore
+        public var errorDescription: String? {
+            switch self {
+            case .rollback: "Helper rollback failed. Reconnect and verify the effective key before running this agent."
+            case .cleanup: "Override cleanup failed. Unlock Keychain and retry deletion."
+            case .restore: "Could not restore all overrides. Unlock Keychain and re-enter the affected keys."
+            }
         }
     }
 
     @MainActor public static func deleteAgent(origin: String, owner: String, agent: String,
         store: any LocalAgentSecretStore = KeychainLocalAgentSecretStore(),
         remove: () async throws -> Void) async throws {
-        try await remove()
-        var failure: Error?
-        for numes in [false, true] {
-            do { try Self(origin: origin, owner: owner, agent: agent, numes: numes, store: store).clear() }
-            catch { failure = error }
+        let slots = [false, true].map { Self(origin: origin, owner: owner, agent: agent, numes: $0, store: store) }
+        let backup: [Value?]
+        do { backup = try slots.map { try $0.read() } }
+        catch { throw RecoveryError.cleanup }
+        do {
+            do { for slot in slots { try slot.clear() } }
+            catch { throw RecoveryError.cleanup }
+            try await remove()
+        } catch {
+            var failed = false
+            for (slot, value) in zip(slots, backup) {
+                guard let value else { continue }
+                do { try slot.save(value.token, models: value.models) }
+                catch { failed = true }
+            }
+            if failed { throw RecoveryError.restore }
+            throw error
         }
-        if let failure { throw failure }
     }
 }

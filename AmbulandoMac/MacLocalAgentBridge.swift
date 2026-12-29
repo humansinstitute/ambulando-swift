@@ -561,7 +561,11 @@ final class MacLocalAgentBridge {
             }
             if selectedAgentId == id { selectedAgentId = nil; state = nil }
         }
-        catch { lastError = Self.describe(error) }
+        catch {
+            await refresh()
+            lastError = (error as? RouterOverrideSlot.RecoveryError)?.localizedDescription ?? Self.describe(error)
+            return
+        }
         await refresh()
     }
 

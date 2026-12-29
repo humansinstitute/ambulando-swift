@@ -222,21 +222,39 @@ final class ManagementWireTests: XCTestCase {
         let blocked = try await submit(control(change, age: 90000))
         XCTAssertEqual(blocked.status, "rejected")
         XCTAssertEqual(blocked.runtime?.provider, ProviderMode.managedTinfoil.rawValue)
-        let configBeforeSwitch = try reopened.db.providerConfig()
-        try await reopened.setProviderConfig(configBeforeSwitch.switching(to: .byoOpenRouter))
-        let router = try await submit(read)
+        func durableControl(_ edit: ManagementProfile) throws -> ManagementCommand {
+            var value = edit
+            value.durable = true
+            return try control(value)
+        }
+        await reopened.setTestProbe { mode, token in
+            guard token == "fixture-" + mode.rawValue else { throw CancellationError() }
+        }
+        func lease(_ mode: ProviderMode, _ token: String) async throws {
+            try await reopened.grantRouter(.init(owner: owner, origin: target.origin, agent: agent,
+                revision: 1, token: token), numes: mode == .byoNumes)
+        }
+        try await lease(.byoNumes, "wrong")
+        let deniedKey = try await submit(durableControl(blocked.command(.provider, argument: ProviderMode.byoNumes.rawValue, subject: "", sequence: 17)))
+        XCTAssertEqual(deniedKey.status, "rejected")
+        try await lease(.byoNumes, "fixture-" + ProviderMode.byoNumes.rawValue)
+        let numes = try await submit(durableControl(deniedKey.command(.provider, argument: ProviderMode.byoNumes.rawValue, subject: "", sequence: 18)))
+        XCTAssertEqual(numes.runtime?.provider, ProviderMode.byoNumes.rawValue)
+        try await lease(.byoOpenRouter, "fixture-" + ProviderMode.byoOpenRouter.rawValue)
+        let router = try await submit(durableControl(numes.command(.provider, argument: ProviderMode.byoOpenRouter.rawValue, subject: "", sequence: 19)))
+        XCTAssertFalse(try router.content().contains("fixture-byo"))
         XCTAssertEqual(router.runtime?.provider, ProviderMode.byoOpenRouter.rawValue)
-        var selection = router.command(.routerModel, argument: "example/test", subject: "32768", sequence: 17)
+        var selection = router.command(.routerModel, argument: "example/test", subject: "32768", sequence: 20)
         selection.durable = true
         let delayed = try control(selection, age: 90000)
         let updated = try await submit(delayed)
         XCTAssertEqual(updated.status, "applied")
         XCTAssertEqual(updated.runtime?.model, "example/test")
-        var staleProvider = router.command(.provider, argument: ProviderMode.managedTinfoil.rawValue, subject: "", sequence: 18)
+        var staleProvider = router.command(.provider, argument: ProviderMode.managedTinfoil.rawValue, subject: "", sequence: 21)
         staleProvider.durable = true
         let staleReceipt = try await submit(control(staleProvider))
         XCTAssertEqual(staleReceipt.status, "conflict")
-        var path = updated.command(.cliPath, argument: "/usr/bin/true", subject: "codex", sequence: 19)
+        var path = updated.command(.cliPath, argument: "/usr/bin/true", subject: "codex", sequence: 22)
         path.durable = true
         let badPath = try await submit(control(path))
         XCTAssertEqual(badPath.status, "rejected")
@@ -252,10 +270,17 @@ final class ManagementWireTests: XCTestCase {
         XCTAssertEqual(state.health.agentNpub, engine.identity.npub)
 
         // Switching to Claude keeps the router preference for later, but Claude chooses its own model.
-        var cli = state.provider.switching(to: .byoCLISDK)
-        cli.cliKind = .claudeCode
-        try await reopened.setProviderConfig(cli)
-        let claude = try await submit(read)
+        let executable = root.appendingPathComponent("claude")
+        try FileManager.default.createSymbolicLink(atPath: executable.path, withDestinationPath: "/usr/bin/true")
+        try await reopened.updateClaudeToken("wrong")
+        let currentCLI = try await submit(read)
+        let ready = try await submit(durableControl(currentCLI.command(.ask, argument: "", subject: "", sequence: 23)))
+        XCTAssertEqual(ready.runtime?.automatic, false)
+        let rejectedCLI = try await submit(durableControl(ready.command(.cliPath, argument: executable.path, subject: BYOCLIKind.claudeCode.rawValue, sequence: 24)))
+        XCTAssertEqual(rejectedCLI.status, "rejected")
+        try await reopened.updateClaudeToken("fixture-" + ProviderMode.byoCLISDK.rawValue)
+        let claude = try await submit(durableControl(rejectedCLI.command(.cliPath, argument: executable.path, subject: BYOCLIKind.claudeCode.rawValue, sequence: 25)))
+        XCTAssertFalse(try claude.content().contains("fixture-byo"))
         XCTAssertEqual(claude.runtime?.provider, ProviderMode.byoCLISDK.rawValue)
         XCTAssertEqual(claude.runtime?.model, "")
     }
