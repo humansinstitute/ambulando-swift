@@ -414,18 +414,49 @@
 		};
 		E10000000000000000000BE1 /* Board editor */ = {
 			isa = PBXShellScriptBuildPhase;
-			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = (
 			);
 			inputFileListPaths = (
 			);
 			inputPaths = (
+				"$(SRCROOT)/scripts/build-board-editor.sh",
+				"$(SRCROOT)/scripts/board-editor-xcode.sh",
+				"$(SRCROOT)/BoardEditor/package.json",
+				"$(SRCROOT)/BoardEditor/bun.lock",
+				"$(SRCROOT)/BoardEditor/vite.config.mjs",
+				"$(SRCROOT)/BoardEditor/web",
+				"$(SRCROOT)/BoardEditor/web/document-comment-overlay.js",
+				"$(SRCROOT)/BoardEditor/web/document-mentions.js",
+				"$(SRCROOT)/BoardEditor/web/document-preserve.js",
+				"$(SRCROOT)/BoardEditor/web/document-selection.js",
+				"$(SRCROOT)/BoardEditor/web/document-wiki.js",
+				"$(SRCROOT)/BoardEditor/web/document.css",
+				"$(SRCROOT)/BoardEditor/web/document.html",
+				"$(SRCROOT)/BoardEditor/web/document.js",
+				"$(SRCROOT)/BoardEditor/web/index.html",
+				"$(SRCROOT)/BoardEditor/web/main.js",
+				"$(SRCROOT)/BoardEditor/web/sol/PROVENANCE.md",
+				"$(SRCROOT)/BoardEditor/web/sol/board-comments.js",
+				"$(SRCROOT)/BoardEditor/web/sol/board-editor/comments.css",
+				"$(SRCROOT)/BoardEditor/web/sol/board-editor/comments.js",
+				"$(SRCROOT)/BoardEditor/web/sol/board-editor/editor.js",
+				"$(SRCROOT)/BoardEditor/web/sol/board-editor/person-labels.js",
+				"$(SRCROOT)/BoardEditor/web/sol/board-scene.js",
+				"$(SRCROOT)/BoardEditor/web/sol/docs/editor/comment-selection-anchor.js",
+				"$(SRCROOT)/BoardEditor/web/sol/docs/editor/markdown-to-prosemirror.js",
+				"$(SRCROOT)/BoardEditor/web/sol/docs/editor/prosemirror-constants.js",
+				"$(SRCROOT)/BoardEditor/web/sol/docs/editor/prosemirror-flightdeck-schema.js",
+				"$(SRCROOT)/BoardEditor/web/sol/docs/editor/prosemirror-to-flightdeck.js",
+				"$(SRCROOT)/BoardEditor/web/sol/docs/editor/wiki-extension.js",
+				"$(SRCROOT)/BoardEditor/web/sol/docs/wiki-links.js",
+				"$(SRCROOT)/BoardEditor/web/sol/utils/state-helpers.js",
 			);
 			name = "Board editor";
 			outputFileListPaths = (
 			);
 			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/BoardEditor.bundle",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/zsh;
@@ -434,18 +465,49 @@
 		};
 		E10000000000000000000BE2 /* Board editor */ = {
 			isa = PBXShellScriptBuildPhase;
-			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = (
 			);
 			inputFileListPaths = (
 			);
 			inputPaths = (
+				"$(SRCROOT)/scripts/build-board-editor.sh",
+				"$(SRCROOT)/scripts/board-editor-xcode.sh",
+				"$(SRCROOT)/BoardEditor/package.json",
+				"$(SRCROOT)/BoardEditor/bun.lock",
+				"$(SRCROOT)/BoardEditor/vite.config.mjs",
+				"$(SRCROOT)/BoardEditor/web",
+				"$(SRCROOT)/BoardEditor/web/document-comment-overlay.js",
+				"$(SRCROOT)/BoardEditor/web/document-mentions.js",
+				"$(SRCROOT)/BoardEditor/web/document-preserve.js",
+				"$(SRCROOT)/BoardEditor/web/document-selection.js",
+				"$(SRCROOT)/BoardEditor/web/document-wiki.js",
+				"$(SRCROOT)/BoardEditor/web/document.css",
+				"$(SRCROOT)/BoardEditor/web/document.html",
+				"$(SRCROOT)/BoardEditor/web/document.js",
+				"$(SRCROOT)/BoardEditor/web/index.html",
+				"$(SRCROOT)/BoardEditor/web/main.js",
+				"$(SRCROOT)/BoardEditor/web/sol/PROVENANCE.md",
+				"$(SRCROOT)/BoardEditor/web/sol/board-comments.js",
+				"$(SRCROOT)/BoardEditor/web/sol/board-editor/comments.css",
+				"$(SRCROOT)/BoardEditor/web/sol/board-editor/comments.js",
+				"$(SRCROOT)/BoardEditor/web/sol/board-editor/editor.js",
+				"$(SRCROOT)/BoardEditor/web/sol/board-editor/person-labels.js",
+				"$(SRCROOT)/BoardEditor/web/sol/board-scene.js",
+				"$(SRCROOT)/BoardEditor/web/sol/docs/editor/comment-selection-anchor.js",
+				"$(SRCROOT)/BoardEditor/web/sol/docs/editor/markdown-to-prosemirror.js",
+				"$(SRCROOT)/BoardEditor/web/sol/docs/editor/prosemirror-constants.js",
+				"$(SRCROOT)/BoardEditor/web/sol/docs/editor/prosemirror-flightdeck-schema.js",
+				"$(SRCROOT)/BoardEditor/web/sol/docs/editor/prosemirror-to-flightdeck.js",
+				"$(SRCROOT)/BoardEditor/web/sol/docs/editor/wiki-extension.js",
+				"$(SRCROOT)/BoardEditor/web/sol/docs/wiki-links.js",
+				"$(SRCROOT)/BoardEditor/web/sol/utils/state-helpers.js",
 			);
 			name = "Board editor";
 			outputFileListPaths = (
 			);
 			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/BoardEditor.bundle",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/zsh;

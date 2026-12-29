@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build and launch the isolated sample app; fail if its readiness marker is absent."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import plistlib
@@ -15,6 +16,9 @@ parser.add_argument('platform', choices=['mac', 'iphone'])
 parser.add_argument('--reset', action='store_true', help='Reset only this test app’s sample data and preferences')
 parser.add_argument('--timeout', type=float, default=45)
 parser.add_argument('--missing-fixture', action='store_true', help='Exercise fail-closed startup (must time out)')
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument('--build-only', action='store_true', help='Build and verify without launching')
+mode.add_argument('--reuse', action='store_true', help='Launch a matching verified build without Xcode')
 args = parser.parse_args()
 os.chdir(ROOT)
 evidence = ROOT / 'tmp/docs/handoffs/test-apps'
@@ -30,14 +34,46 @@ mac = args.platform == 'mac'
 scheme = 'AmbulandoMacTest' if mac else 'AmbulandoTest'
 bundle = 'studio.otherstuff.ambulando.' + ('mac.test' if mac else 'native.test')
 derived = ROOT / ('build/test-' + ('mac' if mac else 'ios'))
-with (evidence / (args.platform + '-build.log')).open('w') as log:
-    run('xcodebuild', '-project', 'Ambulando.xcodeproj', '-scheme', scheme,
-        '-destination', 'platform=macOS' if mac else 'generic/platform=iOS Simulator',
-        '-derivedDataPath', str(derived), '-skipPackagePluginValidation', 'ARCHS=' + platform.machine(), 'build', stdout=log, stderr=subprocess.STDOUT)
+receipt = derived / 'test-app.receipt'
+
+
+def fingerprint():
+    digest = hashlib.sha256()
+    digest.update(f'{ROOT}:{scheme}:{platform.machine()}'.encode())
+    files = subprocess.check_output(['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard'])
+    for name in sorted(files.split(b'\0')):
+        if name and Path(os.fsdecode(name)).is_file():
+            digest.update(name + b'\0')
+            digest.update(hashlib.sha256(Path(os.fsdecode(name)).read_bytes()).digest())
+    return digest.hexdigest()
+
+
+inputs = fingerprint()
+if not args.reuse:
+    receipt.unlink(missing_ok=True)
+    with (evidence / (args.platform + '-build.log')).open('w') as log:
+        run('xcodebuild', '-project', 'Ambulando.xcodeproj', '-scheme', scheme,
+            '-destination', 'platform=macOS' if mac else 'generic/platform=iOS Simulator',
+            '-derivedDataPath', str(derived), '-skipPackagePluginValidation', 'ARCHS=' + platform.machine(), 'build', stdout=log, stderr=subprocess.STDOUT)
+    if inputs != fingerprint():
+        sys.exit('Inputs changed during compilation. Rebuild before launching.')
 app = derived / 'Build/Products' / ('Test' if mac else 'Test-iphonesimulator') / 'Ambulando Test.app'
+if not app.is_dir():
+    sys.exit('Missing test app. Run --build-only first.')
 info = plistlib.loads((app / ('Contents/Info.plist' if mac else 'Info.plist')).read_bytes())
 if info['CFBundleIdentifier'] != bundle:
     sys.exit('Refusing to launch an app with an unexpected bundle identifier')
+run('codesign', '--verify', '--deep', '--strict', str(app))
+signature = subprocess.check_output(['codesign', '-dvvv', str(app)], stderr=subprocess.STDOUT)
+identity = inputs + ':' + hashlib.sha256(signature).hexdigest()
+if args.reuse:
+    if not receipt.exists() or receipt.read_text() != identity:
+        sys.exit('Test app or sources changed. Run --build-only first.')
+else:
+    receipt.write_text(identity)
+if args.build_only:
+    print(f'Build {info["CFBundleVersion"]}: {app}')
+    sys.exit(0)
 flags = ['-AmbulandoFixtureReset'] if args.reset else []
 if args.missing_fixture:
     flags += ['-AmbulandoTestMissingFixture']
