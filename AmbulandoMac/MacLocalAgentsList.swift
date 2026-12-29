@@ -403,7 +403,7 @@ struct MacCreateAgentSheet: View {
                 LabeledContent("Base folder", value: folder)
                 LabeledContent("Model access", value: numes ? "Numes · " + numesModel : (cli?.title ?? "Managed"))
                 if cli == .claudeCode {
-                    LabeledContent("Subscription token", value: subscription == nil ? "None entered" : "Save for this agent")
+                    LabeledContent("Subscription token", value: subscription == nil ? "Use saved token" : "Save on this Mac")
                 }
                 if let cli { Text(cli.accessNotice) }
                 LabeledContent("Paid by", value: "Owner (you)")
@@ -445,7 +445,7 @@ struct MacCreateAgentSheet: View {
                     }
                     if cli == .claudeCode {
                         ClaudeSubscriptionField(draft: $claudeToken)
-                        Text("Leave blank to keep using your existing Claude sign-in.").font(.caption)
+                        Text("Leave blank to reuse your account’s token on this Mac after linking. Entering a token replaces it for all your linked agents.").font(.caption)
                     }
                     if cli != nil { Text("You can choose a custom executable in Model access after creation.").font(.amb(.caption)) }
                     Text("Base folder").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)

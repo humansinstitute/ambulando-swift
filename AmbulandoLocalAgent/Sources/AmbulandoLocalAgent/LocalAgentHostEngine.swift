@@ -21,6 +21,7 @@ public actor LocalAgentHostEngine {
     /// every other agent has its own identity and provider-key accounts.
     public nonisolated let agentKey: String
     private let claudeAccount: String
+    let savedClaudeToken: @Sendable () throws -> String?
     private let numesAccess = RouterAccess()
     private var numesExpiry: Task<Void, Never>?
     private var numesModels = [String: Int]()
@@ -107,15 +108,24 @@ public actor LocalAgentHostEngine {
         self.capacity = capacity
         let access = routerAccess, numes = numesAccess
         let account = providerAccount
+        let subscription: @Sendable () throws -> String? = {
+            // Script fixtures exercise stream parsing without a real provider or vault.
+            if (resolvedSecretStore as? InMemorySecretStore)?.usesFakeCLI == true { return nil }
+            let shared = try Self.sharedClaudeAccount(db: localDB, store: resolvedSecretStore, agent: localIdentity.publicKeyHex)
+            let service = KeychainLocalAgentSecretStore.providerService
+            guard let bytes = try resolvedSecretStore.read(service: service, account: shared ?? claudeAccount),
+                  bytes != Self.clearedToken else {
+                throw LocalAgentError.message("Save a Claude setup-token in Model access on this Mac.")
+            }
+            return try ClaudeSubscription.validated(String(decoding: bytes, as: UTF8.self))
+        }
+        self.savedClaudeToken = subscription
         self.makeWorkers = {
             let pi = resolvedPaths.map {
                 PiDurableRunner(paths: $0, secretStore: resolvedSecretStore, identity: localIdentity,
                                 db: localDB, providerAccount: account, routerKey: { mode in await (mode == .byoNumes ? numes : access).current() }, urlSession: urlSession)
             }
-            let cli = CLISDKAdapter(db: localDB, hostPrivateRoot: protectedRoot ?? privateRoot) {
-                try resolvedSecretStore.read(service: KeychainLocalAgentSecretStore.providerService, account: claudeAccount)
-                    .map { String(decoding: $0, as: UTF8.self) }
-            }
+            let cli = CLISDKAdapter(db: localDB, hostPrivateRoot: protectedRoot ?? privateRoot, savedToken: subscription)
             return Workers(pi: pi, cli: cli)
         }
         capacity.register(localDB)
@@ -124,10 +134,7 @@ public actor LocalAgentHostEngine {
         } else {
             self.piRunner = nil
         }
-        self.cliAdapter = CLISDKAdapter(db: localDB, hostPrivateRoot: protectedRoot ?? privateRoot) {
-            try resolvedSecretStore.read(service: KeychainLocalAgentSecretStore.providerService, account: claudeAccount)
-                .map { String(decoding: $0, as: UTF8.self) }
-        }
+        self.cliAdapter = CLISDKAdapter(db: localDB, hostPrivateRoot: protectedRoot ?? privateRoot, savedToken: subscription)
         let client = NStackAgentClient(identity: localIdentity, urlSession: urlSession, database: localDB)
         self.nstackClient = client
         self.activity = AgentActivityPublisher(db: localDB, client: client, agentNpub: localIdentity.npub, heartbeatInterval: activityHeartbeatInterval)
@@ -366,14 +373,65 @@ public actor LocalAgentHostEngine {
         db.log("info", category: "provider", "Provider mode set to \(config.mode.rawValue) (\(config.modelId)).")
     }
 
-    func updateClaudeToken(_ token: String?) throws {
+    // A cleared slot prevents an older agent from restoring a revoked token on restart.
+    private static let clearedToken = Data([0])
+
+    private static func sharedClaudeAccount(db: LocalAgentDatabase, store: LocalAgentSecretStore, agent: String) throws -> String? {
+        guard let data = try db.loadJSON(Data.self, key: receiptKey) else { return nil }
+        guard let key = try store.read(service: receiptService, account: agent) else {
+            throw LocalAgentError.message("Agent settings key unavailable")
+        }
+        let clear = try AES.GCM.open(AES.GCM.SealedBox(combined: data), using: SymmetricKey(data: key),
+                                     authenticating: Data(agent.utf8))
+        let receipt = try JSONDecoder().decode(HostReceipt.self, from: clear)
+        guard receipt.agent == agent, let owner = NostrKeys.npub(publicKeyHex: receipt.owner),
+              try db.listBindings().allSatisfy({ $0.trustedAuthors.first == owner && $0.agentNpub == NostrKeys.npub(publicKeyHex: agent) }) else {
+            throw LocalAgentError.message("Different account")
+        }
+        return "claude-owner-" + receipt.owner
+    }
+
+    private func sharedClaudeAccount() throws -> String? {
+        try Self.sharedClaudeAccount(db: db, store: secretStore, agent: identity.publicKeyHex)
+    }
+
+    func migrateClaudeToken() throws {
         let service = KeychainLocalAgentSecretStore.providerService
-        guard let token else {
-            try secretStore.delete(service: service, account: claudeAccount)
+        guard secretStore.hasSecret(service: service, account: claudeAccount),
+              let shared = try sharedClaudeAccount(),
+              let bytes = try secretStore.read(service: service, account: claudeAccount) else { return }
+        if try db.getSetting("claude-replace-on-link") == "1" {
+            try secretStore.upsert(service: service, account: shared, data: bytes)
+            try db.setSetting("claude-replace-on-link", value: "0")
+        } else if !secretStore.hasSecret(service: service, account: shared) {
+            try secretStore.insert(service: service, account: shared, data: bytes)
+        } else {
+            // Keep conflicting legacy credentials private and dormant. Never undo a clear.
             return
         }
-        let trimmed = try ClaudeSubscription.validated(token)
-        try secretStore.upsert(service: service, account: claudeAccount, data: Data(trimmed.utf8))
+        try secretStore.delete(service: service, account: claudeAccount)
+    }
+
+    func updateClaudeToken(_ token: String?) throws {
+        let service = KeychainLocalAgentSecretStore.providerService
+        let shared = try sharedClaudeAccount()
+        if let token {
+            let trimmed = try ClaudeSubscription.validated(token)
+            try secretStore.upsert(service: service, account: shared ?? claudeAccount, data: Data(trimmed.utf8))
+        } else if let shared {
+            try secretStore.upsert(service: service, account: shared, data: Self.clearedToken)
+        } else {
+            try secretStore.delete(service: service, account: claudeAccount)
+        }
+    }
+
+    private func hasClaudeToken() -> Bool {
+        do {
+            let service = KeychainLocalAgentSecretStore.providerService
+            guard let shared = try sharedClaudeAccount() else { return secretStore.hasSecret(service: service, account: claudeAccount) }
+            guard let data = try secretStore.read(service: service, account: shared) else { return false }
+            return data != Self.clearedToken
+        } catch { return false }
     }
 
     func grantRouter(_ grant: RouterGrant, numes: Bool = false) async throws {
@@ -435,7 +493,7 @@ public actor LocalAgentHostEngine {
 
     /// Deletes this agent's signing key and provider key from the Keychain (agent removal). Never touches files in its folder.
     public func destroyKeys() throws {
-        try updateClaudeToken(nil)
+        try secretStore.delete(service: KeychainLocalAgentSecretStore.providerService, account: claudeAccount)
         try secretStore.delete(service: RemoteLaunch.service, account: "remote-launch-" + identity.publicKeyHex)
         try secretStore.delete(service: Self.receiptService, account: identity.publicKeyHex)
         try secretStore.delete(service: KeychainLocalAgentSecretStore.identityService, account: identityAccount)
@@ -1428,7 +1486,7 @@ public actor LocalAgentHostEngine {
             folders: try db.folderGrants(),
             internet: try db.internetGrant(),
             provider: provider,
-            claudeTokenStored: secretStore.hasSecret(service: KeychainLocalAgentSecretStore.providerService, account: claudeAccount),
+            claudeTokenStored: hasClaudeToken(),
             openRouterKeyStored: secretStore.hasSecret(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount),
             bindings: try db.listBindings().map(editableBinding),
             recentJobs: try db.jobSnapshot(),
@@ -1622,7 +1680,7 @@ extension LocalAgentHostEngine {
               let npub = NostrKeys.npub(publicKeyHex: command.owner), npub != identity.npub else {
             throw LocalAgentError.message("Agent unavailable")
         }
-        return try db.transaction {
+        let settings: AgentSettings? = try db.transaction {
             let bindings = try db.listBindings()
             guard bindings.allSatisfy({ $0.trustedAuthors.first == npub && $0.agentNpub == identity.npub }),
                   bindings.isEmpty || bindings.contains(where: { $0.origin == command.origin }) else {
@@ -1702,6 +1760,8 @@ extension LocalAgentHostEngine {
             result.migrated = receipt.migrated
             return result
         }
+        if command.link { try migrateClaudeToken() }
+        return settings
     }
 }
 

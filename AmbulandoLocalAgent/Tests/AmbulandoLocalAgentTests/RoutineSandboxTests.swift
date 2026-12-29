@@ -126,7 +126,7 @@ final class RoutineSandboxTests: XCTestCase {
     }
 
     private func enabledEngine(_ ws: Workspace) throws -> (LocalAgentHostEngine, WorkspaceEnrollmentBinding) {
-        let engine = try LocalAgentHostEngine(privateRoot: ws.host, secretStore: InMemorySecretStore())
+        let engine = try LocalAgentHostEngine(privateRoot: ws.host, secretStore: InMemorySecretStore(usesFakeCLI: true))
         try engine.db.setDesiredState(.enabled)
         let binding = WorkspaceEnrollmentBinding(origin: Self.origin, workspaceId: UUID().uuidString.lowercased(),
                                                  appNpub: try randomNpub(), agentNpub: engine.identity.npub,

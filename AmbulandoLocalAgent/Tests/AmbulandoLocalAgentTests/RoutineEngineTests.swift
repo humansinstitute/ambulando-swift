@@ -1515,7 +1515,7 @@ extension RoutineEngineTests {
     private func verifyDeliveryRecovery(fixture: String?) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = InMemorySecretStore()
+        let store = InMemorySecretStore(usesFakeCLI: true)
         let machine = try RoutineMachine(store: store)
         let engine = try LocalAgentHostEngine(privateRoot: root.appendingPathComponent("host"), secretStore: store)
         try engine.db.setDesiredState(.enabled)

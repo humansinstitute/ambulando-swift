@@ -84,8 +84,10 @@ public struct KeychainLocalAgentSecretStore: LocalAgentSecretStore {
 public final class InMemorySecretStore: LocalAgentSecretStore, @unchecked Sendable {
     private let lock = NSLock()
     private var storage: [String: Data] = [:]
+    let usesFakeCLI: Bool
 
-    public init() {}
+    public init() { usesFakeCLI = false }
+    init(usesFakeCLI: Bool) { self.usesFakeCLI = usesFakeCLI }
 
     private func key(_ service: String, _ account: String) -> String { "\(service)::\(account)" }
 

@@ -1251,7 +1251,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         let authorKey = try P256K.Schnorr.PrivateKey(dataRepresentation: authorScalar)
         let authorNpub = NostrKeys.npub(publicKeyHex: Data(authorKey.xonly.bytes).hexString)!
 
-        let secrets = InMemorySecretStore()
+        let secrets = InMemorySecretStore(usesFakeCLI: true)
         let engine = try LocalAgentHostEngine(privateRoot: root.appendingPathComponent("host"), secretStore: secrets)
         let agentNpub = engine.identity.npub
 
@@ -1689,7 +1689,7 @@ final class LocalAgentActivityTests: XCTestCase {
         let authorScalar = Data(authorBytes)
         let authorKey = try P256K.Schnorr.PrivateKey(dataRepresentation: authorScalar)
         let authorNpub = NostrKeys.npub(publicKeyHex: Data(authorKey.xonly.bytes).hexString)!
-        let engine = try LocalAgentHostEngine(privateRoot: root.appendingPathComponent("host"), secretStore: InMemorySecretStore(), activityHeartbeatInterval: .milliseconds(100))
+        let engine = try LocalAgentHostEngine(privateRoot: root.appendingPathComponent("host"), secretStore: InMemorySecretStore(usesFakeCLI: true), activityHeartbeatInterval: .milliseconds(100))
         let agentNpub = engine.identity.npub
         let notifications = channelFields.indices.map { $0 == 0 ? chatNotif : UUID().uuidString.lowercased() }
         let contexts = try channelFields.enumerated().map { index, fields in

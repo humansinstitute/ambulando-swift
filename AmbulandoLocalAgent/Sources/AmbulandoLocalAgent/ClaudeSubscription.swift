@@ -26,14 +26,6 @@ enum ClaudeSubscription {
         return trimmed
     }
 
-    static func token(saved: String?, managed: @autoclosure () -> String?) -> String? {
-        func clean(_ value: String?) -> String? {
-            guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
-            return value
-        }
-        return clean(saved) ?? clean(managed())
-    }
-
     static func official(_ url: URL) -> Bool {
         var code: SecStaticCode?
         var requirement: SecRequirement?

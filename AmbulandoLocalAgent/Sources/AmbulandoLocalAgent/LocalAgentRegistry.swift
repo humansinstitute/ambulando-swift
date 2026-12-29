@@ -182,6 +182,8 @@ public actor LocalAgentRegistry {
                     try engine.db.setProviderConfig(config)
                 }
             }
+            do { try await engine.migrateClaudeToken() }
+            catch { engine.db.log("warn", category: "provider", "Could not migrate the Claude token. Check Model access.") }
             await engine.useHome(home, claim: record.remote?.claim)
             engines[record.id] = engine
             await engine.boot(installSystemObservers: installSystemObservers, sweepOrphans: false)
@@ -342,6 +344,7 @@ public actor LocalAgentRegistry {
                 var config = ProviderConfiguration.managedDefault.switching(to: .byoCLISDK)
                 config.cliKind = .claudeCode
                 try engine.db.setProviderConfig(config)
+                try engine.db.setSetting("claude-replace-on-link", value: "1")
                 try secretStore.insert(service: KeychainLocalAgentSecretStore.providerService,
                                        account: ClaudeSubscription.account(record.id), data: Data(token.utf8))
             }

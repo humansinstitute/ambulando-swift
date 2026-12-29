@@ -2,6 +2,43 @@ import XCTest
 @testable import AmbulandoLocalAgent
 
 final class LocalAgentRegistryTests: XCTestCase {
+    func testSharedClaudeTokenByLinkedOwner() async throws {
+        let root = try tempDir("linked")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let secrets = InMemorySecretStore()
+        func linked(_ id: String, _ owner: String) async throws -> LocalAgentHostEngine {
+            let engine = try LocalAgentHostEngine(privateRoot: root.appendingPathComponent(id), secretStore: secrets, agentKey: id)
+            _ = try await engine.accountSettings(SettingsCommand(owner: owner, origin: "https://a.test", agent: engine.identity.publicKeyHex, link: true, edit: nil))
+            return engine
+        }
+        let owner = String(repeating: "1", count: 64)
+        let a = try await linked("a", owner)
+        let b = try await linked("b", owner)
+        let c = try await linked("c", String(repeating: "2", count: 64))
+        let readA = await a.savedClaudeToken, readB = await b.savedClaudeToken, readC = await c.savedClaudeToken
+        XCTAssertThrowsError(try readA())
+        let service = KeychainLocalAgentSecretStore.providerService
+        try secrets.insert(service: service, account: ClaudeSubscription.account("a"), data: Data("synthetic-old".utf8))
+        try await a.migrateClaudeToken()
+        XCTAssertEqual(try readB(), "synthetic-old")
+        XCTAssertThrowsError(try readC())
+        try await a.updateClaudeToken("synthetic-token")
+        XCTAssertEqual(try readB(), "synthetic-token")
+        let same = try await b.stateSnapshot(), other = try await c.stateSnapshot()
+        XCTAssertEqual(same.claudeTokenStored, true)
+        XCTAssertEqual(other.claudeTokenStored, false)
+        try await a.destroyKeys()
+        let preserved = try await b.stateSnapshot()
+        XCTAssertEqual(preserved.claudeTokenStored, true)
+        try await b.updateClaudeToken(nil)
+        try secrets.insert(service: service, account: ClaudeSubscription.account("b"), data: Data("synthetic-stale".utf8))
+        try await b.migrateClaudeToken()
+        XCTAssertThrowsError(try readB())
+        XCTAssertEqual(try secrets.read(service: service, account: ClaudeSubscription.account("b")), Data("synthetic-stale".utf8))
+        let cleared = try await b.stateSnapshot()
+        XCTAssertEqual(cleared.claudeTokenStored, false)
+    }
+
     private func tempDir(_ name: String) throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("amb-registry-\(name)-\(UUID().uuidString.prefix(6))", isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -239,7 +276,7 @@ extension LocalAgentRegistryTests {
         let custom = try AgentHome(root.appendingPathComponent("Custom Folder").path)
         try installHomeFixture(custom)
         let registry = try LocalAgentRegistry(hostRoot: root.appendingPathComponent("host"),
-            baseParent: root.appendingPathComponent("homes"), secretStore: InMemorySecretStore())
+            baseParent: root.appendingPathComponent("homes"), secretStore: InMemorySecretStore(usesFakeCLI: true))
         try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
         let row = try await registry.create(name: "Custom", baseFolder: custom.path)
         XCTAssertEqual(row.baseFolder, custom.path)

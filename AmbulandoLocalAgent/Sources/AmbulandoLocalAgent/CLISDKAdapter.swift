@@ -151,9 +151,11 @@ public actor CLISDKAdapter {
         var isolated: URL?
         defer { if let isolated { try? FileManager.default.removeItem(at: isolated) } }
         var subscription: String?
-        if kind == .claudeCode, let path = login?.trustedTarget(executable),
-           ClaudeSubscription.official(URL(fileURLWithPath: path)),
-           let token = ClaudeSubscription.token(saved: try savedToken(), managed: ProcessInfo.processInfo.environment[ClaudeSubscription.key]) {
+        if kind == .claudeCode, let token = try savedToken() {
+            guard let path = login?.trustedTarget(executable),
+                  ClaudeSubscription.official(URL(fileURLWithPath: path)) else {
+                throw LocalAgentError.message("A signed native Claude Code installation is required for subscription tokens.")
+            }
             // Verify a private snapshot again so an installer swapping the original cannot redirect the launch.
             let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -506,7 +508,7 @@ public actor CLISDKAdapter {
             let issue = timedOut ? "timed out" : failure ?? Self.failureCategory(proc.stderrDiagnostic) ?? "failed without a complete reply"
             if kind == .claudeCode {
                 let advice = subscription == nil ? " Check claude auth status with this installation."
-                    : " Check the saved Claude subscription token in Model access or the managed launch token."
+                    : " Check the saved Claude subscription token in Model access on this Mac."
                 let hint = claudeReason == .authentication ? advice : ""
                 return .init(status: "failed", text: "Claude Code \(issue).\(hint)", exitCode: timedOut ? 124 : code,
                              partial: claudeText.isEmpty ? nil : ClaudeSubscription.redact(claudeText, token: subscription))

@@ -517,7 +517,7 @@ struct ClaudeSubscriptionField: View {
             Link("How to generate a Claude token ↗", destination: URL(string: "https://code.claude.com/docs/en/authentication#generate-a-long-lived-token")!)
             SecureField("Claude subscription token", text: $draft)
                 .font(.body).textFieldStyle(.roundedBorder).accessibilityIdentifier("localAgent.claudeToken")
-            Text("Saved for this agent in the Keychain-protected vault on this Mac. Requires Anthropic’s signed native Claude CLI. Token sessions use built-in file tools only.")
+            Text("Stored in this Mac’s protected vault. Agents linked to the same account share one token. Unlinked agents keep a private token until linking. Requires Anthropic’s signed native Claude CLI. Token sessions use built-in file tools only.")
                 .foregroundStyle(.secondary)
         }
         .font(.caption)
@@ -531,7 +531,7 @@ private struct ClaudeSubscriptionSettings: View {
     @State private var draft = ""
 
     var body: some View {
-        LabeledContent("Subscription token", value: stored ? "Saved for this agent" : "None saved")
+        LabeledContent("Subscription token", value: stored ? "Saved on this Mac" : "None saved")
         ClaudeSubscriptionField(draft: $draft)
         Button(stored ? "Replace token" : "Save token") {
             let token = draft
@@ -544,7 +544,7 @@ private struct ClaudeSubscriptionSettings: View {
                 Task { await update(nil) }
             }
         }
-        Text("Claude uses the saved token first, then a managed launch token if available. Otherwise it uses its own sign-in.")
+        Text("Replacing or clearing a shared token affects all your linked Claude agents on this Mac.")
             .font(.caption)
     }
 }
@@ -906,7 +906,7 @@ struct MacTrustedAuthors: View {
 extension BYOCLIKind {
     var accessNotice: String {
         if self == .claudeCode {
-            return "Claude has network access. With ordinary CLI sign-in, recognized installs run your login shell startup files. In that mode Claude and its descendants can use Keychain services beyond sign-in under macOS permissions. Only /usr/bin/security in that process tree can read the encrypted login.keychain-db file. Direct Keychain file writes stay blocked. Unrecognized paths get no Keychain exception."
+            return "Claude has network access and requires a saved subscription token. It runs with an isolated configuration and built-in file tools."
         }
         return "Uses the CLI’s own sign-in and network access. The Mac helper blocks Keychain access."
     }

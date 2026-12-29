@@ -476,10 +476,6 @@ struct CLISDKAdapterTests {
 
     @Test func subscriptionIsolation() async throws {
         let saved = "synthetic-saved"
-        let managed = "synthetic-managed"
-        #expect(ClaudeSubscription.token(saved: "  " + saved, managed: managed) == saved)
-        #expect(ClaudeSubscription.token(saved: nil, managed: managed) == managed)
-        #expect(ClaudeSubscription.token(saved: nil, managed: " ") == nil)
         let env = ClaudeSubscription.environment(home: "/isolated", token: saved)
         #expect(env[ClaudeSubscription.key] == saved)
         #expect(env["ANTHROPIC_BASE_URL"] == "https://api.anthropic.com")
@@ -487,11 +483,9 @@ struct CLISDKAdapterTests {
         #expect(env["ANTHROPIC_API_KEY"] == nil && env["HTTPS_PROXY"] == nil)
         #expect(ClaudeSubscription.redact("a synthetic-saved synthetic-saved", token: saved) == "a [redacted] [redacted]")
         #expect(!ClaudeSubscription.official(URL(fileURLWithPath: "/bin/sh")))
-        let (result, _) = try await run(kind: .claudeCode, script: """
-        test -z "$CLAUDE_CODE_OAUTH_TOKEN" || exit 2
-        echo '{"type":"result","result":"isolated"}'
-        """, saved: saved)
-        #expect(result.text == "isolated")
+        await #expect(throws: LocalAgentError.self) {
+            _ = try await self.run(kind: .claudeCode, script: "exit 0", saved: saved)
+        }
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AMBULANDO_TEST_CLAUDE_INVALID"] == "1"))
