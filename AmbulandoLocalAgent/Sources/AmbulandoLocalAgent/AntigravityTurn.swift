@@ -41,22 +41,36 @@ struct AntigravityTurn {
         }
     }
 
+    private var pending: (id: Any, permission: ACPPermission)?
+    var permission: ACPPermission? { pending?.permission }
+    private(set) var permissionDeclined = false
+
+    mutating func resolve(_ choice: ACPPermission.Choice?) {
+        guard let pending else { return }
+        self.pending = nil
+        var outcome = ["outcome": "cancelled"]
+        if let choice, let option = pending.permission.options[choice] {
+            outcome = ["outcome": "selected", "optionId": option]
+        }
+        permissionDeclined = choice == .deny || outcome["optionId"] == nil
+        send(["id": pending.id, "result": ["outcome": outcome]])
+    }
+
     private var expected = 1
     mutating func receive(_ frame: Object) -> LocalAgentProgress? {
         if let method = frame["method"] as? String {
             if let id = frame["id"] {
                 if method == "session/request_permission" || method == "requestPermission" {
-                    // Some ACP versions still delegate individual decisions to the client.
-                    var outcome = ["outcome": "cancelled"]
-                    if approveAll, expected == 3, !finished, !failed, let session,
-                       let params = frame["params"] as? Object,
-                       params["sessionId"] as? String == session,
-                       let options = params["options"] as? [Object],
-                       let once = options.first(where: { $0["kind"] as? String == "allow_once" }),
-                       let option = once["optionId"] as? String, !option.isEmpty {
-                        outcome = ["outcome": "selected", "optionId": option]
+                    guard expected == 3, !finished, !failed, pending == nil, let session,
+                          let params = frame["params"] as? Object,
+                          params["sessionId"] as? String == session,
+                          let permission = ACPPermission(params, directory: directory) else {
+                        send(["id": id, "result": ["outcome": ["outcome": "cancelled"]]])
+                        permissionDeclined = true
+                        return nil
                     }
-                    send(["id": id, "result": ["outcome": outcome]])
+                    pending = (id, permission)
+                    if approveAll && permission.options[.once] != nil { resolve(.once) }
                 } else {
                     send(["id": id, "error": ["code": -32601, "message": "Unsupported"] as Object])
                 }
@@ -104,6 +118,71 @@ struct AntigravityTurn {
             failed = result["stopReason"] as? String != "end_turn"
         }
         expected += 1
+        return nil
+    }
+}
+
+struct ACPPermission: Sendable {
+    enum Choice: String, Sendable {
+        case once = "allow_once", always = "allow_always", deny = "reject_once"
+    }
+
+    let detail: String
+    let options: [Choice: String]
+
+    init?(_ params: [String: Any], directory: String) {
+        guard let entries = params["options"] as? [[String: Any]] else { return nil }
+        var choices = [Choice: String]()
+        var ids = Set<String>()
+        for entry in entries {
+            guard let id = entry["optionId"] as? String, !id.isEmpty, ids.insert(id).inserted else { return nil }
+            let token = (entry["kind"] as? String ?? id).lowercased().replacingOccurrences(of: "-", with: "_")
+            guard let choice = Choice(rawValue: token) else { continue }
+            choices[choice] = choices[choice] ?? id
+        }
+        guard choices[.once] != nil || choices[.always] != nil else { return nil }
+        options = choices
+        let tool = params["toolCall"] as? [String: Any]
+        let title = tool?["title"] as? String ?? "Unspecified tool"
+        let input = tool?["rawInput"].flatMap { try? JSONSerialization.data(withJSONObject: $0, options: [.fragmentsAllowed, .sortedKeys]) }
+        let description = title + "\n" + (input.map { String(decoding: $0, as: UTF8.self) } ?? "")
+        detail = "Working folder: \(directory)\n\nTool request:\n" + description.prefix(900) + (description.count > 900 ? "…" : "")
+    }
+
+    // The host can run outside the app process. Use a local system dialog,
+    // bounded by both the process lifetime and the host's idle watchdog.
+    func ask(process: ManagedProcess) async -> Choice? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: self.dialog(process: process))
+            }
+        }
+    }
+
+    private func dialog(process: ManagedProcess) -> Choice? {
+        guard !process.hasExited else { return nil }
+        var fields = [
+            kCFUserNotificationAlertHeaderKey as String: "Ambulando • Antigravity permission",
+            kCFUserNotificationAlertMessageKey as String: detail,
+            kCFUserNotificationDefaultButtonTitleKey as String: "Deny",
+            kCFUserNotificationAlternateButtonTitleKey as String: options[.once] == nil ? "Always allow" : "Allow once"
+        ]
+        if options[.once] != nil && options[.always] != nil {
+            fields[kCFUserNotificationOtherButtonTitleKey as String] = "Always allow"
+        }
+        guard let notice = CFUserNotificationCreate(nil, 60, 0, nil, fields as CFDictionary) else { return nil }
+        defer { CFUserNotificationCancel(notice) }
+        let deadline = ContinuousClock.now + .seconds(60)
+        while !process.hasExited && ContinuousClock.now < deadline {
+            var flags: CFOptionFlags = 0
+            guard CFUserNotificationReceiveResponse(notice, 0.25, &flags) == 0 else { continue }
+            switch flags & 3 {
+            case 0: return .deny
+            case 1: return options[.once] == nil ? .always : .once
+            case 2: return .always
+            default: return nil
+            }
+        }
         return nil
     }
 }

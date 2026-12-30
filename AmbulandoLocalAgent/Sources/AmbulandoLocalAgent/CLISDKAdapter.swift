@@ -447,6 +447,12 @@ public actor CLISDKAdapter {
                     previousACPUpdate = update
                     activity = true
                 }
+                if let permission = acp?.permission {
+                    let choice = await permission.ask(process: proc)
+                    guard !cancelled, !Task.isCancelled, !proc.hasExited else { break }
+                    acp?.resolve(choice)
+                    activity = true
+                }
                 failed = acp?.failed == true
                 if acp?.finished == true {
                     finalText = acp?.answer ?? ""
@@ -520,6 +526,10 @@ public actor CLISDKAdapter {
                              partial: claudeText.isEmpty ? nil : ClaudeSubscription.redact(claudeText, token: subscription))
             }
             let partial = acp?.answer ?? finalText
+            if acp?.permissionDeclined == true {
+                return .init(status: "failed", text: "Antigravity stopped after a tool permission was denied or cancelled on this Mac.",
+                             exitCode: code == 0 ? 1 : code)
+            }
             let login = kind == .openCode ? "opencode auth login" : kind.binary
             return CLISDKRunOutput(status: "failed",
                 text: "\(kind.title) \(issue). Check sign-in with \(login) on this Mac, model access and connectivity.",
