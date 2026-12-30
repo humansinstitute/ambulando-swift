@@ -269,6 +269,12 @@ final class NIP07BrokerTests: XCTestCase {
         broker.setLocked(true)
         broker.setLocked(false)
         try await expectPrompt(broker, site, 1, .allowAll(term))
+        let durable = broker.grants
+        XCTAssertFalse(durable.isEmpty)
+        broker.endLaunch(site)
+        XCTAssertEqual(broker.grants, durable)
+        XCTAssertTrue(broker.windows.isEmpty)
+        try await expectPrompt(broker, site, 1, deny)
         broker.forget(site)
         try await expectPrompt(broker, site, 27235, deny)
         XCTAssertTrue(broker.windows.isEmpty)

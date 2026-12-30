@@ -357,7 +357,7 @@ final class BrowserModel {
         if downloadTransfer?.tab === tab { downloadTransfer?.cancel() }
         tab.invalidate()
         #if os(iOS)
-        if tab.privateViewer != nil { broker?.forget(tab.localPermissionOrigin) }
+        if tab.privateViewer != nil { broker?.endLaunch(tab.localPermissionOrigin) }
         #endif
         tab.webView.stopLoading()
         tab.webView.navigationDelegate = nil
@@ -518,7 +518,6 @@ final class BrowserModel {
         #if os(iOS)
         if tabs.contains(where: { $0.privateViewer != nil && $0.localPermissionOrigin == origin }) {
             endPrivateLaunch(origin)
-            return
         }
         #endif
         broker?.forget(origin)

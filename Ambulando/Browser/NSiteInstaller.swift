@@ -57,14 +57,19 @@ extension PrivateSite {
         sourceScope = i.sourceScopeID
         versionID = i.versionID
         installationNonce = i.installationNonce
+        versionAuthor = i.versionAuthor
+        permissionNonce = i.permissionNonce
     }
 
     func installation(workspaceID: String, sizeBytes: Int) throws -> NSiteInstallation {
         guard let manifest, let revision, let digest, let channel else { throw NSiteFailure.invalid }
-        return NSiteInstallation(scope: scope, workspaceID: workspaceID, fileID: fileID, channelID: channel,
+        var record = NSiteInstallation(scope: scope, workspaceID: workspaceID, fileID: fileID, channelID: channel,
                                  sourceScopeID: sourceScope, name: manifest.name, alias: manifest.alias,
                                  origins: manifest.origins, revision: revision, sha256: digest, sizeBytes: sizeBytes,
                                  objectID: objectID, versionID: versionID, installationNonce: installationNonce)
+        record.versionAuthor = versionAuthor
+        record.permissionNonce = permissionNonce
+        return record
     }
 }
 
@@ -548,13 +553,22 @@ extension AppModel {
         guard active(), reviewed.accepts(file), file.workspaceId == workspace.id, file.channelId == reviewed.channel,
               file.scopeId == reviewed.sourceScope, file.storageObjectId == reviewed.objectID,
               file.rowVersion == reviewed.revision, file.sha256 == reviewed.digest,
-              PrivateSite.version(file) == reviewed.versionID else { throw NSiteFailure.stale }
+              PrivateSite.version(file) == reviewed.versionID, PrivateSite.author(file) == reviewed.versionAuthor else { throw NSiteFailure.stale }
         var site = reviewed
         site.link = nil
-        // Remembered key approvals never carry over to different code. A repair restores
-        // the same verified bytes, so its approvals are kept.
         let repair = review.decision == .repair && review.previous != nil
-        if !repair { site.installationNonce = UUID() }
+        if repair, let previous = review.previous {
+            site.permissionNonce = previous.permissionNonce
+            site.versionAuthor = previous.versionAuthor
+        } else {
+            site.installationNonce = UUID()
+            let release = try site.installation(workspaceID: workspace.id, sizeBytes: review.bytes.count)
+            if let previous = review.previous, release.canContinuePermissions(from: previous) {
+                site.permissionNonce = previous.permissionNonce
+            } else {
+                site.permissionNonce = site.versionAuthor == nil ? nil : UUID()
+            }
+        }
         let candidate = try site.installation(workspaceID: workspace.id, sizeBytes: review.bytes.count)
         _ = try await nsiteStore().evaluate(candidate)
         // The staged viewer has no tab, so it cannot reach the signer, network or dialogs
@@ -568,13 +582,17 @@ extension AppModel {
                 Task { @MainActor in host.cancelCommit() }
             }
             guard active() else { throw NSiteFailure.invalid }
-            try await nsiteStore().commit(candidate, archive: review.bytes)
+            try await nsiteStore().commit(candidate, archive: review.bytes, replacing: review.previous)
         } catch {
             host.web.stopLoading()
             throw error
         }
         let old = browser.tabs.filter { $0.installationID == site.id }
-        if !repair, let previous = review.previous { browser.forget(origin: PrivateSite(installation: previous).permissionOrigin) }
+        if !repair, let previous = review.previous {
+            let prior = PrivateSite(installation: previous).permissionOrigin
+            if prior == site.permissionOrigin { browser.broker?.endLaunch(prior) }
+            else { browser.forget(origin: prior) }
+        }
         UserDefaults.standard.removeObject(forKey: site.hiddenKey)
         if addCard { nsites.pendingCards.insert(candidate.id) }
         // Serialized: this read starts after the commit above.

@@ -43,6 +43,17 @@ public struct NSiteInstallation: Codable, Equatable, Sendable, Identifiable {
     public var versionID: String?
     /// Nil only for installations made before per-install nonces existed.
     public var installationNonce: UUID?
+    /// Only new installations with a verified version author can opt into continuing trust.
+    public var versionAuthor: String?
+    public var permissionNonce: UUID?
+
+    public func canContinuePermissions(from old: Self) -> Bool {
+        revision > old.revision && scope == old.scope && workspaceID == old.workspaceID &&
+        fileID == old.fileID && channelID == old.channelID && sourceScopeID == old.sourceScopeID &&
+        alias == old.alias && Set(origins) == Set(old.origins) && old.permissionNonce != nil &&
+        versionAuthor != nil && versionAuthor == old.versionAuthor
+    }
+
     public var installedAt: Date
     /// The newest verified File revision seen by a background check, if newer than `revision`.
     public var latestRevision: Int?
@@ -217,12 +228,15 @@ public actor NSiteInstallStore {
     /// Atomically replace an installation. The new archive is written first; the previous
     /// archive is deleted only after the index points at the new release.
     @discardableResult
-    public func commit(_ candidate: NSiteInstallation, archive: Data) throws -> NSiteUpdateDecision {
+    public func commit(_ candidate: NSiteInstallation, archive: Data, replacing expected: NSiteInstallation? = nil) throws -> NSiteUpdateDecision {
         guard archive.count == candidate.sizeBytes, SHA256Hex.of(archive) == candidate.sha256 else {
             throw NSiteUpdateRejection.corrupt
         }
         var index = try read(candidate.scope)
         let previous = index.installs.first { $0.fileID == candidate.fileID }
+        if let expected, previous?.sameRelease(expected) != true || previous?.permissionNonce != expected.permissionNonce {
+            throw NSiteUpdateRejection.continuity
+        }
         let decision = try NSiteUpdatePolicy.decide(existing: previous, highWater: index.highWater[candidate.fileID],
                                                     others: index.installs, candidate: candidate)
         let dir = try directory(candidate.scope)

@@ -455,6 +455,14 @@ public final class NIP07Broker {
         onChange?()
     }
 
+    /// End a private launch without revoking durable grants.
+    public func endLaunch(_ origin: String) {
+        originEpochs[origin, default: 0] &+= 1
+        windows = windows.filter { !$0.key.hasPrefix(origin + "|") }
+        cancel { $0.context.origin == origin }
+        onChange?()
+    }
+
     /// Settings › browser: forget what was decided for `origin`.
     public func forget(_ origin: String) {
         originEpochs[origin, default: 0] &+= 1

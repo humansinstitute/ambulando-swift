@@ -400,18 +400,13 @@ struct NostrApprovalSheet: View {
                 .padding(.horizontal, 20).padding(.top, 20)
             review.formStyle(.grouped)
             Divider()
+            continuingDisclosure
             HStack(spacing: 12) {
                 Button("Deny", role: .cancel) { decide(.deny(remember: false)) }
                     .keyboardShortcut(.cancelAction)
                     .accessibilityIdentifier("nostr.deny")
                 Spacer()
-                if !prompt.context.origin.hasPrefix("local://") {
-                    Button("Always allow for this site") { decide(.allow(remember: true)) }
-                        .accessibilityIdentifier("nostr.alwaysAllow")
-                }
-                Button("Allow once") { decide(.allow(remember: false)) }
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityIdentifier("nostr.allow")
+                approvalButtons
             }
             .padding(20)
         }
@@ -419,9 +414,46 @@ struct NostrApprovalSheet: View {
         #else
         NavigationStack {
             review.navigationTitle(navigationTitle).inlineTitle()
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    VStack(spacing: 8) {
+                        continuingDisclosure
+                        HStack { approvalButtons }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                        Button("Deny", role: .cancel) { decide(.deny(remember: false)) }
+                            .accessibilityIdentifier("nostr.deny")
+                            .frame(minHeight: 44)
+                    }
+                    .padding(.horizontal).padding(.top, 8)
+                    .background(.bar)
+                }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.large])
         #endif
+    }
+
+    @ViewBuilder private var continuingDisclosure: some View {
+        if !prompt.requiresPeerApproval && prompt.context.origin.hasPrefix("local://") && prompt.context.origin.contains("/continuing/") {
+            Text("Until revoked includes \(operation) on verified updates from the same author with unchanged network access.")
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal)
+        }
+    }
+
+    @ViewBuilder private var approvalButtons: some View {
+        if !prompt.requiresPeerApproval {
+            let local = prompt.context.origin.hasPrefix("local://")
+            Button { decide(.allow(remember: true)) } label: {
+                Text("Allow until revoked")
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityIdentifier(local ? "nostr.allowType" : "nostr.alwaysAllow")
+        }
+        Button("Allow once") { decide(.allow(remember: false)) }
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("nostr.allow")
     }
 
     private var review: some View {
@@ -499,8 +531,6 @@ struct NostrApprovalSheet: View {
                 Text(permissionExplanation).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if prompt.context.origin.hasPrefix("local://") && !prompt.requiresPeerApproval {
-                    Button("Allow all \(operation) until revoked") { decide(.allow(remember: true)) }
-                        .accessibilityIdentifier("nostr.allowType")
                     Text("Allow timed access except peer encryption and decryption")
                     HStack {
                         Button("60 minutes") { decide(.allowAll(.hour)) }
@@ -515,17 +545,9 @@ struct NostrApprovalSheet: View {
             }
             #else
             Section {
-                Button("Allow once") { decide(.allow(remember: false)) }
-                    .accessibilityIdentifier("nostr.allow")
-                if !prompt.context.origin.hasPrefix("local://") {
-                    Button("Always allow for this site") { decide(.allow(remember: true)) }
-                        .accessibilityIdentifier("nostr.alwaysAllow")
-                }
                 if prompt.context.origin.hasPrefix("local://") && !prompt.requiresPeerApproval {
                     Button("Allow key requests for this launch (up to 60 minutes)") { decide(.allowAll(.hour)) }
                 }
-                Button("Deny", role: .cancel) { decide(.deny(remember: false)) }
-                    .accessibilityIdentifier("nostr.deny")
             } footer: {
                 Text(permissionExplanation)
             }
@@ -544,14 +566,18 @@ struct NostrApprovalSheet: View {
         case .encrypt: scope = "Only encrypt, including messages with any key. Decryption and signing still ask separately."
         case .decrypt: scope = "Only decrypt, including messages with any key. Encryption and signing still ask separately."
         }
-        #if os(macOS)
         if prompt.context.origin.hasPrefix("local://") {
-            return "Only this installation, version, workspace and key. HTTP signatures cover all methods and paths on declared origins. Timed access allows public key access, any signing kind, self-encryption and self-decryption. Use never extends it. Lock or quit ends it early. No extra file or network access. Revoke above the browser bar."
+            let duration = prompt.context.origin.contains("/continuing/")
+                ? "Includes verified updates by the same author with unchanged network access."
+                : "For this installed version only."
+            let saved = "Until revoked covers only \(operation) for this installation, workspace and key. \(duration) Revoke above the browser bar."
+            #if os(macOS)
+            return saved + " HTTP signatures cover all methods and paths on declared origins. Timed access allows public key access, any signing kind, self-encryption and self-decryption. Lock or quit ends it early."
+            #else
+            return saved + " Timed access allows public key requests, workspace HTTP signatures and encryption or decryption with your own key."
+            #endif
         }
-        #else
-        if prompt.context.origin.hasPrefix("local://") { return "Timed access allows public key requests, workspace HTTP signatures and encryption or decryption with your own key. Revoke above the browser bar." }
-        #endif
-        return scope + " Always allow remembers this exact site and active account after restart. Revoke in the browser’s Site permissions menu."
+        return scope + " Allow until revoked remembers this exact site and active account after restart. Revoke in the browser’s Site permissions menu."
     }
 
     private var summary: String {

@@ -18,6 +18,24 @@ final class NSiteInstallationTests: XCTestCase, @unchecked Sendable {
                           objectID: UUID().uuidString.lowercased(), versionID: nil, installationNonce: UUID())
     }
 
+    func testContinuingTrustRequiresSameVerifiedAuthority() {
+        var old = install(1, bytes("a"))
+        var next = install(2, bytes("b"))
+        XCTAssertFalse(next.canContinuePermissions(from: old))
+        old.permissionNonce = UUID()
+        old.versionAuthor = "first"
+        next.versionAuthor = "first"
+        XCTAssertTrue(next.canContinuePermissions(from: old))
+        next.versionAuthor = "second"
+        XCTAssertFalse(next.canContinuePermissions(from: old))
+        next.versionAuthor = "first"
+        next.origins = ["https://example.org"]
+        XCTAssertFalse(next.canContinuePermissions(from: old))
+        next.origins = []
+        next.fileID = UUID().uuidString
+        XCTAssertFalse(next.canContinuePermissions(from: old))
+    }
+
     private func temporaryRoot() -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("nsite-tests-" + UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: url) }

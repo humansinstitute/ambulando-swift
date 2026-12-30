@@ -55,7 +55,7 @@ struct NSiteReviewSheet: View {
                         Text("Revision \(previous.revision) → \(review.site.revision ?? 0). Your installed version keeps working until the new version opens. Saved app data stays on this \(Device.name).")
                             .accessibilityIdentifier("apps.private.revisions")
                     }
-                    Text("This app runs JavaScript and can read its saved data and files you choose. It can request signatures, your public key and self-encryption or decryption. Key approvals are requested again for each new version. Only install software you trust.")
+                    Text("This app runs JavaScript and can read its saved data and files you choose. It can request signatures, your public key and self-encryption or decryption. Saved approvals can continue across verified updates by the same author with unchanged network access. Only install software you trust.")
                     access(manifest)
                     Text("Server \(model.selectedWorkspaceBoundary?.origin ?? "")\nWorkspace \(model.selectedWorkspace?.label ?? "")\nAccount \(model.currentSigner ?? "")\nFile \(site.fileID) · Revision \(review.site.revision ?? 0)\nSHA-256 \(review.site.digest ?? "")")
                         .font(.amb(.caption).monospaced()).textSelection(.enabled)
