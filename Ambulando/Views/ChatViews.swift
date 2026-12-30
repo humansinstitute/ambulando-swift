@@ -129,7 +129,7 @@ struct ThreadSnapshot: Sendable, Equatable {
     var dayStarts: [String: ChatDay] = [:]
     var lastDay: ChatDay?
     /// What the focused view's header menu acts on (the whole stored history, not just this page).
-    var menu: ThreadMenuContext?
+    var menu: ThreadMenuInput?
 }
 
 /// Reactions and unsent edits/deletes for the messages on screen.
@@ -730,8 +730,6 @@ struct ThreadView: View {
             let kept = refresh.everything ? nil : previous
             var next = kept ?? ThreadSnapshot()
             if kept == nil || refresh.messages || refresh.threads {
-                let historyLimit = 500
-                let history = try await store.reader.threadMessages(workspaceId: target.workspaceId, threadId: threadId, limit: historyLimit)
                 #if os(macOS)
                 let window = try await store.reader.threadMessagePage(workspaceId: target.workspaceId, threadId: threadId,
                     anchor: anchor, fallback: previous?.messages.map(\.id) ?? fallback,
@@ -742,7 +740,20 @@ struct ThreadView: View {
                 #endif
                 let record = try await store.reader.thread(workspaceId: target.workspaceId, id: threadId)
                 MessageDisplayCache.shared.prepare(window.messages)
+                #if os(macOS)
+                var title = record?.title.map(MentionCodec.plain) ?? ""
+                if record?.title == nil, let id = ThreadMenuContext.titleMessageID(in: window.order) {
+                    if let visible = window.messages.first(where: { $0.id == id }) {
+                        title = MentionCodec.plain(visible.body)
+                    } else if let row = try await store.reader.message(workspaceId: target.workspaceId, id: id), !row.deleted {
+                        title = MentionCodec.plain(row.body)
+                    }
+                }
+                #else
+                let history = try await store.reader.threadMessages(workspaceId: target.workspaceId, threadId: threadId,
+                                                                     limit: ThreadMenuContext.historyLimit)
                 let title = record?.title.map(MentionCodec.plain) ?? history.first.map { MentionCodec.plain($0.body) } ?? ""
+                #endif
                 let days = ChatDay.breaks(window.messages, id: \.id, time: \.createdAt)
                 next.order = window.order; next.windowStart = window.start; next.hasEarlier = window.hasEarlier; next.hasNewer = window.hasNewer
                 next.sessions = [:]
@@ -752,8 +763,12 @@ struct ThreadView: View {
                 next.title = String(title.prefix(60)); next.messages = window.messages; next.archived = record?.archived ?? false
                 next.participants = try await store.reader.threadParticipantNpubs(workspaceId: target.workspaceId, threadId: threadId)
                 next.dayStarts = days.starts; next.lastDay = days.last
+                #if os(macOS)
+                next.menu = ThreadMenuInput(store: store, workspaceId: target.workspaceId, threadId: threadId, channelId: target.channelId)
+                #else
                 next.menu = ThreadMenuContext(threadId: threadId, channelId: target.channelId, record: record, history: history,
-                                              historyComplete: history.count < historyLimit)
+                                              historyComplete: history.count < ThreadMenuContext.historyLimit)
+                #endif
             }
             next.pageIdentity = page
             if kept == nil || refresh.outbox { next.pending = try await store.reader.outbox(target: target) }

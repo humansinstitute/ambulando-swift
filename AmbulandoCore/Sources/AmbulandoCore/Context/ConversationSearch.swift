@@ -84,20 +84,41 @@ extension StoreReader {
     }
 
     public func threadParticipantNpubs(workspaceId: String, threadId: String) throws -> [String] {
-        // Resolve IDs before reading senders. Sorting/deduplication on messages
-        // can otherwise select messages_sender and scan the workspace per thread.
-        // CROSS JOIN keeps the small ID set outside the canonical primary-key lookup.
-        let statement = try db.prepare("""
-        SELECT DISTINCT m.sender_npub FROM (
-          SELECT id FROM messages WHERE workspace_id = ?1 AND thread_id = ?2
-          UNION SELECT message_id FROM thread_membership WHERE workspace_id = ?1 AND thread_id = ?2
-        ) ids CROSS JOIN messages m ON m.workspace_id = ?1 AND m.id = ids.id
-        WHERE m.deleted = 0 AND m.sender_npub IS NOT NULL ORDER BY m.sender_npub
-        """)
-        try statement.bind([.text(workspaceId), .text(threadId)])
-        var people: [String] = []
-        while try statement.step() { if let npub = statement.text(0) { people.append(npub) } }
-        return people
+        try participants(workspaceId, [threadId])[threadId] ?? []
+    }
+
+    // This connection is read-only. Any committed writer change (including sync,
+    // membership replacement and revocation) advances its SQLite data version.
+    private func participants(_ workspace: String, _ ids: [String]) throws -> [String: [String]] {
+        guard !ids.isEmpty else { return [:] }
+        let version = try db.prepare("PRAGMA data_version")
+        guard try version.step() else { throw SQLiteError(code: 1, message: "Missing SQLite data version") }
+        let generation = version.int(0)
+        if participantCache.workspace != workspace || participantCache.version != generation {
+            participantCache = (workspace, generation, [:])
+        }
+        let missing = ids.filter { participantCache.values[$0] == nil }
+        var result = Dictionary(ids.map { ($0, participantCache.values[$0] ?? []) }, uniquingKeysWith: { a, _ in a })
+        for start in stride(from: 0, to: missing.count, by: 400) {
+            let chunk = missing[start...].prefix(400)
+            let placeholders = chunk.map { _ in "(?)" }.joined(separator: ",")
+            let statement = try db.prepare("""
+            WITH requested(tid) AS (VALUES \(placeholders)),
+            ids(tid,id) AS (
+              SELECT tid, m.id FROM requested CROSS JOIN messages m ON m.workspace_id = ? AND m.thread_id = tid
+              UNION SELECT tid, b.message_id FROM requested CROSS JOIN thread_membership b ON b.workspace_id = ? AND b.thread_id = tid
+            )
+            SELECT DISTINCT tid, m.sender_npub FROM ids CROSS JOIN messages m ON m.workspace_id = ? AND m.id = ids.id
+            WHERE m.deleted = 0 AND m.sender_npub IS NOT NULL ORDER BY tid, m.sender_npub
+            """)
+            try statement.bind(chunk.map(SQLValue.text) + Array(repeating: SQLValue.text(workspace), count: 3))
+            while try statement.step() {
+                result[statement.text(0)!, default: []].append(statement.text(1)!)
+            }
+            if participantCache.values.count + chunk.count > 1024 { participantCache.values.removeAll() }
+            for id in chunk { participantCache.values[id] = result[id] }
+        }
+        return result
     }
 
     public func channelFeedLimit(workspaceId: String, channelId: String, through messageId: String) throws -> Int {
@@ -113,7 +134,7 @@ extension StoreReader {
     }
 
     public func conversations(workspaceId: String, context: WorkContext, viewer: String?,
-                              filter: ConversationFilter = .all, query: String = "") throws -> [ConversationRow] {
+                              filter: ConversationFilter = .all, query: String = "", limit: Int = .max) throws -> [ConversationRow] {
         let parsed = try ConversationQuery(query)
         let scopes = Dictionary(try scopes(workspaceId: workspaceId).map { ($0.id, $0.raw) }, uniquingKeysWith: { _, b in b })
         let accessible = try channels(workspaceId: workspaceId).filter {
@@ -121,9 +142,27 @@ extension StoreReader {
         }
         let allowed = Set(accessible.map(\.id))
         let channels = accessible.filter { context.contains(scopeId: $0.scopeId, channelId: $0.id) }
-        func visibleThread(_ id: String) throws -> Bool {
-            guard let record = try thread(workspaceId: workspaceId, id: id) else { return true }
-            return !record.deleted && allowed.contains(record.channelId) && Self.searchVisible(record.raw)
+        guard limit > 0 else { return [] }
+        var hidden = Set<String>(), created = Set<String>()
+        var checked = Set<String>()
+        func checkVisibility(_ ids: [String]) throws {
+            let missing = ids.filter { checked.insert($0).inserted }
+            for start in stride(from: 0, to: missing.count, by: 400) {
+                let chunk = missing[start...].prefix(400)
+                let placeholders = chunk.map { _ in "?" }.joined(separator: ",")
+                let metadata = try db.prepare("SELECT id, channel_id, deleted, raw FROM threads WHERE workspace_id = ? AND id IN (\(placeholders))")
+                try metadata.bind([.text(workspaceId)] + chunk.map(SQLValue.text))
+                while try metadata.step() {
+                    let id = metadata.text(0)!
+                    guard metadata.int(2) == 0, allowed.contains(metadata.text(1)!), Self.searchVisible(metadata.blob(3)) else {
+                        hidden.insert(id)
+                        continue
+                    }
+                    if filter == .mine, let viewer,
+                       let raw = try? JSONSerialization.jsonObject(with: metadata.blob(3)) as? [String: Any],
+                       raw["created_by_actor_npub"] as? String == viewer { created.insert(id) }
+                }
+            }
         }
         let states = Dictionary(try viewStates(workspaceId: workspaceId).filter { $0.resourceType == .thread }.map { ($0.resourceId, $0.unread) }, uniquingKeysWith: { _, b in b })
         var matching: Set<String>?
@@ -131,28 +170,29 @@ extension StoreReader {
         for clause in parsed.clauses {
             guard hasFTS else { throw ConversationQuery.Invalid.input("Indexed search is unavailable in this SQLite build.") }
             let sql = try db.prepare("""
-            SELECT kind, record_id, snippet(search_index, 4, '⟦', '⟧', '…', 32), highlight(search_index, 3, '⟦', '⟧')
-            FROM search_index WHERE search_index MATCH ? AND workspace_id = ? AND kind IN ('message', 'thread')
+            SELECT kind, record_id, snippet(search_index, 4, '⟦', '⟧', '…', 32), highlight(search_index, 3, '⟦', '⟧'),
+                   m.thread_id, m.channel_id, m.raw, m.body, b.thread_id, owner.channel_id, owner.deleted, owner.raw
+            FROM search_index
+            LEFT JOIN messages m ON kind = 'message' AND m.workspace_id = search_index.workspace_id AND m.id = record_id AND m.deleted = 0
+            LEFT JOIN threads owner ON owner.workspace_id = m.workspace_id AND owner.id = m.thread_id
+            LEFT JOIN thread_membership b ON b.workspace_id = m.workspace_id AND b.message_id = m.id
+            WHERE search_index MATCH ? AND search_index.workspace_id = ? AND kind IN ('message', 'thread')
             """)
             try sql.bind([.text(clause.match), .text(workspaceId)])
             var ids = Set<String>()
             while try sql.step() {
                 guard let record = sql.text(1) else { continue }
                 if sql.text(0) == "thread" {
-                    guard try visibleThread(record) else { continue }
                     ids.insert(record)
                     if excerpts[record] == nil { excerpts[record] = (nil, sql.text(3) ?? "") }
-                } else if let message = try message(workspaceId: workspaceId, id: record), !message.deleted,
-                          Self.searchVisible(message.raw), allowed.contains(message.channelId) {
-                    // An inherited message keeps its canonical owner while also belonging to an effective branch.
-                    if let owner = message.threadId, try !visibleThread(owner) { continue }
-                    let membership = try db.prepare("SELECT thread_id FROM thread_membership WHERE workspace_id = ? AND message_id = ?")
-                    try membership.bind([.text(workspaceId), .text(record)])
-                    var conversations = Set([message.threadId ?? message.id])
-                    while try membership.step() { if let id = membership.text(0) { conversations.insert(id) } }
-                    for id in conversations where try visibleThread(id) {
+                } else if let channel = sql.text(5), allowed.contains(channel), Self.searchVisible(sql.blob(6)) {
+                    // Check canonical ownership even when the visible hit is an inherited branch.
+                    if let ownerChannel = sql.text(9) {
+                        guard sql.int(10) == 0, allowed.contains(ownerChannel), Self.searchVisible(sql.blob(11)) else { continue }
+                    }
+                    for id in [sql.text(4) ?? record, sql.text(8)].compactMap({ $0 }) {
                         ids.insert(id)
-                        excerpts[id] = (record, sql.text(2) ?? message.body)
+                        excerpts[id] = (record, sql.text(2) ?? sql.text(7) ?? "")
                     }
                 }
             }
@@ -160,34 +200,49 @@ extension StoreReader {
         }
         var rows: [ConversationRow] = []
         for channel in channels {
-            for summary in try channelThreads(workspaceId: workspaceId, channelId: channel.id, limit: Int.max, minimumMessages: 0) {
-                guard try visibleThread(summary.id) else { continue }
-                if let matching, !matching.contains(summary.id) { continue }
-                let unread = states[summary.id] ?? false
-                if filter == .unread && !unread { continue }
-                let participants = try threadParticipantNpubs(workspaceId: workspaceId, threadId: summary.id)
-                if filter == .mine {
-                    let record = try thread(workspaceId: workspaceId, id: summary.id)
-                    let raw = record.flatMap { try? JSONSerialization.jsonObject(with: $0.raw) as? [String: Any] }
-                    guard let viewer, participants.contains(viewer) || raw?["created_by_actor_npub"] as? String == viewer else { continue }
+            // Grow the prefix only if visibility or filtering removed candidates.
+            var bound = limit
+            while true {
+                let summaries = try channelThreads(workspaceId: workspaceId, channelId: channel.id,
+                                                  limit: bound, minimumMessages: 0, inboxOrder: true)
+                let candidates = summaries.filter {
+                    (matching?.contains($0.id) ?? true)
+                        && (filter != .unread || states[$0.id] == true)
                 }
-                let hit = excerpts[summary.id]
-                rows.append(ConversationRow(summary: summary, participants: participants, unread: unread,
-                                            hitMessageId: hit?.0, excerpt: hit?.1 ?? summary.latestBody))
+                try checkVisibility(candidates.map(\.id))
+                let eligible = candidates.filter { !hidden.contains($0.id) }
+                let people = try participants(workspaceId, eligible.map(\.id))
+                let page = eligible.compactMap { summary -> ConversationRow? in
+                    let participants = people[summary.id] ?? []
+                    if filter == .mine {
+                        guard let viewer, participants.contains(viewer) || created.contains(summary.id) else { return nil }
+                    }
+                    let hit = excerpts[summary.id]
+                    return ConversationRow(summary: summary, participants: participants, unread: states[summary.id] ?? false,
+                                           hitMessageId: hit?.0, excerpt: hit?.1 ?? summary.latestBody)
+                }
+                if page.count >= limit || summaries.count < bound {
+                    rows.append(contentsOf: page.prefix(limit))
+                    break
+                }
+                bound = bound > Int.max / 2 ? Int.max : bound * 2
             }
-            let posts = try db.prepare("SELECT id FROM messages WHERE workspace_id = ? AND channel_id = ? AND thread_id IS NULL AND deleted = 0 ORDER BY created_at DESC, id DESC")
+            guard filter != .unread else { continue }
+            let posts = try db.prepare("SELECT id, body, sender_npub, created_at, raw FROM messages WHERE workspace_id = ? AND channel_id = ? AND thread_id IS NULL AND deleted = 0 ORDER BY created_at DESC, id DESC")
             try posts.bind([.text(workspaceId), .text(channel.id)])
-            while try posts.step() {
-                guard let id = posts.text(0), let message = try message(workspaceId: workspaceId, id: id), Self.searchVisible(message.raw) else { continue }
+            var remaining = limit
+            while remaining > 0, try posts.step() {
+                guard let id = posts.text(0), Self.searchVisible(posts.blob(4)) else { continue }
                 if let matching, !matching.contains(id) { continue }
-                if filter == .unread { continue } // no canonical thread read state exists for a legacy channel post
-                if filter == .mine && (viewer == nil || message.senderNpub != viewer) { continue }
-                let summary = ThreadSummary(id: id, channelId: channel.id, title: nil, rootBody: message.body, rootSender: message.senderNpub,
-                                            latestBody: message.body, latestSender: message.senderNpub, replyCount: 0, lastActivityAt: message.createdAt)
-                rows.append(ConversationRow(summary: summary, participants: message.senderNpub.map { [$0] } ?? [], unread: false,
-                                            hitMessageId: excerpts[id]?.0, excerpt: excerpts[id]?.1 ?? message.body, standalone: true))
+                let sender = posts.text(2), body = posts.text(1) ?? ""
+                if filter == .mine && (viewer == nil || sender != viewer) { continue }
+                remaining -= 1
+                let summary = ThreadSummary(id: id, channelId: channel.id, title: nil, rootBody: body, rootSender: sender,
+                                            latestBody: body, latestSender: sender, replyCount: 0, lastActivityAt: posts.text(3)!)
+                rows.append(ConversationRow(summary: summary, participants: sender.map { [$0] } ?? [], unread: false,
+                                            hitMessageId: excerpts[id]?.0, excerpt: excerpts[id]?.1 ?? body, standalone: true))
             }
         }
-        return rows.sorted { ($0.summary.lastActivityAt, $0.id) > ($1.summary.lastActivityAt, $1.id) }
+        return Array(rows.sorted { ($0.summary.lastActivityAt, $0.id) > ($1.summary.lastActivityAt, $1.id) }.prefix(limit))
     }
 }

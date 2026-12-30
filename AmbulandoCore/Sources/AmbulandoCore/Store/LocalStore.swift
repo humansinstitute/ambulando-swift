@@ -636,6 +636,7 @@ public actor StoreWriter {
 
 /// Read-only connection on its own actor. WAL gives it a consistent snapshot while the writer commits.
 public actor StoreReader {
+    var participantCache: (workspace: String, version: Int64, values: [String: [String]]) = ("", -1, [:])
     let db: SQLiteConnection
 
     init(path: String) throws { db = try SQLiteConnection(path: path, readOnly: true) }

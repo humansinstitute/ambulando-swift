@@ -133,10 +133,26 @@ struct ThreadTitleKey: PreferenceKey {
     }
 }
 
+#if os(macOS)
+struct ThreadMenuInput: Sendable, Equatable {
+    let store: LocalStore
+    let workspaceId: String
+    let threadId: String
+    let channelId: String
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.store === rhs.store && lhs.workspaceId == rhs.workspaceId &&
+            lhs.threadId == rhs.threadId && lhs.channelId == rhs.channelId
+    }
+}
+#else
+typealias ThreadMenuInput = ThreadMenuContext
+#endif
+
 /// The open `ThreadView`'s root, reference and Autopilot source, for the focused view's header menu.
 struct ThreadMenuKey: PreferenceKey {
-    static let defaultValue: ThreadMenuContext? = nil
-    static func reduce(value: inout ThreadMenuContext?, nextValue: () -> ThreadMenuContext?) {
+    static let defaultValue: ThreadMenuInput? = nil
+    static func reduce(value: inout ThreadMenuInput?, nextValue: () -> ThreadMenuInput?) {
         if let next = nextValue() { value = next }
     }
 }
@@ -444,7 +460,7 @@ private struct ThreadFocusPanel: View {
     let focus: ThreadFocus
     @Binding var expanded: Bool
     @State private var title = ""
-    @State private var menu: ThreadMenuContext?
+    @State private var menu: ThreadMenuInput?
 
     @State private var artefactOwner: MacThreadArtefacts?
     #if os(macOS)
@@ -578,7 +594,7 @@ private struct ThreadFocusPanel: View {
 struct ThreadHeaderMenu: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openURL) private var openURL
-    let context: ThreadMenuContext?
+    let context: ThreadMenuInput?
     let workspace: WorkspaceRecord
     /// The title the header shows, for the rename field until the stored full title is read.
     var title = ""
@@ -586,9 +602,10 @@ struct ThreadHeaderMenu: View {
     @State private var gettingItDone: MessageRecord?
     @State private var deleting: MessageRecord?
 
-    private var root: MessageRecord? { context?.root }
-    private var liveRoot: MessageRecord? { root.flatMap { $0.deleted ? nil : $0 } }
-    private var mine: Bool { liveRoot?.senderNpub != nil && liveRoot?.senderNpub == model.identity.npub }
+    #if os(macOS)
+    @State private var presenter = NativeMessageActions.Coordinator(items: [])
+    @State private var loading: Task<Void, Never>?
+    #endif
 
     private struct Item: Identifiable {
         let id: String
@@ -598,7 +615,10 @@ struct ThreadHeaderMenu: View {
         let perform: () -> Void
     }
 
-    private var items: [Item] {
+    private func items(for context: ThreadMenuContext?) -> [Item] {
+        let root = context?.root
+        let liveRoot = root.flatMap { $0.deleted ? nil : $0 }
+        let mine = liveRoot?.senderNpub != nil && liveRoot?.senderNpub == model.identity.npub
         var items: [Item] = []
         if context != nil { items.append(Item(id: "rename", title: "Rename thread", symbol: "pencil") { renaming = true }) }
         if let liveRoot { items.append(Item(id: "getitdone", title: "Get it done", symbol: "checkmark.circle") { gettingItDone = liveRoot }) }
@@ -616,9 +636,8 @@ struct ThreadHeaderMenu: View {
     }
 
     var body: some View {
-        let items = items
-        menuButton(items)
-            .disabled(items.isEmpty)
+        menuButton
+            .disabled(context == nil)
             .help("Thread menu")
             .accessibilityLabel("Thread menu")
             .accessibilityIdentifier("thread.focus.actions")
@@ -634,13 +653,37 @@ struct ThreadHeaderMenu: View {
             }
     }
 
-    @ViewBuilder private func menuButton(_ items: [Item]) -> some View {
+    #if os(macOS)
+    private func openMenu() {
+        guard let context, context.workspaceId == workspace.id, loading == nil else { return }
+        loading = Task { @MainActor in
+            defer { if !Task.isCancelled { loading = nil } }
+            do {
+                let resolved = try await context.store.reader.threadMenu(workspaceId: context.workspaceId,
+                    threadId: context.threadId, channelId: context.channelId)
+                guard !Task.isCancelled, presenter.anchor?.window != nil else { return }
+                presenter.items = items(for: resolved).map { NativeMessageAction($0.title, $0.symbol, perform: $0.perform) }
+                defer { presenter.items = [] }
+                presenter.openAtAnchor()
+            } catch {
+                if !Task.isCancelled { model.notice = error.localizedDescription }
+            }
+        }
+    }
+    #endif
+
+    @ViewBuilder private var menuButton: some View {
         #if os(macOS)
-        // The message menu's stable AppKit button: the menu is built only when opened, never on every sync.
-        NativeMessageActions(items: items.map { item in NativeMessageAction(item.title, item.symbol, perform: item.perform) },
-                             identifier: "thread.focus.actions", label: "Thread menu", help: "Opens the thread menu")
-            .frame(width: Amb.touchTarget, height: Amb.touchTarget)
+        Button(action: openMenu) {
+            Image(systemName: "ellipsis").frame(width: Amb.touchTarget, height: Amb.touchTarget)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(NativeMenuAnchor(items: [], presenter: presenter, identifier: "thread.focus.actions.anchor"))
+        .onChange(of: context) { _, _ in loading?.cancel(); loading = nil }
+        .onDisappear { loading?.cancel(); loading = nil }
         #else
+        let items = items(for: context)
         Menu {
             ForEach(items) { item in
                 Button(role: item.destructive ? .destructive : nil, action: item.perform) { Label(item.title, systemImage: item.symbol) }

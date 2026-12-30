@@ -3,6 +3,13 @@ import XCTest
 
 /// The focused thread header menu's targets, against the web thread menu's reference and Autopilot rules.
 final class ThreadMenuContextTests: XCTestCase {
+    func testTitleFallbackMatchesOldHistoryLimitAcrossPages() {
+        for count in [0, 1, 20, 499, 500, 501, 10000] {
+            let ids = (0..<count).map { "m\($0)" }
+            XCTAssertEqual(ThreadMenuContext.titleMessageID(in: ids), ids.reversed().prefix(500).last)
+        }
+    }
+
     private let channel = "c1"
     private let thread = "t1"
 

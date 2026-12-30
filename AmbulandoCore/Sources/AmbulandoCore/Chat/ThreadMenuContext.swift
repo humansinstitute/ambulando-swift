@@ -45,3 +45,22 @@ public struct ThreadMenuContext: Sendable, Equatable {
         return latest
     }
 }
+
+extension ThreadMenuContext {
+    public static let historyLimit = 500
+
+    /// Untitled threads historically use the first of the newest 500 messages, independent of the visible page.
+    public static func titleMessageID(in order: [String]) -> String? {
+        order.suffix(historyLimit).first
+    }
+}
+
+extension StoreReader {
+    public func threadMenu(workspaceId: String, threadId: String, channelId: String) throws -> ThreadMenuContext {
+        let limit = ThreadMenuContext.historyLimit
+        let rows = try threadMessages(workspaceId: workspaceId, threadId: threadId, limit: limit)
+        return ThreadMenuContext(threadId: threadId, channelId: channelId,
+                                 record: try thread(workspaceId: workspaceId, id: threadId),
+                                 history: rows, historyComplete: rows.count < limit)
+    }
+}

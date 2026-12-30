@@ -524,19 +524,28 @@ extension StoreReader {
     /// Newest `limit` channel-level posts (thread roots), oldest first, each with its reply count.
     public func channelFeed(workspaceId: String, channelId: String, limit: Int) throws -> [FeedPost] {
         let s = try db.prepare("""
-        SELECT \(Self.messageColumns.split(separator: ",").map { "m." + $0.trimmingCharacters(in: .whitespaces) }.joined(separator: ", ")),
-          (SELECT COUNT(*) FROM messages r WHERE r.workspace_id = m.workspace_id AND r.thread_id = m.thread_id AND r.id <> m.id AND r.deleted = 0),
-          (SELECT MAX(r.created_at) FROM messages r WHERE r.workspace_id = m.workspace_id AND r.thread_id = m.thread_id AND r.id <> m.id AND r.deleted = 0)
+        WITH roots AS (
+        SELECT m.workspace_id, m.id, m.thread_id, m.created_at
         FROM messages m
         WHERE m.workspace_id = ? AND m.channel_id = ? AND m.deleted = 0 AND (
           m.thread_id IS NULL OR m.thread_source_id = m.id
           -- A thread with no stored source message (Tower thread without source_message_id, or the source was deleted)
           -- is shown by its earliest stored message, so its conversation is not hidden. No source is invented.
-          OR (NOT EXISTS (SELECT 1 FROM messages s WHERE s.workspace_id = m.workspace_id AND s.thread_id = m.thread_id
-                          AND s.deleted = 0 AND s.thread_source_id = s.id)
-              AND NOT EXISTS (SELECT 1 FROM messages e WHERE e.workspace_id = m.workspace_id AND e.thread_id = m.thread_id AND e.deleted = 0
-                              AND (e.created_at < m.created_at OR (e.created_at = m.created_at AND e.id < m.id)))))
+          OR (m.id = (SELECT e.id FROM messages e WHERE e.workspace_id = m.workspace_id AND e.thread_id = m.thread_id
+                      AND e.deleted = 0 ORDER BY e.created_at, e.id LIMIT 1)
+              AND NOT EXISTS (SELECT 1 FROM messages s WHERE s.workspace_id = m.workspace_id AND s.thread_id = m.thread_id
+                              AND s.deleted = 0 AND s.thread_source_id = s.id)))
         ORDER BY m.created_at DESC, m.id DESC LIMIT ?
+        ), totals AS (
+          SELECT p.workspace_id, p.id, COUNT(r.id) AS replies, MAX(r.created_at) AS latest
+          FROM roots p LEFT JOIN messages r ON r.workspace_id = p.workspace_id AND r.thread_id = p.thread_id
+            AND r.id <> p.id AND r.deleted = 0
+          GROUP BY p.workspace_id, p.id
+        )
+        SELECT \(Self.messageColumns.split(separator: ",").map { "m." + $0.trimmingCharacters(in: .whitespaces) }.joined(separator: ", ")),
+          t.replies, t.latest
+        FROM totals t JOIN messages m ON m.workspace_id = t.workspace_id AND m.id = t.id
+        ORDER BY m.created_at DESC, m.id DESC
         """)
         try s.bind([.text(workspaceId), .text(channelId), .int(Int64(limit))])
         var rows: [FeedPost] = []
@@ -578,8 +587,24 @@ extension StoreReader {
                                   fallback: [String] = [], fallbackStart: Int = 0, size: Int = 50) throws -> ThreadMessageWindow {
         let ids = try threadMessageIds(workspaceId: workspaceId, threadId: threadId)
         let start = ThreadMessageWindow.start(in: ids, anchor: anchor, fallback: fallback, fallbackStart: fallbackStart, size: size)
-        let rows = try ids.dropFirst(start).prefix(max(1, size)).compactMap { try message(workspaceId: workspaceId, id: $0) }
+        let rows = try messages(workspaceId: workspaceId, ids: Array(ids.dropFirst(start).prefix(max(1, size))))
         return ThreadMessageWindow(messages: rows, order: ids, start: start)
+    }
+
+    /// Preserve caller order (including inherited branch positions) regardless of SQLite's index order.
+    public func messages(workspaceId: String, ids: [String]) throws -> [MessageRecord] {
+        var records = [String: MessageRecord]()
+        for start in stride(from: 0, to: ids.count, by: 500) {
+            let chunk = ids[start...].prefix(500)
+            let slots = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            let s = try db.prepare("SELECT \(Self.messageColumns) FROM messages WHERE workspace_id = ? AND id IN (\(slots))")
+            try s.bind([.text(workspaceId)] + chunk.map(SQLValue.text))
+            while try s.step() {
+                let record = Self.message(s, workspaceId: workspaceId)
+                records[record.id] = record
+            }
+        }
+        return ids.compactMap { records[$0] }
     }
 
     public func message(workspaceId: String, id: String) throws -> MessageRecord? {

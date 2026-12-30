@@ -127,6 +127,7 @@ struct ChatNewButton: View {
 
 private struct ConversationInboxSnapshot: Sendable, Equatable {
     var rows: [ConversationRow] = []
+    var hasMore = false
     var people = PeopleDirectory()
 }
 
@@ -144,6 +145,7 @@ struct ConversationInbox: View {
     @State private var composing = false
     @State private var created: ThreadFocus?
     @State private var position = ScrollPosition(edge: .top)
+    @State private var rowLimit = 50
     @State private var startedIdentity = ""
     #if os(iOS)
     @State private var keyboardShown = false
@@ -180,6 +182,14 @@ struct ConversationInbox: View {
                     ForEach(snapshot.value.rows) { row in
                         conversation(row)
                     }
+                    #if os(macOS)
+                    if snapshot.value.hasMore {
+                        Button("Load more conversations") {
+                            rowLimit += 50
+                            start()
+                        }
+                    }
+                    #endif
                     if snapshot.loaded && snapshot.value.rows.isEmpty {
                         Text(query.isEmpty ? "No conversations in this view." : "No matches in downloaded history.")
                             .foregroundStyle(Amb.mutedForeground).padding(32)
@@ -333,6 +343,14 @@ struct ConversationInbox: View {
         let workspaceId = workspace.id, connectionId = connection.id, store = store
         let identity = "\(workspaceId):\(context.encoded()):\(filter.rawValue):\(query)"
         let resume = startedIdentity == identity
+        #if os(macOS)
+        if !resume { rowLimit = 50 }
+        let limit = rowLimit
+        let fetchLimit = limit + 1
+        #else
+        let limit = Int.max
+        let fetchLimit = limit
+        #endif
         startedIdentity = identity
         #if os(macOS)
         snapshot.onLoad = { _ in MacHangDiagnostics.shared.mark("inbox.query.loaded") }
@@ -348,7 +366,9 @@ struct ConversationInbox: View {
             let kept = refresh.everything ? nil : previous
             var next = kept ?? ConversationInboxSnapshot()
             if kept == nil || !refresh.tables.subtracting(ChatInvalidation.people).isEmpty {
-                next.rows = try await store.reader.conversations(workspaceId: workspaceId, context: context, viewer: viewer, filter: filter, query: query)
+                next.rows = try await store.reader.conversations(workspaceId: workspaceId, context: context, viewer: viewer, filter: filter, query: query, limit: fetchLimit)
+                next.hasMore = next.rows.count > limit
+                if next.hasMore { next.rows.removeLast() }
             }
             if kept == nil || refresh.people { next.people = try await store.reader.people(connectionId: connectionId, workspaceId: workspaceId) }
             return next

@@ -66,6 +66,9 @@ final class ConversationSearchTests: XCTestCase {
         await h.engine.waitUntilIdle()
         let split = try await rows(h, "deployment checklist")
         XCTAssertEqual(split.count, 2)
+        let inboxPage = try await h.store.reader.conversations(workspaceId: h.workspace.id, context: .home,
+                                                           viewer: TestKeys.npub, query: "deployment checklist", limit: 1)
+        XCTAssertEqual(inboxPage, Array(split.prefix(1)))
         let target = try XCTUnwrap(split.first { $0.id == thread })
         XCTAssertEqual(target.summary.replyCount, 131)
         XCTAssertEqual(target.hitMessageId, reply["id"] as? String)
@@ -123,6 +126,8 @@ final class ConversationSearchTests: XCTestCase {
         try await h.store.writer.upsertMessages([try MessageRecord(raw: Fixtures.json(edited))])
         let deleted = try await rows(h, "replacement")
         XCTAssertTrue(deleted.isEmpty)
+        let participants = try await h.store.reader.threadParticipantNpubs(workspaceId: h.workspace.id, threadId: thread)
+        XCTAssertEqual(participants, [FixtureNpubs.other])
         try await h.store.writer.upsertChannels(workspaceId: h.workspace.id, scopeId: Fixtures.scopeA, [], complete: true)
         let revoked = try await rows(h, "renamed")
         XCTAssertTrue(revoked.isEmpty)
