@@ -18,6 +18,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "RoutineStorage"),
+        .target(name: "AmbulandoMemo"),
         .target(
             name: "AmbulandoSyncCrypto",
             dependencies: [
@@ -29,6 +30,7 @@ let package = Package(
             dependencies: [
                 "AmbulandoSyncCrypto",
                 "RoutineStorage",
+                "AmbulandoMemo",
                 .product(name: "P256K", package: "swift-secp256k1"),
                 .product(name: "CryptoSwift", package: "CryptoSwift"),
             ],

@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
 """Materialize the pinned, iOS-only FIPS source plus reviewed portability patches."""
-import pathlib, subprocess, shutil
+import pathlib, subprocess, tempfile
 import sys
 root = pathlib.Path(sys.argv[1]).resolve()
 rev = '80f8f965aa872296edbce84ade9949ece2596602'
 cache = root / 'upstream'
-dest = root / 'engine/vendor/fips'
+stage = tempfile.TemporaryDirectory(dir=root)
+dest = pathlib.Path(stage.name)
 if not cache.exists():
     cache.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(['git', 'clone', '--no-checkout', 'https://github.com/jmcorgan/fips.git', str(cache)], check=True)
 subprocess.run(['git', '-C', str(cache), 'cat-file', '-e', rev], check=True)
-if dest.exists():
-    shutil.rmtree(dest)
-dest.mkdir(parents=True)
+
 archive = subprocess.Popen(['git', '-C', str(cache), 'archive', rev], stdout=subprocess.PIPE)
 subprocess.run(['tar', '-x', '-C', str(dest)], stdin=archive.stdout, check=True)
 assert archive.wait() == 0
 
 def replace(file, old, new, count=1):
     p=dest/file; s=p.read_text(); assert s.count(old)==count, (file, old, s.count(old)); p.write_text(s.replace(old,new))
+
+# The archive has no .git directory. Missing watch paths make Cargo
+# rebuild on every invocation. Track the same enclosing checkout metadata
+# that the vendored build script actually reads.
+replace('build.rs', 'rerun-if-changed=.git/HEAD', 'rerun-if-env-changed=AMBULANDO_FIPS_HEAD')
+replace('build.rs', 'rerun-if-changed=.git/refs/', 'rerun-if-env-changed=AMBULANDO_FIPS_DIRTY')
 
 # iOS must never create/configure a system TUN. Existing app-owned mobile
 # platform guards deliberately fail these operations; packetFlow supplies bytes.
@@ -58,4 +63,8 @@ file=dest/'src/node/lifecycle/mod.rs';s=file.read_text()
 start=s.index('            let cpu_default =');end=s.index('            (\n                true,', start)
 s=s[:start]+'            let encrypt_worker_count = 1;\n            let decrypt_worker_count = 0;\n'+s[end:];file.write_text(s)
 replace('src/node/encrypt_worker.rs', 'const WORKER_CHANNEL_CAP: usize = 1024;', 'const WORKER_CHANNEL_CAP: usize = 64;')
+vendor = root / 'engine/vendor/fips'
+vendor.mkdir(parents=True, exist_ok=True)
+subprocess.run(['rsync', '-rlpc', '--delete', str(dest)+'/', str(vendor)+'/'], check=True)
+stage.cleanup()
 print('Prepared FIPS '+rev+' with iOS platform, bounded packet delivery and worker limits')

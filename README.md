@@ -999,3 +999,25 @@ identity, and setup does not create apps or change delegation. Owner/delegation,
 resource and instructor permissions still apply. Selected FIPS remains
 fail-closed; native FIPS is still unsupported. iPhone and Mac share this sheet;
 Android is deferred. Local fixtures/builds do not establish live acceptance.
+
+### Fast local verification
+
+Run `scripts/ambulando-verify` from this checkout, or invoke it by absolute path
+from another Ambulando checkout. It asks that checkout's `scripts/verify-fast
+--workload` which tests will run. Full runs share one host slot. Explicit
+`--full`, unknown selectors and failed probes also use the slot. Use
+`--report` to inspect local queue times and results. Direct invocations of
+`scripts/verify-fast` do not participate in the queue.
+
+For Swift, inspect the proposed command with `scripts/verify-fast --dry-run`.
+The selector combines mapped leaf sources and matching XCTest cases across
+tracked and untracked changes against HEAD. Unknown inputs, empty selections
+and incomplete XCTest results run the whole core suite. Use `--full` before
+delivery. Run `python3 scripts/test-host-verify.py` to check selection and
+queue behaviour after editing the maps.
+
+The AmbulandoMemo pilot isolates BoundedMemo in a dependency-free Swift
+target. AmbulandoCore keeps the public type alias. To measure invalidation,
+run `swift build --package-path AmbulandoCore --target AmbulandoMemo` twice,
+then build the core after a consumer edit and check whether the compiler
+recompiled AmbulandoMemo.

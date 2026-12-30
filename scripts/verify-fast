@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Run Swift core tests. Focus only unambiguous XCTest edits."""
+"""Run Swift core tests. Focus mapped sources and unambiguous XCTest edits."""
 import argparse
 import os
+import fcntl
 from pathlib import Path
 import re
 import subprocess
@@ -18,9 +19,41 @@ def changed():
             paths('ls-files', '--others', '--exclude-standard'))
 
 
+# Explicit leaf mappings. Unknown, shared, deleted or renamed inputs
+# always force full coverage instead of guessing from filenames.
+SOURCE_TESTS = {
+    'AmbulandoCore/Sources/' + source + '.swift':
+        'AmbulandoCore/Tests/AmbulandoCoreTests/' + Path(source).name + 'Tests.swift'
+    for source in (
+        'AmbulandoMemo/BoundedMemo',
+        'AmbulandoCore/Perf/BoundedMemo',
+        'AmbulandoCore/Docs/DocumentMerge',
+        'AmbulandoCore/Docs/DocumentRecordLink',
+        'AmbulandoCore/Sync/DownloadCopy',
+        'AmbulandoCore/Browser/BrowserFavourites',
+        'AmbulandoCore/Surfaces/AgentLiveness',
+    )
+}
+
+
+# These tests exercise other declarations living in the same files.
+RELATED = {
+    'DocumentMerge.swift': 'ThreadArtefactMembershipTests.swift',
+    'AgentLiveness.swift': 'FreshCoreAgentProofTests.swift',
+}
+
+
 def filters(files):
     names = []
-    for file in sorted(files):
+    tests = set()
+    for file in files:
+        if not Path(file).is_file():
+            return []
+        target = SOURCE_TESTS.get(file, file)
+        tests.add(target)
+        if file in SOURCE_TESTS and Path(file).name in RELATED:
+            tests.add(str(Path(target).with_name(RELATED[Path(file).name])))
+    for file in sorted(tests):
         path = Path(file)
         if not (re.fullmatch(r'AmbulandoCore/Tests/\w+Tests/\w+Tests\.swift', file)
                 and path.is_file()):
@@ -29,7 +62,7 @@ def filters(files):
         if cases != [path.stem]:
             return []
         names.append(path.stem)
-    return names
+    return sorted(set(names))
 
 
 def main():
@@ -38,29 +71,42 @@ def main():
     mode.add_argument('--doctor', action='store_true')
     mode.add_argument('--full', action='store_true')
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--workload', action='store_true')
     args = parser.parse_args()
+    names = [] if args.full or args.doctor else filters(changed())
+    if args.workload:
+        print('focused' if names or args.doctor else 'full')
+        return 0
     if args.doctor:
         for command in (['swift', '--version'], ['xcodebuild', '-version'],
                         ['xcrun', '--sdk', 'iphonesimulator', '--show-sdk-version'],
                         ['xcrun', 'simctl', 'list', 'devices', 'available'], ['bun', '--version']):
             subprocess.run(command, check=True)
         return 0
-    names = [] if args.full else filters(changed())
+
     command = ['swift', 'test', '--package-path', 'AmbulandoCore']
     if names:
         command += ['--filter', r'\.(' + '|'.join(names) + ')/']
     print(command, flush=True)
     if args.dry_run:
         return 0
+
+    def full():
+        # Selection may change after probing, or XCTest may find no matches.
+        fd = os.getenv('AMBULANDO_VERIFY_LOCK_FD')
+        if fd:
+            fcntl.flock(int(fd), fcntl.LOCK_EX)
+        return subprocess.call(command[:4])
+
     if not names:
-        return subprocess.call(command)
+        return full()
     result = subprocess.run(command, stdout=subprocess.PIPE, text=True)
     print(result.stdout)
     if result.returncode:
         return result.returncode
     if not all(f"Test Suite '{name}' passed" in result.stdout for name in names):
         print('Incomplete selection, running all core tests', flush=True)
-        return subprocess.call(command[:-2])
+        return full()
     return 0
 
 

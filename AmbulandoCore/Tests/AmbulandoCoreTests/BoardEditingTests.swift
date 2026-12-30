@@ -44,6 +44,14 @@ import Testing
         var messages: [[String: Any]] = []
         var states: [BoardState] = []
         func send(_ json: String) { lock.withLock { messages.append((try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]) } }
+        func waitForFlush() async throws {
+            let deadline = ContinuousClock.now + .seconds(3)
+            while last("flush") == nil && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            _ = try #require(last("flush")?["token"], "Missing board flush token after 3 seconds")
+        }
+
         func last(_ type: String) -> [String: Any]? { lock.withLock { messages.last { $0["type"] as? String == type } } }
     }
 
@@ -71,7 +79,7 @@ import Testing
         await board.attach("window", send: outbox.send)
         await board.sync(reference(store), title: "Synthetic board")
         async let checkpoint = board.checkpoint()
-        while outbox.last("flush") == nil { try await Task.sleep(for: .milliseconds(5)) }
+        try await outbox.waitForFlush()
         await board.receive("window", change([Self.element("a", version: 1), Self.element("last-input", version: 1)]))
         await board.receive("window", BoardController.message(["type": "flushed", "token": outbox.last("flush")!["token"]!]))
         #expect(await checkpoint)
@@ -125,7 +133,7 @@ import Testing
 
         // Save waits for the editor to confirm its pending change.
         async let saved = board.save(summary: "added b")
-        while outbox.last("flush") == nil { try await Task.sleep(for: .milliseconds(5)) }
+        try await outbox.waitForFlush()
         await board.receive("s1", BoardController.message(["type": "flushed", "token": outbox.last("flush")!["token"]!]))
         #expect(await saved)
         #expect(store.head.number == 2 && store.head.summary == "added b")
@@ -153,7 +161,7 @@ import Testing
         store.external(Self.sceneJSON([Self.element("a", version: 1), Self.element("c", version: 3, extra: ["x": 5])]))
 
         async let saved = board.save()
-        while outbox.last("flush") == nil { try await Task.sleep(for: .milliseconds(5)) }
+        try await outbox.waitForFlush()
         await board.receive("s1", BoardController.message(["type": "flushed", "token": outbox.last("flush")!["token"]!]))
         #expect(await saved == false)
         let stale = await board.current

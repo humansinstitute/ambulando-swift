@@ -7,6 +7,7 @@ commands share this lock. --report summarizes local timings and exit codes.
 import argparse
 import fcntl
 import json
+import os
 import pathlib
 import statistics
 import subprocess
@@ -66,7 +67,14 @@ def main():
         repo = pathlib.Path(git(root, 'rev-parse', '--path-format=absolute',
                                 '--git-common-dir')).parent.name
         command = ['./scripts/verify-fast', *args]
-        mode = 'full' if '--full' in args else 'doctor' if '--doctor' in args else 'focused'
+        mode = 'full'
+        if '--doctor' in args and '--full' not in args:
+            mode = 'doctor'
+        elif '--full' not in args and '--workload' in (root / command[0]).read_text():
+            probe = subprocess.run([command[0], '--workload', *args], cwd=root,
+                                   capture_output=True, text=True)
+            if probe.returncode == 0 and probe.stdout.strip() == 'focused':
+                mode = 'focused'
     start = time.monotonic()
     with (state / 'heavy.lock').open('a') as lock:
         if options.heavy or mode == 'full':
@@ -75,7 +83,10 @@ def main():
         begin = time.monotonic()
         initial = pressure()
         cached = unchanged = tasks = 0
-        with subprocess.Popen(command, cwd=root, stdout=None if custom else subprocess.PIPE,
+        env = os.environ.copy()
+        if not custom:
+            env['AMBULANDO_VERIFY_LOCK_FD'] = str(lock.fileno())
+        with subprocess.Popen(command, cwd=root, env=env, stdout=None if custom else subprocess.PIPE,
                               pass_fds=(lock.fileno(),)) as child:
             if child.stdout:
                 for line in child.stdout:
