@@ -217,7 +217,7 @@ The helper keeps the same sandbox and read-only protections in both modes. The a
 - Claude Code 2.1.347 uses `--permission-mode bypassPermissions` when enabled. Ordinary sign-in retains the CLI tool set including Bash. Isolated token launches keep the file-only tool list and process restrictions described below.
 - Codex 0.177.3 receives `--ask-for-approval never` before `exec`. Noninteractive execution can already run commands by default. A blocked command fails without escalation.
 - OpenCode 1.17.10 receives `run --dangerously-skip-permissions`. Explicit denials still apply.
-- Antigravity runs `agy acp`. For explicit approve-all the helper selects an offered `allow_always`, falling back to `allow_once` for the active session.
+- Antigravity runs `agy acp`. All automatic approvals require an explicit `allow_once` kind for the active session, including when approve-all is enabled. Otherwise the helper cancels the request.
 
 Older versions and custom launchers may reject or ignore flags. There is no retry outside the sandbox. The checkbox is disabled for OpenRouter and managed Tinfoil because their bundled Pi Durable worker already executes enabled tools including Bash unattended under existing grants. iPhone does not host these Mac processes.
 

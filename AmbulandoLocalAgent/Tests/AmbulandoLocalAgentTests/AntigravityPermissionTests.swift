@@ -79,7 +79,7 @@ struct AntigravityPermissionTests {
             }
         }
         #expect(await process.wait() == 0)
-        #expect(responses == ["8 cancelled", "9 one", "10 no", "11 cancelled", "12 all", "13 all", "14 one",
+        #expect(responses == ["8 cancelled", "9 one", "10 no", "11 cancelled", "12 one", "13 cancelled", "14 one",
                               "15 one", "16 one", "17 cancelled"])
     }
 }

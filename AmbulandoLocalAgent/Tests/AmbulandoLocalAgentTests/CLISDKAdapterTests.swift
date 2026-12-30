@@ -654,7 +654,7 @@ struct CLISDKAdapterTests {
             script = handshake + """
             for session in other s; do
               echo '{"id":9,"method":"session/request_permission","params":{"sessionId":"'"$session"'","options":[{"kind":"allow_always","optionId":"always"},{"kind":"allow_once","optionId":"single"}]}}'
-              read -r line; case "$session-$line" in other-*cancelled*|s-*always*) ;; *) exit 53;; esac
+              read -r line; case "$session-$line" in other-*cancelled*|s-*single*) ;; *) exit 53;; esac
             done
             echo '{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}'
             echo '{"id":3,"result":{"stopReason":"end_turn"}}'
