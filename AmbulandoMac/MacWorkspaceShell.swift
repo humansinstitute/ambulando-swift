@@ -524,6 +524,16 @@ struct MacSidebarSizing: NSViewRepresentable {
 /// Only commit a horizontal gesture on lift. A cancelled gesture, momentum, or a
 /// change of destination during tracking must never pop a new screen.
 struct MacBackGesture {
+    // WebKit may hit an internal child even when the document has no scroll bars.
+    @MainActor static func startsOnBoard(_ hit: NSView?) -> Bool {
+        var view = hit
+        while let current = view {
+            if current.accessibilityIdentifier() == "board.editor" { return true }
+            view = current.superview
+        }
+        return false
+    }
+
     private var revision: UInt64?
     private var distance: CGFloat = 0
     private var vertical: CGFloat = 0
@@ -567,14 +577,24 @@ struct MacBackMonitor: NSViewRepresentable {
                     if !event.isARepeat { model.navigateBack() }
                     return nil
                 }
+                var hit: NSView?
+                if event.type == .swipe || event.phase.contains(.began) {
+                    // Only .began can arm Back. Leaving it disarmed protects the entire
+                    // pan even when later events land outside the board.
+                    gesture = MacBackGesture()
+                    if let content = window.contentView {
+                        let point = content.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
+                        hit = content.hitTest(point)
+                    }
+                    if MacBackGesture.startsOnBoard(hit) { return event }
+                }
                 if event.type == .swipe {
                     guard event.deltaX > 0, !event.phase.contains(.cancelled) else { return event }
                 } else {
                     guard event.hasPreciseScrollingDeltas, event.momentumPhase.isEmpty else { return event }
                     if event.phase.contains(.began) {
-                        gesture = MacBackGesture()
                         // Leave horizontal controls, boards and embedded browsers in charge of their gestures.
-                        var view = window.contentView?.hitTest(event.locationInWindow)
+                        var view = hit
                         while let current = view {
                             if let scroll = current as? NSScrollView,
                                scroll.hasHorizontalScroller || (scroll.documentView?.bounds.width ?? 0) > scroll.contentSize.width + 1 {
