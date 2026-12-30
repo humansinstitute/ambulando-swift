@@ -538,6 +538,13 @@ extension AgentsView {
             channels: groups.flatMap(\.channels), viewerNpub: viewer, agentNpub: npub)
     }
 
+    // Prefer signed management when the home Mac supplies workspace controls.
+    private func needsLocalEnrolment(_ row: UnifiedAgent) -> Bool {
+        guard let owned = row.owned, owned.hosts.count == 1 else { return false }
+        let profile = ui.accountAgents.signedProfiles["runtime-" + owned.agent]
+        return profile == nil || (profile?.target.host == owned.snapshot.host && profile?.runtime?.workspaces == nil)
+    }
+
     private func panel(_ row: UnifiedAgent, tabs: [MacAgentTab], shown: MacAgentTab, value: AgentsSnapshot, now: Date) -> some View {
         let npub = NostrKeys.npub(publicKeyHex: row.id)
         let installed = row.workspace.flatMap { source in value.agents.first { $0.id == source.id } }
@@ -567,7 +574,8 @@ extension AgentsView {
                 }
             }.padding(.horizontal, 12)
             Form {
-                if let local = row.local, localLinked, row.owned == nil {
+                if let local = row.local, localLinked,
+                   row.owned == nil || (shown == .access && needsLocalEnrolment(row)) {
                     MacLocalAgentDetail(agentId: local.id, tab: shown, maintenance: true)
                 }
                 if shown == .overview {

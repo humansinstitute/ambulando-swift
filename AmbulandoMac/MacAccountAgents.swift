@@ -1089,7 +1089,7 @@ struct MacAccountControls: View {
                             action("Enrol in " + workspace.label, .enrolWorkspace, argument: current.workspaceId)
                         }
                     }
-                    Text("Enable the workspace on the host first. Disconnect stops agent notifications and keeps workspace membership.").font(.caption)
+                    Text("To add another workspace, enable it on the host, switch to it and reopen this agent’s Access tab. Disconnect stops agent notifications and keeps workspace membership.").font(.caption)
                 } else { Text("Update the host and agent helper to manage workspace access.") }
             }
             LabeledContent("Internet", value: runtime.internet)

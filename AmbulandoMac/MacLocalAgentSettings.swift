@@ -28,14 +28,10 @@ struct MacLocalAgentSettingsSection: View {
 
     var body: some View {
         if canManage, maintenance, let state = agent.state {
-            if !state.bindings.contains(where: { $0.enabled }) {
-                enrolSection(state)
-            }
-            Section("OpenRouter") { RouterKeyControls() }
-            Section("Numes") { RouterKeyControls(numes: true) }
-            hostCredentials(state).disabled(agent.busy)
-            if agent.optedIn || agent.registrationStatus == .enabled {
-                Button("Remove helper", role: .destructive) { Task { await agent.removeHelper() } }
+            if tab == .access {
+                selectedWorkspaceEnrolment(state)
+            } else {
+                maintenanceControls(state)
             }
         } else if canManage, maintenance {
             statusSection
@@ -45,6 +41,18 @@ struct MacLocalAgentSettingsSection: View {
             Section("Local agent") {
                 Text("Open Agents to link or select an agent for this account.")
             }
+        }
+    }
+
+    @ViewBuilder private func maintenanceControls(_ state: LocalAgentStateSnapshot) -> some View {
+        if !state.bindings.contains(where: { $0.enabled }) {
+            enrolSection(state)
+        }
+        Section("OpenRouter") { RouterKeyControls() }
+        Section("Numes") { RouterKeyControls(numes: true) }
+        hostCredentials(state).disabled(agent.busy)
+        if agent.optedIn || agent.registrationStatus == .enabled {
+            Button("Remove helper", role: .destructive) { Task { await agent.removeHelper() } }
         }
     }
 
@@ -177,6 +185,39 @@ struct MacLocalAgentSettingsSection: View {
     }
 
     // MARK: Enrolment
+
+    @ViewBuilder private func selectedWorkspaceEnrolment(_ state: LocalAgentStateSnapshot) -> some View {
+        if let workspace = model.selectedWorkspace, let boundary = model.selectedWorkspaceBoundary {
+            let action = MacWorkspaceEnrolment.resolve(state.bindings, origin: boundary.origin, app: boundary.appNpub,
+                                                       owner: boundary.signerNpub, agent: state.health.agentNpub,
+                                                       workspace: boundary.workspaceId)
+            Section("Workspace access on this Mac") {
+                if action == .enrolled {
+                    LabeledContent(workspace.label, value: "Enrolled")
+                } else if workspace.ownerNpub != boundary.signerNpub {
+                    Text("Only the workspace owner can enrol this agent.")
+                } else if action == .incompatible {
+                    Text("Choose a workspace on the same server and app with the same owner.")
+                } else {
+                    Button(action == .enrol ? "Enrol in \(workspace.label)" : "Retry enrolment in \(workspace.label)") {
+                        Task {
+                            guard boundary == model.selectedWorkspaceBoundary,
+                                  agent.selectedAgent?.agentNpub == state.health.agentNpub else { return }
+                            await agent.enrol(model: model)
+                        }
+                    }
+                    .disabled(agent.busy || !model.isUnlocked || state.health.desiredState != .enabled)
+                    .accessibilityIdentifier("localAgent.enrol")
+                    if state.health.desiredState != .enabled { Text("Start the agent to enrol it.") }
+                }
+                if let progress = agent.enrolmentProgress, progress.boundary == boundary { ProgressView(progress.message) }
+                if let failure = agent.enrolmentError, failure.boundary == boundary { errorRow(failure.message) }
+                else if let error = agent.lastError { errorRow(error) }
+                Text("To add another workspace, switch to it and open this agent’s Access tab.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
 
     @ViewBuilder private func enrolSection(_ state: LocalAgentStateSnapshot) -> some View {
         Section {
