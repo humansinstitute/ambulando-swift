@@ -22,6 +22,12 @@ struct AntigravityPermissionTests {
         #expect(!saved.implicitAntigravityApproval(jobKind: "chat", remote: false, trustedTrigger: true))
     }
 
+    @Test func opaqueOptionIDsDoNotGrantPermission() {
+        for option in [["optionId": "allow_once"], ["optionId": "allow_once", "kind": "allow-once"]] {
+            #expect(ACPPermission(["options": [option]], directory: "/tmp") == nil)
+        }
+    }
+
     @Test func routing() async throws {
         let process = try ManagedProcess.launch(executable: "/bin/cat", arguments: [], environment: [:], directory: nil)
         defer { process.closeInput() }

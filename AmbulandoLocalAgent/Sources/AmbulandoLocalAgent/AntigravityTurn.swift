@@ -139,7 +139,7 @@ struct ACPPermission: Sendable {
         var ids = Set<String>()
         for entry in entries {
             guard let id = entry["optionId"] as? String, !id.isEmpty, ids.insert(id).inserted else { return nil }
-            let token = (entry["kind"] as? String ?? id).lowercased().replacingOccurrences(of: "-", with: "_")
+            guard let token = entry["kind"] as? String else { continue }
             guard let choice = Choice(rawValue: token) else { continue }
             choices[choice] = choices[choice] ?? id
         }
