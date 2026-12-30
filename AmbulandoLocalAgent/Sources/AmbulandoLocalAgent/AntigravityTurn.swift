@@ -7,13 +7,15 @@ struct AntigravityTurn {
     let directory: String
     let prompt: String
     let approveAll: Bool
+    let autoApproveOnce: Bool
     private(set) var session: String?
     private var messageID: String?
     private(set) var answer = ""
     private(set) var finished = false
     private(set) var failed = false
 
-    init(process: ManagedProcess, directory: String, prompt: String, approveAll: Bool) {
+    init(process: ManagedProcess, directory: String, prompt: String, approveAll: Bool, autoApproveOnce: Bool = false) {
+        self.autoApproveOnce = autoApproveOnce
         self.approveAll = approveAll
         self.process = process
         self.directory = directory
@@ -71,6 +73,7 @@ struct AntigravityTurn {
                     }
                     pending = (id, permission)
                     if approveAll { resolve(permission.options[.always] != nil ? .always : .once) }
+                    else if autoApproveOnce { resolve(.once) }
                 } else {
                     send(["id": id, "error": ["code": -32601, "message": "Unsupported"] as Object])
                 }

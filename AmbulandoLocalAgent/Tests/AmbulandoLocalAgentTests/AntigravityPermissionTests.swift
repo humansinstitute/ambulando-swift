@@ -6,18 +6,20 @@ struct AntigravityPermissionTests {
     @Test func trustedDefault() throws {
         var config = ProviderConfiguration(mode: .byoCLISDK)
         config.cliKind = .antigravity
-        #expect(config.automaticCLIApproval(remote: false, trustedTrigger: true))
-        #expect(!config.automaticCLIApproval(remote: true, trustedTrigger: true))
-        #expect(!config.automaticCLIApproval(remote: false, trustedTrigger: false))
+        #expect(config.implicitAntigravityApproval(jobKind: "chat", remote: false, trustedTrigger: true))
+        #expect(!config.implicitAntigravityApproval(jobKind: "chat", remote: true, trustedTrigger: true))
+        #expect(!config.implicitAntigravityApproval(jobKind: "chat", remote: false, trustedTrigger: false))
+        // A queued task may still carry a trusted creator in verified_author.
+        #expect(!config.implicitAntigravityApproval(jobKind: "task", remote: false, trustedTrigger: true))
         config.unrestrictedLocalExecution = false
-        #expect(!config.automaticCLIApproval(remote: false, trustedTrigger: true))
+        #expect(!config.implicitAntigravityApproval(jobKind: "chat", remote: false, trustedTrigger: true))
         config.unrestrictedLocalExecution = true
         config.cliKind = .openCode
-        #expect(!config.automaticCLIApproval(remote: false, trustedTrigger: true))
+        #expect(!config.implicitAntigravityApproval(jobKind: "chat", remote: false, trustedTrigger: true))
         config.cliKind = .antigravity
         config.defaultApproveAll = false
         let saved = try JSONDecoder().decode(ProviderConfiguration.self, from: JSONEncoder().encode(config))
-        #expect(!saved.automaticCLIApproval(remote: false, trustedTrigger: true))
+        #expect(!saved.implicitAntigravityApproval(jobKind: "chat", remote: false, trustedTrigger: true))
     }
 
     @Test func routing() async throws {
@@ -53,6 +55,14 @@ struct AntigravityPermissionTests {
         #expect(auto.permission == nil)
         _ = auto.receive(["id": 14, "method": "session/request_permission",
                           "params": ["sessionId": "current", "options": [options[0]]] as [String: Any]])
+        var implicit = AntigravityTurn(process: process, directory: "/tmp", prompt: "test", approveAll: false, autoApproveOnce: true)
+        _ = implicit.receive(["id": 1, "result": ["protocolVersion": 1]])
+        _ = implicit.receive(["id": 2, "result": ["sessionId": "current"]])
+        _ = implicit.receive(request(15))
+        _ = implicit.receive(request(16))
+        _ = implicit.receive(["id": 17, "method": "session/request_permission",
+                              "params": ["sessionId": "current", "options": [options[1]]] as [String: Any]])
+        #expect(implicit.permissionDeclined)
         process.closeInput()
         var responses = [String]()
         for await line in process.lines {
@@ -63,6 +73,7 @@ struct AntigravityPermissionTests {
             }
         }
         #expect(await process.wait() == 0)
-        #expect(responses == ["8 cancelled", "9 one", "10 no", "11 cancelled", "12 all", "13 all", "14 one"])
+        #expect(responses == ["8 cancelled", "9 one", "10 no", "11 cancelled", "12 all", "13 all", "14 one",
+                              "15 one", "16 one", "17 cancelled"])
     }
 }

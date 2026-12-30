@@ -127,6 +127,7 @@ public actor CLISDKAdapter {
         kind: BYOCLIKind,
         remoteInternet: Bool? = nil,
         approveAll: Bool = false,
+        autoApproveOnce: Bool = false,
         executableOverride: String?,
         prompt: String,
         workDir: String,
@@ -311,7 +312,7 @@ public actor CLISDKAdapter {
         activeProcess = proc
         bridge?.attach(pid: proc.pid)
         if kind == .antigravity {
-            acp = AntigravityTurn(process: proc, directory: canonicalFilesystemPath(workDir), prompt: prompt, approveAll: approveAll)
+            acp = AntigravityTurn(process: proc, directory: canonicalFilesystemPath(workDir), prompt: prompt, approveAll: approveAll, autoApproveOnce: autoApproveOnce)
         } else {
             if privateInput && !proc.send(prompt, bounded: true) {
                 proc.closeInput()

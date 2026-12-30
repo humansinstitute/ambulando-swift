@@ -187,9 +187,9 @@ public struct ProviderConfiguration: Codable, Sendable, Equatable {
         set { approveAll = newValue }
     }
 
-    func automaticCLIApproval(remote: Bool, trustedTrigger: Bool) -> Bool {
-        guard cliKind == .antigravity else { return defaultApproveAll }
-        return approveAll ?? (!remote && unrestrictedLocalExecution && trustedTrigger)
+    func implicitAntigravityApproval(jobKind: String, remote: Bool, trustedTrigger: Bool) -> Bool {
+        cliKind == .antigravity && approveAll == nil && jobKind == "chat"
+            && !remote && unrestrictedLocalExecution && trustedTrigger
     }
     public var unrestrictedLocalExecution: Bool
     // Optional storage keeps older local configurations decodable.

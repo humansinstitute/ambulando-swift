@@ -913,7 +913,6 @@ public actor LocalAgentHostEngine {
             case .success(let digest):
                 let triggerRecord: [String: String] = [
                     "target_kind": "task",
-                    "verified_author": task.created_by_actor_npub ?? context.notification?.author_npub ?? envelope.author_npub ?? "",
                     "channel_id": task.channel_id,
                     "task_id": task.id,
                     "origin_notification_id": envelope.id,
@@ -1264,7 +1263,7 @@ public actor LocalAgentHostEngine {
             try Task.checkCancellation()
             var metadata: String?
             var verifiedAuthor: String?
-            if (job.kind == "chat" || job.kind == "task"), let raw = try db.getJobTriggerJSON(job.id) {
+            if job.kind == "chat", let raw = try db.getJobTriggerJSON(job.id) {
                 let fields = try JSONDecoder().decode([String: String].self, from: Data(raw.utf8))
                 metadata = fields["dispatch_metadata"]
                 verifiedAuthor = fields["verified_author"]
@@ -1343,7 +1342,9 @@ public actor LocalAgentHostEngine {
                     jobId: job.id,
                     kind: cliKind,
                     remoteInternet: remoteClaim == nil ? nil : internet.isCurrentlyAllowed(),
-                    approveAll: provider.automaticCLIApproval(
+                    approveAll: provider.defaultApproveAll,
+                    autoApproveOnce: provider.implicitAntigravityApproval(
+                        jobKind: job.kind,
                         remote: remoteClaim != nil,
                         trustedTrigger: verifiedAuthor.map { initialBinding?.trustedAuthors.contains($0) == true } ?? false
                     ),
