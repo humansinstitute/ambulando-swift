@@ -70,7 +70,7 @@ struct AntigravityTurn {
                         return nil
                     }
                     pending = (id, permission)
-                    if approveAll && permission.options[.once] != nil { resolve(.once) }
+                    if approveAll { resolve(permission.options[.always] != nil ? .always : .once) }
                 } else {
                     send(["id": id, "error": ["code": -32601, "message": "Unsupported"] as Object])
                 }

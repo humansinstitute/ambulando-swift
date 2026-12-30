@@ -197,7 +197,7 @@ public actor CLISDKAdapter {
         case .openCode:
             args = ["run", "--format", "json"] + skipPermissions + ["--", prompt]
         case .antigravity:
-            args = ["acp", "--sandbox=false"] + skipPermissions
+            args = ["acp"]
         case .codex:
             args = (approveAll ? ["--ask-for-approval", "never"] : []) + ["exec", "--json", "--skip-git-repo-check", "--sandbox", "danger-full-access", "--", prompt]
             let workspaces = [canonicalFilesystemPath(workDir)] + readWriteFolders

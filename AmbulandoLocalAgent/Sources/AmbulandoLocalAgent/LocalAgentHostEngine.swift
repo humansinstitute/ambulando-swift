@@ -872,6 +872,7 @@ public actor LocalAgentHostEngine {
                 let dispatch = try Self.chatDispatch(context, message: message, threadId: threadId)
                 let triggerRecord: [String: String] = [
                     "target_kind": "chat",
+                    "verified_author": message.created_by_actor_npub,
                     "dispatch_metadata": dispatch.metadata,
                     "channel_id": message.channel_id,
                     "thread_id": threadId,
@@ -912,6 +913,7 @@ public actor LocalAgentHostEngine {
             case .success(let digest):
                 let triggerRecord: [String: String] = [
                     "target_kind": "task",
+                    "verified_author": task.created_by_actor_npub ?? context.notification?.author_npub ?? envelope.author_npub ?? "",
                     "channel_id": task.channel_id,
                     "task_id": task.id,
                     "origin_notification_id": envelope.id,
@@ -1261,8 +1263,11 @@ public actor LocalAgentHostEngine {
         do {
             try Task.checkCancellation()
             var metadata: String?
-            if job.kind == "chat", let raw = try db.getJobTriggerJSON(job.id) {
-                metadata = try JSONDecoder().decode([String: String].self, from: Data(raw.utf8))["dispatch_metadata"]
+            var verifiedAuthor: String?
+            if (job.kind == "chat" || job.kind == "task"), let raw = try db.getJobTriggerJSON(job.id) {
+                let fields = try JSONDecoder().decode([String: String].self, from: Data(raw.utf8))
+                metadata = fields["dispatch_metadata"]
+                verifiedAuthor = fields["verified_author"]
             }
             let folders = try db.folderGrants()
             if job.kind == "local", let path = explicitWorkDir, !folders.contains(where: { $0.canonicalPath == path }) {
@@ -1338,7 +1343,10 @@ public actor LocalAgentHostEngine {
                     jobId: job.id,
                     kind: cliKind,
                     remoteInternet: remoteClaim == nil ? nil : internet.isCurrentlyAllowed(),
-                    approveAll: provider.defaultApproveAll,
+                    approveAll: provider.automaticCLIApproval(
+                        remote: remoteClaim != nil,
+                        trustedTrigger: verifiedAuthor.map { initialBinding?.trustedAuthors.contains($0) == true } ?? false
+                    ),
                     executableOverride: provider.cliExecutablePath,
                     prompt: prompt,
                     workDir: workDir,

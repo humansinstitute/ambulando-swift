@@ -592,7 +592,7 @@ struct CLISDKAdapterTests {
     }
 
     private let handshake = """
-        [ "$*" = "acp --sandbox=false" ] || exit 41
+        [ "$*" = "acp" ] || exit 41
         read -r line; case "$line" in *initialize*) ;; *) exit 42;; esac
         echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
         read -r line; case "$line" in *new*) ;; *) exit 43;; esac
@@ -620,7 +620,9 @@ struct CLISDKAdapterTests {
         #expect(!((try open("b").providerConfig()).defaultApproveAll))
         config.defaultApproveAll = false
         try open("a").setProviderConfig(config)
-        #expect(try open("a").providerConfig() == legacy)
+        let disabled = try open("a").providerConfig()
+        #expect(!disabled.defaultApproveAll)
+        #expect(String(decoding: try JSONEncoder().encode(disabled), as: UTF8.self).contains("\"approveAll\":false"))
     }
 
     @Test(arguments: BYOCLIKind.allCases)
@@ -649,10 +651,10 @@ struct CLISDKAdapterTests {
             echo '{"type":"step_finish","part":{"reason":"stop"}}'
             """
         case .antigravity:
-            script = handshake.replacingOccurrences(of: "--sandbox=false", with: "--sandbox=false --dangerously-skip-permissions") + """
+            script = handshake + """
             for session in other s; do
               echo '{"id":9,"method":"session/request_permission","params":{"sessionId":"'"$session"'","options":[{"kind":"allow_always","optionId":"always"},{"kind":"allow_once","optionId":"single"}]}}'
-              read -r line; case "$session-$line" in other-*cancelled*|s-*single*) ;; *) exit 53;; esac
+              read -r line; case "$session-$line" in other-*cancelled*|s-*always*) ;; *) exit 53;; esac
             done
             echo '{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}'
             echo '{"id":3,"result":{"stopReason":"end_turn"}}'

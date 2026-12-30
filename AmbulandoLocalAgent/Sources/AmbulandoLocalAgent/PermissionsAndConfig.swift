@@ -180,11 +180,16 @@ public struct ProviderConfiguration: Codable, Sendable, Equatable {
     public var automaticGrant: Bool?
     public var tinfoilGrantId: String?
     public var tinfoilPayerAccountId: String?
-    // Missing on existing agents. Keep the legacy encoding when disabled.
+    // Missing on legacy agents. An explicit opt-out must survive reload.
     private var approveAll: Bool?
     public var defaultApproveAll: Bool {
         get { approveAll == true }
-        set { approveAll = newValue ? true : nil }
+        set { approveAll = newValue }
+    }
+
+    func automaticCLIApproval(remote: Bool, trustedTrigger: Bool) -> Bool {
+        guard cliKind == .antigravity else { return defaultApproveAll }
+        return approveAll ?? (!remote && unrestrictedLocalExecution && trustedTrigger)
     }
     public var unrestrictedLocalExecution: Bool
     // Optional storage keeps older local configurations decodable.

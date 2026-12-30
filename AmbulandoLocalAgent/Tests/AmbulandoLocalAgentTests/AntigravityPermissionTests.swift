@@ -3,6 +3,23 @@ import Testing
 @testable import AmbulandoLocalAgent
 
 struct AntigravityPermissionTests {
+    @Test func trustedDefault() throws {
+        var config = ProviderConfiguration(mode: .byoCLISDK)
+        config.cliKind = .antigravity
+        #expect(config.automaticCLIApproval(remote: false, trustedTrigger: true))
+        #expect(!config.automaticCLIApproval(remote: true, trustedTrigger: true))
+        #expect(!config.automaticCLIApproval(remote: false, trustedTrigger: false))
+        config.unrestrictedLocalExecution = false
+        #expect(!config.automaticCLIApproval(remote: false, trustedTrigger: true))
+        config.unrestrictedLocalExecution = true
+        config.cliKind = .openCode
+        #expect(!config.automaticCLIApproval(remote: false, trustedTrigger: true))
+        config.cliKind = .antigravity
+        config.defaultApproveAll = false
+        let saved = try JSONDecoder().decode(ProviderConfiguration.self, from: JSONEncoder().encode(config))
+        #expect(!saved.automaticCLIApproval(remote: false, trustedTrigger: true))
+    }
+
     @Test func routing() async throws {
         let process = try ManagedProcess.launch(executable: "/bin/cat", arguments: [], environment: [:], directory: nil)
         defer { process.closeInput() }
@@ -33,8 +50,9 @@ struct AntigravityPermissionTests {
         #expect(auto.permission == nil)
         _ = auto.receive(["id": 13, "method": "session/request_permission",
                           "params": ["sessionId": "current", "options": [options[1]]] as [String: Any]])
-        #expect(auto.permission != nil)
-        auto.resolve(.always)
+        #expect(auto.permission == nil)
+        _ = auto.receive(["id": 14, "method": "session/request_permission",
+                          "params": ["sessionId": "current", "options": [options[0]]] as [String: Any]])
         process.closeInput()
         var responses = [String]()
         for await line in process.lines {
@@ -45,6 +63,6 @@ struct AntigravityPermissionTests {
             }
         }
         #expect(await process.wait() == 0)
-        #expect(responses == ["8 cancelled", "9 one", "10 no", "11 cancelled", "12 one", "13 all"])
+        #expect(responses == ["8 cancelled", "9 one", "10 no", "11 cancelled", "12 all", "13 all", "14 one"])
     }
 }
