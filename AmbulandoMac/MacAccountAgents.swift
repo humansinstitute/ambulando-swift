@@ -52,6 +52,8 @@ final class MacAccountAgents {
     private(set) var blocked = [String: SignedAgentProfile]()
     private(set) var expired = Set<String>()
     private(set) var waiting = Set<String>()
+    private var homeClients = [String: LocalAgentHostClient]()
+    private(set) var localChanges = Set<String>()
     private(set) var managementError = false
 
     private func refreshManagement(_ box: AgentMailbox, connection: ConnectionRecord, owner: String,
@@ -92,8 +94,9 @@ final class MacAccountAgents {
                         waiting.remove(key)
                     } else { expired.remove(key) }
                     if let snapshot {
+                        if localChanges.contains(key), signedProfiles[key]?.base == snapshot.base { localChanges.remove(key) }
                         if let previous = signedProfiles[key], snapshot.revision < previous.revision { throw SignedAgentProfile.Failure.invalid }
-                        if signedProfiles[key] != snapshot { signedProfiles[key] = snapshot }
+                        if !localChanges.contains(key), signedProfiles[key] != snapshot { signedProfiles[key] = snapshot }
                         if desiredProfiles[key] != edit?.value { desiredProfiles[key] = edit?.value }
                         if edit?.value.request == snapshot.request { waiting.remove(key) }
                     }
@@ -101,7 +104,7 @@ final class MacAccountAgents {
                     guard !cachedOnly, queued == nil, let local = locals.first(where: { $0.2 == entry.agent && AmbulandoCore.SHA256Hex.of($0.0.deviceId) == entry.snapshot.host }),
                           snapshot?.revision != UInt64.max else { continue }
                     let pending = edit.flatMap { tooOld || $0.value.request == snapshot?.request ? nil : $0 }
-                    guard pending != nil || heartbeat || snapshot == nil || (!controls && snapshot?.base != local.3.base) else { continue }
+                    guard pending != nil || localChanges.contains(key) || heartbeat || snapshot == nil || (!controls && snapshot?.base != local.3.base) else { continue }
                     let state = try await local.1.state()
                     guard active(), let target = targets.first(where: { candidate in
                         candidate.agent == entry.agent && (pending?.value.target ?? snapshot?.target ?? candidate) == candidate &&
@@ -114,11 +117,15 @@ final class MacAccountAgents {
                         guard let enabled = model.enabledWorkspaceEntries.first(where: {
                             $0.connection.id == connection.id && $0.boundary.workspaceId == target.workspace &&
                             $0.boundary.appNpub == target.app && $0.workspace.ownerNpub == connection.signerNpub
-                        }), let runtime = enabled.runtime, let typed = runtime.typedInbox,
-                           let ownerActor = try await runtime.store.reader.members(workspaceId: target.workspace)
-                            .first(where: { $0.npub == connection.signerNpub })?.actorId.lowercased() else { throw IdentityError.locked }
-                        let store = try typed.agentWorkspaceTables(ownerActorId: ownerActor)
-                        let members = try await store.memberNpubs()
+                            && $0.boundary.origin == target.origin && $0.boundary.signerNpub == connection.signerNpub
+                        }), let runtime = enabled.runtime else { throw IdentityError.locked }
+                        // Generic workspaces have no typed Inbox. Use the same live membership API
+                        // over the installation's workspace-scoped transport for both workspace types.
+                        let api = TowerAPI(client: TowerClient(origin: try TowerOrigin(target.origin),
+                            transport: runtime.sync.transport, signer: runtime.sync.identity))
+                        let rows = try await api.members(workspaceId: target.workspace, appNpub: target.app)
+                        guard rows.allSatisfy({ $0.workspaceId == target.workspace }) else { throw IdentityError.locked }
+                        let members = Set(rows.map(\.npub))
                         guard active(), enabled.enabled, enabled.runtime === runtime,
                               members.contains(connection.signerNpub), members.contains(local.0.agentNpub) else { throw IdentityError.locked }
                         if controls && pending.value.name == "addAuthor", pending.value.displayName.components(separatedBy: ",").allSatisfy({ members.contains($0) }) {
@@ -191,6 +198,14 @@ final class MacAccountAgents {
                     guard active() else { return }
                     let reply = try JSONDecoder().decode(AmbulandoCore.NostrEvent.self, from: JSONEncoder().encode(proof))
                     try await box.publishManagement(reply, revision: revision, target: target, controls: controls)
+                    // Only accelerate readback on a matching result. A helper rejecting an
+                    // invalid command must not start an unbounded GET/PUT loop.
+                    let published = try SignedAgentProfile.parse(reply.content, target: target, revision: revision,
+                                                                 snapshot: true, controls: controls)
+                    if active(), pending?.value.request == published.request ||
+                        (localChanges.contains(key) && signedProfiles[key]?.base == published.base) {
+                        requestRefresh()
+                    }
                 } catch {
                     guard active() else { return }
                     failed = true
@@ -212,20 +227,62 @@ final class MacAccountAgents {
         } catch { managementError = true }
     }
 
+    func isHome(_ target: SignedAgentProfile.Target) -> Bool {
+        localHosts[target.agent] == target.host && homeClients[target.agent] != nil
+    }
+
+    private func homeSnapshot(_ client: LocalAgentHostClient, target: SignedAgentProfile.Target,
+                              controls: Bool, revision: UInt64, edit: SignedAgentProfile? = nil) async throws -> SignedAgentProfile {
+        var event: AmbulandoLocalAgent.NostrEvent?
+        if let edit {
+            guard let currentBox, let model = spendingModel, let account, model.agentAccount == account,
+                  let enabled = model.enabledWorkspaceEntries.first(where: {
+                      $0.boundary.origin == target.origin && $0.boundary.appNpub == target.app &&
+                      $0.boundary.workspaceId == target.workspace && $0.workspace.ownerNpub == model.connection?.signerNpub
+                  }), let runtime = enabled.runtime else { throw IdentityError.locked }
+            guard enabled.boundary.signerNpub == model.connection?.signerNpub,
+                  enabled.connection.id == model.connection?.id else { throw IdentityError.locked }
+            let members = try await runtime.store.reader.members(workspaceId: target.workspace)
+            guard members.contains(where: { $0.npub == enabled.workspace.ownerNpub }),
+                  members.contains(where: { $0.npub == AmbulandoCore.NostrKeys.npub(publicKeyHex: target.agent) })
+            else { throw IdentityError.locked }
+            let proof = try await currentBox.signHomeEdit(edit)
+            guard model.agentAccount == account, enabled.enabled, enabled.runtime === runtime,
+                  isHome(target), self.currentBox === currentBox else { throw IdentityError.locked }
+            event = try JSONDecoder().decode(AmbulandoLocalAgent.NostrEvent.self, from: JSONEncoder().encode(proof))
+        }
+        let reply = try await client.management(.init(workspace: target.workspace, app: target.app,
+            snapshotRevision: revision, editRevision: edit?.revision ?? 0, event: event, controls: controls))
+        guard reply.pubkey == target.agent, reply.kind == SignedAgentProfile.kind, reply.tags == SignedAgentProfile.tags,
+              AmbulandoLocalAgent.NostrSerialization.verify(reply) else { throw SignedAgentProfile.Failure.invalid }
+        return try SignedAgentProfile.parse(reply.content, target: target, revision: revision, snapshot: true, controls: controls)
+    }
+
     func signProfile(_ draft: SignedAgentProfile, scope: String?) async throws {
         let key = draft.controls ? "runtime-" + draft.target.agent : draft.target.agent
         guard let account, scope == account, let currentBox, let model = spendingModel, model.agentAccount == account,
-              desiredProfiles[key] == nil || desiredProfiles[key]?.request == signedProfiles[key]?.request || expired.contains(key),
               signedProfiles[key]?.target == draft.target, signedProfiles[key]?.base == draft.base,
               model.enabledWorkspaceEntries.contains(where: { $0.boundary.workspaceId == draft.target.workspace &&
                   $0.boundary.appNpub == draft.target.app && $0.boundary.origin == draft.target.origin }),
               entries.contains(where: { $0.agent == draft.target.agent && $0.hosts.count == 1 && $0.snapshot.host == draft.target.host }),
-              blocked[key] == nil, !waiting.contains(key), (desiredProfiles[key]?.revision ?? 0) < UInt64.max else { throw SignedAgentProfile.Failure.invalid }
+              (desiredProfiles[key]?.revision ?? 0) < UInt64.max else { throw SignedAgentProfile.Failure.invalid }
         var edit = SignedAgentProfile(target: draft.target, revision: (desiredProfiles[key]?.revision ?? 0) + 1,
             base: draft.base, request: UUID().uuidString.lowercased(), status: "pending", name: draft.name,
             displayName: draft.displayName, about: draft.about, instructions: draft.instructions, picture: draft.picture)
         edit.controls = draft.controls
         edit.durable = edit.supportsDurability
+        if edit.homeEditable, isHome(edit.target), let client = homeClients[edit.target.agent], let previous = signedProfiles[key] {
+            defer { requestRefresh() }
+            let result = try await homeSnapshot(client, target: edit.target, controls: edit.controls,
+                                                revision: previous.revision, edit: edit)
+            guard self.currentBox === currentBox, model.agentAccount == account else { return }
+            signedProfiles[key] = result
+            localChanges.insert(key)
+            return
+        }
+        guard blocked[key] == nil, !waiting.contains(key),
+              desiredProfiles[key] == nil || desiredProfiles[key]?.request == signedProfiles[key]?.request || expired.contains(key)
+        else { throw SignedAgentProfile.Failure.invalid }
         try await currentBox.enqueueManagement(edit)
         guard self.account == account else { return }
         waiting.insert(key)
@@ -246,6 +303,9 @@ final class MacAccountAgents {
         legacy = .init()
         current = .init()
         currentKnown = false
+        homeClients = [:]
+        localHosts = [:]
+        localChanges = []
         signedProfiles = [:]
         desiredProfiles = [:]
         blocked = [:]
@@ -372,6 +432,30 @@ final class MacAccountAgents {
         for (row, _, _, _) in locals { verified[row.id] = row.agentNpub }
         let previouslyLinked = linked
         localHosts = Dictionary(locals.map { ($0.2, AmbulandoCore.SHA256Hex.of($0.0.deviceId)) }, uniquingKeysWith: { _, _ in "" })
+        homeClients = Dictionary(locals.map { ($0.2, $0.1) }, uniquingKeysWith: { a, _ in a })
+        // Read the helper before any network work. A restart reconstructs unsent state from its durable receipt.
+        for (_, client, agent, _) in locals {
+            guard let model = spendingModel, let entry = entries.first(where: { $0.agent == agent && $0.hosts.count == 1 }),
+                  localHosts[agent] == entry.snapshot.host, let state = try? await client.state(), active() else { continue }
+            for controls in [true, false] {
+                let key = controls ? "runtime-" + agent : agent
+                let old = signedProfiles[key]
+                guard let binding = state.bindings.first(where: { binding in
+                    binding.enabled && binding.origin == connection.origin && binding.trustedAuthors.first == connection.signerNpub &&
+                    (old == nil || old?.target.workspace == binding.workspaceId) &&
+                    model.enabledWorkspaceEntries.contains { $0.connection.id == connection.id &&
+                        $0.boundary.workspaceId == binding.workspaceId && $0.boundary.appNpub == binding.appNpub }
+                }) else { continue }
+                let target = SignedAgentProfile.Target(origin: connection.origin, owner: owner, host: entry.snapshot.host,
+                    agent: agent, workspace: binding.workspaceId, app: binding.appNpub)
+                if let result = try? await homeSnapshot(client, target: target, controls: controls, revision: old?.revision ?? 1),
+                   active(), signedProfiles[key] == old, old?.base != result.base {
+                    signedProfiles[key] = result
+                    localChanges.insert(key)
+                }
+            }
+        }
+        guard active() else { return }
         if linked != verified { linked = verified }
         if unbound != available { unbound = available }
 
@@ -398,7 +482,18 @@ final class MacAccountAgents {
             currentFailed = true
         }
         guard active() else { return }
-        let freshLegacy = try await boxes.legacy.refresh(deliver: { _ in false })
+        let freshLegacy: AgentMailbox.State
+        do { freshLegacy = try await boxes.legacy.refresh(deliver: { _ in false }) }
+        catch {
+            guard active() else { return }
+            // Legacy roster failure must not starve signed v3 requests and receipts.
+            do {
+                try await refreshManagement(boxes.current, connection: connection, owner: owner, locals: locals,
+                                            heartbeat: heartbeat, active: active)
+                if active() { managementError = false }
+            } catch { if active() { managementError = true } }
+            throw error
+        }
         guard active() else { return }
         apply(legacy: freshLegacy, current: fresh, known: known)
         let failed = freshLegacy.deliveryFailed || fresh.deliveryFailed || currentFailed
@@ -961,7 +1056,7 @@ private struct SignedProfileForm: View {
             LabeledContent("Host", value: roster.presence(entry, now: Date()))
             LabeledContent("Workspace", value: snapshot.target.workspace)
             ManagementDelivery(key: entry.agent, roster: roster)
-            LabeledContent("Signed receipt", value: pending ? "Pending" : snapshot.status.capitalized)
+            LabeledContent("Remote receipt", value: pending ? "Pending" : snapshot.status.capitalized)
             if roster.managementError { Text("Sync failed. Showing the last verified settings.").foregroundStyle(.orange) }
             if pending, let desired, desired.target == snapshot.target, desired.request != snapshot.request {
                 DisclosureGroup("Pending signed changes") {
@@ -997,7 +1092,7 @@ private struct SignedProfileForm: View {
                             do { try await roster.signProfile(edit, scope: scope); draft = nil }
                             catch { failed = true }
                         }
-                    }.disabled(saving || pending || !session.matches(snapshot))
+                    }.disabled(saving || (pending && !roster.isHome(snapshot.target)) || !session.matches(snapshot))
                 }
             } else {
                 LabeledContent("Name", value: snapshot.name)
@@ -1006,7 +1101,7 @@ private struct SignedProfileForm: View {
                 Text(snapshot.about)
                 if !snapshot.instructions.isEmpty { Text(snapshot.instructions) }
                 Button("Edit") { failed = false; draft = ProfileEditSession(snapshot) }
-                    .disabled(pending || scope != roster.account || entry.hosts.count != 1)
+                    .disabled((pending && !roster.isHome(snapshot.target)) || scope != roster.account || entry.hosts.count != 1)
             }
         }
     }
@@ -1032,13 +1127,19 @@ struct MacAccountControls: View {
         roster.waiting.contains(key) || (!roster.expired.contains(key) && roster.desiredProfiles[key].map { $0.request != snapshot?.request } == true)
     }
 
+    private func locked(_ action: SignedAgentProfile.Action) -> Bool {
+        guard let snapshot else { return true }
+        return pending && !(roster.isHome(snapshot.target) &&
+            snapshot.command(action, argument: "", subject: "", sequence: 1).homeEditable)
+    }
+
     private func action(_ title: String, _ action: SignedAgentProfile.Action, argument: String = "", subject: String = "") -> some View {
         Button(title) { submit(action, argument: argument, subject: subject) }
-        .disabled(pending || submitting || entry.hosts.count != 1 || roster.account != scope)
+        .disabled(locked(action) || submitting || entry.hosts.count != 1 || roster.account != scope)
     }
 
     private func submit(_ action: SignedAgentProfile.Action, argument: String, subject: String = "") {
-        guard let snapshot, !pending, !submitting else { return }
+        guard let snapshot, !locked(action), !submitting else { return }
         let edit = snapshot.command(action, argument: argument, subject: subject, sequence: 1)
         submitting = true
         failed = false
@@ -1061,6 +1162,36 @@ struct MacAccountControls: View {
 
     @ViewBuilder private func access(_ snapshot: SignedAgentProfile) -> some View {
         if let runtime = snapshot.runtime {
+            Text("Folder access").font(.headline)
+            ForEach(runtime.folders.keys.sorted(), id: \.self) { path in
+                LabeledContent(path, value: runtime.folders[path] ?? "")
+                HStack {
+                    if runtime.folders[path] != "read_only" {
+                        action("Make read only", .folder, argument: "read_only", subject: path)
+                    }
+                    if runtime.folders[path] == "read_only" {
+                        action("Allow changes", .folder, argument: "read_write", subject: path)
+                    }
+                    action("Remove access", .folder, argument: "remove", subject: path)
+                }
+            }
+            HStack {
+                TextField("Absolute folder path on the home Mac", text: $folder).textFieldStyle(.roundedBorder)
+                if roster.isHome(snapshot.target) {
+                    Button("Choose folder…") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseFiles = false
+                        panel.canChooseDirectories = true
+                        panel.allowsMultipleSelection = false
+                        if panel.runModal() == .OK, let url = panel.url { folder = url.path }
+                    }
+                }
+            }
+            HStack {
+                action("Grant read only", .folder, argument: "read_only", subject: folder)
+                action("Grant read and write", .folder, argument: "read_write", subject: folder)
+            }.disabled(!folder.hasPrefix("/"))
+            Text("Use an existing folder in your home directory. Grant macOS permissions on the home Mac.")
             Section("Workspaces") {
                 if let ids = runtime.workspaces {
                     ForEach(ids, id: \.self) { id in
@@ -1116,25 +1247,6 @@ struct MacAccountControls: View {
             } else {
                 Text("Enable the management workspace as its owner to edit trusted authors.")
             }
-            Text("Folders").font(.headline)
-            ForEach(runtime.folders.keys.sorted(), id: \.self) { path in
-                LabeledContent(path, value: runtime.folders[path] ?? "")
-                HStack {
-                    if runtime.folders[path] != "read_only" {
-                        action("Make read only", .folder, argument: "read_only", subject: path)
-                    }
-                    if runtime.folders[path] == "read_only" {
-                        action("Allow changes", .folder, argument: "read_write", subject: path)
-                    }
-                    action("Remove access", .folder, argument: "remove", subject: path)
-                }
-            }
-            TextField("Absolute folder path on the home Mac", text: $folder)
-            HStack {
-                action("Grant read only", .folder, argument: "read_only", subject: folder)
-                action("Grant read and write", .folder, argument: "read_write", subject: folder)
-            }.disabled(!folder.hasPrefix("/"))
-            Text("Use an existing folder in your home directory. Grant macOS permissions on the home Mac.")
         }
     }
 
@@ -1309,10 +1421,15 @@ struct MacAccountControls: View {
         if let snapshot, snapshot.target.host == entry.snapshot.host, snapshot.runtime != nil {
             Section("Home Mac · " + entry.snapshot.machine) {
                 ManagementDelivery(key: key, roster: roster)
-                LabeledContent("Signed receipt", value: pending ? "Pending" : snapshot.status.capitalized)
-                if failed { Text("Could not sign or queue the command. Refresh and try again.").foregroundStyle(.red) }
-                if roster.managementError { Text("Sync failed. Last verified state shown.").foregroundStyle(.orange) }
-                if tab != .activity { Text("Signed settings sync through NStack and apply when the home Mac reconnects. Start, stop and workspace commands expire after three minutes.").font(.caption) }
+                LabeledContent("Remote receipt", value: pending ? "Pending" : snapshot.status.capitalized)
+                if pending, let request = roster.desiredProfiles[key] {
+                    LabeledContent("Waiting for home Mac", value: request.name)
+                }
+                if failed { Text("Could not apply the change. Check folder permissions, workspace membership and the helper version, then retry.").foregroundStyle(.red) }
+                if roster.managementError { Text("Settings sync failed. Check the home Mac and workspace connection, then retry.").foregroundStyle(.orange) }
+                if roster.isHome(snapshot.target) {
+                    Text("Folder changes apply on this Mac immediately. Signed settings sync in the background.").font(.caption)
+                } else if tab != .activity { Text("Signed settings sync through NStack and apply when the home Mac reconnects. Start, stop and workspace commands expire after three minutes.").font(.caption) }
                 switch tab {
                 case .overview:
                     overview(snapshot)
@@ -1327,7 +1444,10 @@ struct MacAccountControls: View {
                 }
             }.disabled(checkingProvider || scope == nil || roster.account != scope || model.agentAccount != scope)
         } else if tab == .access {
-            Text("Waiting for signed access settings from the home Mac.")
+            Section("Folder access") {
+                Text("Waiting for verified settings. Check that the home Mac helper is running and the workspace is enabled.")
+                Button("Retry settings sync") { roster.requestRefresh() }
+            }
         }
     }
 }
@@ -1336,6 +1456,11 @@ private struct ManagementDelivery: View {
     let key: String
     let roster: MacAccountAgents
     var body: some View {
+        if roster.localChanges.contains(key) { Text("Saved on this Mac · sync pending").font(.caption) }
+        if roster.managementError || roster.waiting.contains(key) || roster.localChanges.contains(key) ||
+            roster.desiredProfiles[key]?.request != nil && roster.desiredProfiles[key]?.request != roster.signedProfiles[key]?.request {
+            Button("Retry settings sync") { roster.requestRefresh() }
+        }
         if roster.blocked[key] != nil {
             Text("The queued change expired or another edit arrived first. Review the latest host settings before signing again.")
             Button("Discard queued change", role: .destructive) { Task { await roster.discardBlocked(key) } }

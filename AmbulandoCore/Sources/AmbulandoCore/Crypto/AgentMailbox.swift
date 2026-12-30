@@ -365,6 +365,12 @@ extension AgentMailbox {
         try await putManagement(sealedManagement(proof, key: key, revision: revision, target: target))
     }
 
+    public func signHomeEdit(_ edit: ManagementProfile) async throws -> NostrEvent {
+        guard edit.homeEditable, edit.target.owner == owner, edit.target.origin == managementOrigin else { throw Self.invalid }
+        return try await identity.signForBrowser(.init(kind: ManagementProfile.kind, tags: ManagementProfile.homeTags,
+            content: edit.content()), expectedPublicKey: owner)
+    }
+
     public func enqueueManagement(_ edit: ManagementProfile) async throws {
         guard edit.status == "pending", edit.target.owner == owner else { throw Self.invalid }
         let proof = try await identity.signForBrowser(.init(kind: ManagementProfile.kind, tags: ManagementProfile.tags,

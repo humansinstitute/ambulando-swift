@@ -5,6 +5,11 @@ public struct ManagementProfile: Sendable, Equatable {
     public static let namespace = "ambulando-agents-v3"
     public static let kind = 4279619
     public static let tags = [["protocol", "org.ambulando.management.v1"]]
+    // IPC only. Mailbox readers reject these proofs even when signed by the owner.
+    public static let homeTags = tags + [["delivery", "home-mac"]]
+    public var homeEditable: Bool {
+        supportsDurability && (!controls || !["addAuthor", "provider"].contains(name))
+    }
     public enum Failure: Error { case invalid }
     public struct Target: Sendable, Equatable {
         public let origin, owner, host, agent, workspace, app: String

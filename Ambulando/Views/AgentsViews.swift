@@ -558,6 +558,9 @@ extension AgentsView {
                     if !status.isEmpty { Text(status).font(.amb(.caption).weight(.semibold)).foregroundStyle(MacAgentStatusColor.of(status)) }
                 }
                 Spacer()
+                if row.owned != nil, shown != .access {
+                    Button("Folder access") { tab = .access }
+                }
                 if let channel = existingChat(npub) {
                     Button("Open chat") { model.openInChat(channelId: channel.id) }
                 }
@@ -600,7 +603,6 @@ extension AgentsView {
                     }
                 }
                 if shown == .activity { activities(value.activity.filter { $0.agentNpub == npub }, value, now) }
-                if shown == .access, let installed { workspaceAccess(installed) }
                 if let owned = row.owned {
                     MacAccountControls(entry: owned, tab: shown, roster: ui.accountAgents, scope: model.agentAccount)
                         .id(owned.snapshot.id)
@@ -611,6 +613,7 @@ extension AgentsView {
                         }
                     }
                 }
+                if shown == .access, let installed { workspaceAccess(installed) }
                 if shown == .advanced, let npub {
                     MacAgentKeyRow(npub: npub)
                     if let local = row.local, localLinked, row.owned != nil {

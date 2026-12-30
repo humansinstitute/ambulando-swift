@@ -113,8 +113,8 @@ final class ManagementWireTests: XCTestCase {
         let runtime = try ManagementProfile.parse(live.content, target: target, revision: 1, snapshot: true, controls: true)
         XCTAssertEqual(runtime.runtime?.enrolled, 1)
         XCTAssertFalse(live.content.contains("Fixture"))
-        func control(_ edit: ManagementProfile, verified: String? = nil, age: Int64 = 0) throws -> ManagementCommand {
-            let proof = try NostrSerialization.sign(template: .init(kind: ManagementProfile.kind, tags: ManagementProfile.tags,
+        func control(_ edit: ManagementProfile, verified: String? = nil, age: Int64 = 0, home: Bool = false) throws -> ManagementCommand {
+            let proof = try NostrSerialization.sign(template: .init(kind: ManagementProfile.kind, tags: home ? ManagementProfile.homeTags : ManagementProfile.tags,
                 content: edit.content(), createdAt: Int64(Date().timeIntervalSince1970) - age), secretScalar: secret)
             return ManagementCommand(workspace: target.workspace, app: target.app, snapshotRevision: edit.revision + 1,
                 editRevision: edit.revision, event: proof, controls: true, verifiedMember: verified)
@@ -286,5 +286,16 @@ final class ManagementWireTests: XCTestCase {
         XCTAssertFalse(try claude.content().contains("fixture-byo"))
         XCTAssertEqual(claude.status, "rejected")
         XCTAssertEqual(claude.runtime?.provider, ready.runtime?.provider)
+        let local = try control(claude.command(.internet, argument: "off", subject: "", sequence: 1), home: true)
+        let homeResult = try await submit(local)
+        XCTAssertNotEqual(homeResult.base, claude.base)
+        XCTAssertEqual(homeResult.request, claude.request)
+        do { _ = try await submit(local); XCTFail("Local replay") } catch {}
+        let next = try await submit(control(homeResult.command(.internet, argument: "off", subject: "", sequence: 26)))
+        XCTAssertEqual(next.status, "applied")
+        let localRemoval = try control(next.command(.folder, argument: "remove", subject: grant.canonicalPath, sequence: 1), home: true)
+        let localRemoved = try await submit(localRemoval)
+        XCTAssertNil(localRemoved.runtime?.folders[grant.canonicalPath])
+        XCTAssertEqual(localRemoved.request, next.request)
     }
 }

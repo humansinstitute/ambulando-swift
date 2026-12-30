@@ -2474,13 +2474,19 @@ extension LocalAgentHostEngine {
             if let proof = command.event {
                 let now = Int64(Date().timeIntervalSince1970)
                 guard proof.pubkey == receipt.owner, proof.kind == ManagementProfile.kind,
-                      proof.tags == ManagementProfile.tags, proof.created_at <= now,
+                      (proof.tags == ManagementProfile.tags || proof.tags == ManagementProfile.homeTags), proof.created_at <= now,
                       proof.content.utf8.count <= 48000, NostrSerialization.verify(proof),
-                      command.editRevision > (receipt.managementRevision ?? 0) else { throw invalid }
+                      proof.tags == ManagementProfile.homeTags || command.editRevision > (receipt.managementRevision ?? 0) else { throw invalid }
                 let edit = try ManagementProfile.parse(proof.content, target: target, revision: command.editRevision, snapshot: false)
                 guard edit.durable || proof.created_at >= now - 86400, receipt.managementRequest != edit.request else { throw invalid }
-                receipt.managementRevision = edit.revision
-                receipt.managementRequest = edit.request
+                let home = proof.tags == ManagementProfile.homeTags
+                if home {
+                    guard edit.homeEditable, proof.created_at >= now - 60, edit.base == version() else { throw invalid }
+                } else {
+                    receipt.managementRevision = edit.revision
+                    receipt.managementRequest = edit.request
+                }
+                let previousStatus = receipt.managementStatus
                 if edit.base != version() {
                     receipt.managementStatus = "conflict"
                 } else {
@@ -2492,6 +2498,7 @@ extension LocalAgentHostEngine {
                     receipt.generation = UUID()
                     receipt.managementStatus = "applied"
                 }
+                if home { receipt.managementStatus = previousStatus }
                 try saveReceipt(receipt, create: false)
             }
             let snapshot = ManagementProfile(target: target, revision: command.snapshotRevision,
@@ -2566,7 +2573,7 @@ extension LocalAgentHostEngine {
         var authorization: String?
         if let proof = command.event {
             let now = Int64(Date().timeIntervalSince1970)
-            guard proof.pubkey == receipt.owner, proof.kind == ManagementProfile.kind, proof.tags == ManagementProfile.tags,
+            guard proof.pubkey == receipt.owner, proof.kind == ManagementProfile.kind, (proof.tags == ManagementProfile.tags || proof.tags == ManagementProfile.homeTags),
                   proof.created_at <= now, proof.content.utf8.count <= 48000,
                   NostrSerialization.verify(proof) else { throw invalid }
             let edit = try ManagementProfile.parse(proof.content, target: target, revision: command.editRevision,
@@ -2575,6 +2582,14 @@ extension LocalAgentHostEngine {
             let before = try project(routerReady: routerReady)
             let destination = edit.displayName
             let connected = before.workspaces?.contains(destination) == true
+            let home = proof.tags == ManagementProfile.homeTags
+            let previousStatus = receipt.controlsStatus
+            if home {
+                // The signed base includes a random generation rotated on every successful edit.
+                // Preserve the independent remote sequence and acknowledgement across local writes.
+                guard edit.homeEditable, proof.created_at >= now - 60, command.completedWorkspaceEvent == nil,
+                      edit.base == (try base(before, receipt.generation)) else { throw invalid }
+            }
             if let completed = command.completedWorkspaceEvent {
                 guard completed == proof.id, receipt.workspaceReservation == completed,
                       receipt.controlsRevision == edit.revision, receipt.controlsRequest == edit.request,
@@ -2584,10 +2599,12 @@ extension LocalAgentHostEngine {
                 receipt.controlsStatus = "applied"
                 receipt.generation = UUID()
             } else {
-                guard command.editRevision > (receipt.controlsRevision ?? 0), receipt.controlsRequest != edit.request else { throw invalid }
-                receipt.workspaceReservation = nil
-                receipt.controlsRevision = edit.revision
-                receipt.controlsRequest = edit.request
+                if !home {
+                    guard command.editRevision > (receipt.controlsRevision ?? 0), receipt.controlsRequest != edit.request else { throw invalid }
+                    receipt.workspaceReservation = nil
+                    receipt.controlsRevision = edit.revision
+                    receipt.controlsRequest = edit.request
+                }
                 if edit.base != (try base(before, receipt.generation)) {
                     receipt.controlsStatus = "conflict"
                 } else if action == .enrolWorkspace || action == .revokeWorkspace {
@@ -2615,6 +2632,10 @@ extension LocalAgentHostEngine {
                         receipt.controlsStatus = "rejected"
                     }
                 }
+            }
+            if home {
+                guard effect != nil else { throw invalid }
+                receipt.controlsStatus = previousStatus
             }
             try saveReceipt(receipt, create: false)
         }
