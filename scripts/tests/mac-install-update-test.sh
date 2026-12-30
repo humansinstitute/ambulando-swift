@@ -15,7 +15,18 @@ git init -q -b main "$tmp/upstream"
 cd "$tmp/upstream"
 git config --global user.name Fixture
 git config --global user.email fixture@example.org
-mkdir scripts
+export AMBULANDO_INSTALL_DIR=$tmp/Applications
+mkdir scripts Ambulando.xcodeproj
+cat > Ambulando.xcodeproj/project.pbxproj <<'EOF'
+isa = XCBuildConfiguration;
+CURRENT_PROJECT_VERSION = 40;
+PRODUCT_BUNDLE_IDENTIFIER = studio.otherstuff.ambulando.mac;
+name = Debug;
+isa = XCBuildConfiguration;
+CURRENT_PROJECT_VERSION = 41;
+PRODUCT_BUNDLE_IDENTIFIER = studio.otherstuff.ambulando.mac;
+name = Release;
+EOF
 cp "$repo/scripts/mac-install.sh" scripts/
 print 'build/' > .gitignore
 git add .
@@ -25,6 +36,7 @@ git clone -q . "$tmp/client"
 sed -i '' '2i\
 print reloaded-installer
 ' scripts/mac-install.sh
+sed -i '' 's/41;/42;/' Ambulando.xcodeproj/project.pbxproj
 git commit -qam update
 cd "$tmp/client"
 attempt() {
@@ -45,6 +57,11 @@ refuse
 git rm -qf local
 attempt --no-open
 [[ -e $tmp/reached-xcode && $output == *reloaded-installer* && $(git rev-parse HEAD) == $(git -C ../upstream rev-parse HEAD) ]]
+[[ $output == *"Installed build: not installed"*"Target build: 42"* ]]
+mkdir -p "$AMBULANDO_INSTALL_DIR/Ambulando.app/Contents"
+/usr/libexec/PlistBuddy -c 'Add :CFBundleVersion string 39' "$AMBULANDO_INSTALL_DIR/Ambulando.app/Contents/Info.plist"
+attempt --no-open
+[[ $output == *"Installed build: 39"*"Target build: 42"* ]]
 git switch -q --detach
 refuse
 attempt --package --no-install

@@ -135,6 +135,22 @@ print_dpk_setup_hint() {
 }
 
 [[ $(uname -s) == Darwin ]] || fail "macOS is required."
+# Resolve target install path early so we can refuse downgrading an existing Data Protection Keychain install before building.
+target="" dest=""
+if (( install )); then
+    if [[ -n ${AMBULANDO_INSTALL_DIR:-} ]]; then
+        target=$AMBULANDO_INSTALL_DIR
+    elif [[ -w /Applications ]]; then
+        target=/Applications
+    else
+        target=$HOME/Applications
+    fi
+    if (( isolated )) && [[ -z ${AMBULANDO_INSTALL_DIR:-} || ${target:A} == /Applications || ${target:A} == ${HOME:A}/Applications ]]; then
+        fail "--isolated needs a disposable AMBULANDO_INSTALL_DIR outside Applications."
+    fi
+    dest=$target/Ambulando.app
+fi
+
 # Only installation follows main. Release jobs package a specific checkout.
 check_checkout() {
     local changes
@@ -151,6 +167,13 @@ fetch_main() {
 }
 
 if (( install && ! preflight && ! check_signing )); then
+    current_build="not installed"
+    if [[ -d $dest ]]; then
+        current_build=$(plist_value "$dest" CFBundleVersion) || current_build=unknown
+        [[ $current_build == <-> ]] || current_build=unknown
+    fi
+    print -r -- "==> Installed build: $current_build ($dest)"
+    print "==> Checking main for the target build..."
     stage="updating main"
     check_checkout
     fetch_main
@@ -163,6 +186,19 @@ if (( install && ! preflight && ! check_signing )); then
             fail "Cannot safely fast-forward main."
         # Reload the updated script and its options.
         exec /bin/zsh "$ROOT/scripts/mac-install.sh" "$@"
+    fi
+    # Read the refreshed Mac Release configuration without starting Xcode.
+    target_build=$(awk -v id="$EXPECTED_APP_BUNDLE_ID" '
+        $1 == "isa" && $3 == "XCBuildConfiguration;" { build = bundle = "" }
+        $1 == "CURRENT_PROJECT_VERSION" { build = $3; sub(/;$/, "", build) }
+        $1 == "PRODUCT_BUNDLE_IDENTIFIER" { bundle = $3 }
+        $1 == "name" && $3 == "Release;" && bundle == id ";" { print build; exit }
+    ' Ambulando.xcodeproj/project.pbxproj 2>/dev/null) || target_build=unknown
+    [[ $target_build == <-> ]] || target_build=unknown
+    print "==> Target build: $target_build"
+    if [[ -t 0 ]]; then
+        print "==> Starting in 5 seconds. Press Ctrl+C to cancel."
+        sleep 5
     fi
     print "==> Building main at $source_commit"
 fi
@@ -199,22 +235,6 @@ begin_phase identity
 stage="checking signing identity and vault signing mode"
 source "$ROOT/scripts/mac-dp-keychain-sign.sh"
 [[ -f "$ROOT/scripts/build-diagnostics.sh" ]] && source "$ROOT/scripts/build-diagnostics.sh"
-
-# Resolve target install path early so we can refuse downgrading an existing Data Protection Keychain install before building.
-target="" dest=""
-if (( install )); then
-    if [[ -n ${AMBULANDO_INSTALL_DIR:-} ]]; then
-        target=$AMBULANDO_INSTALL_DIR
-    elif [[ -w /Applications ]]; then
-        target=/Applications
-    else
-        target=$HOME/Applications
-    fi
-    if (( isolated )) && [[ -z ${AMBULANDO_INSTALL_DIR:-} || ${target:A} == /Applications || ${target:A} == ${HOME:A}/Applications ]]; then
-        fail "--isolated needs a disposable AMBULANDO_INSTALL_DIR outside Applications."
-    fi
-    dest=$target/Ambulando.app
-fi
 
 explicit_identity_set=0
 [[ -n ${AMBULANDO_SIGN_IDENTITY:-} ]] && explicit_identity_set=1
