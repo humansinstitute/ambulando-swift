@@ -76,6 +76,31 @@ public protocol AgentControlHostTransport: Sendable {
     func stream(_ request: URLRequest) async throws -> (HTTPURLResponse, AsyncThrowingStream<String, Error>)
 }
 
+/// URLSession's lines sequence can discard empty lines. SSE requires them
+/// to dispatch a frame, even when the connection stays open indefinitely.
+struct ControlStreamDecoder {
+    static let limit = 16 * 1024
+    private var line = [UInt8]()
+    private var frameSize = 0
+
+    mutating func consume(_ byte: UInt8) throws -> String? {
+        guard frameSize < Self.limit else { throw URLError(.dataLengthExceedsMaximum) }
+        frameSize += 1
+        guard byte == 10 else {
+            line.append(byte)
+            return nil
+        }
+        if line.last == 13 { line.removeLast() }
+        if line.isEmpty { frameSize = 0 }
+        defer { line.removeAll(keepingCapacity: true) }
+        guard let text = String(bytes: line, encoding: .utf8) else { throw URLError(.cannotDecodeContentData) }
+        return text
+    }
+
+    // A non-SSE HTTP error can be a JSON body without a trailing newline.
+    var errorBodyTail: String { String(decoding: line, as: UTF8.self) }
+}
+
 public final class URLSessionAgentControlHostTransport: AgentControlHostTransport, @unchecked Sendable {
     private let session: URLSession
 
@@ -104,18 +129,31 @@ public final class URLSessionAgentControlHostTransport: AgentControlHostTranspor
         guard let http = response as? HTTPURLResponse else {
             throw LocalAgentError.message("Invalid SSE response from NStack agent control plane.")
         }
-        let lineStream = AsyncThrowingStream<String, Error> { continuation in
+        let lineStream = AsyncThrowingStream<String, Error>(bufferingPolicy: .bufferingOldest(512)) { continuation in
             let task = Task {
                 do {
-                    for try await line in bytes.lines {
-                        continuation.yield(line)
+                    defer { bytes.task.cancel() }
+                    var decoder = ControlStreamDecoder()
+                    for try await byte in bytes {
+                        guard let line = try decoder.consume(byte) else { continue }
+                        switch continuation.yield(line) {
+                        case .enqueued: break
+                        case .terminated: return
+                        default: throw URLError(.dataLengthExceedsMaximum)
+                        }
+                    }
+                    if http.statusCode != 200, !decoder.errorBodyTail.isEmpty {
+                        continuation.yield(decoder.errorBodyTail)
                     }
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
                 }
             }
-            continuation.onTermination = { _ in task.cancel() }
+            continuation.onTermination = { _ in
+                task.cancel()
+                bytes.task.cancel()
+            }
         }
         return (http, lineStream)
     }
@@ -347,8 +385,13 @@ public actor AgentControlPlaneClient {
             throw Self.classifyHTTPError(status: http.statusCode, data: Data(collected.utf8))
         }
 
-        return AsyncThrowingStream { continuation in
+        return AsyncThrowingStream(bufferingPolicy: .bufferingOldest(1024)) { continuation in
             let task = Task {
+                func emit(_ event: AgentControlStreamEvent) throws {
+                    guard case .enqueued = continuation.yield(event) else {
+                        throw URLError(.dataLengthExceedsMaximum)
+                    }
+                }
                 var eventName = ""
                 var dataLines: [String] = []
                 do {
@@ -361,21 +404,21 @@ public actor AgentControlPlaneClient {
                                 case "ready":
                                     let obj = (try? JSONSerialization.jsonObject(with: payloadData)) as? [String: Any]
                                     let cur = (obj?["cursor"] as? NSNumber).map { String($0.int64Value) } ?? (obj?["cursor"] as? String)
-                                    continuation.yield(.ready(cursor: cur, sessionExpiresAt: obj?["session_expires_at"] as? String))
+                                    try emit(.ready(cursor: cur, sessionExpiresAt: obj?["session_expires_at"] as? String))
                                 case "event":
                                     if let notice = try? AgentControlStreamNotice.parse(data: payloadData) {
-                                        continuation.yield(.event(notice))
+                                        try emit(.event(notice))
                                     }
                                 case "session_expired":
                                     let obj = (try? JSONSerialization.jsonObject(with: payloadData)) as? [String: Any]
                                     let cur = (obj?["cursor"] as? NSNumber).map { String($0.int64Value) } ?? (obj?["cursor"] as? String)
-                                    continuation.yield(.sessionExpired(cursor: cur))
+                                    try emit(.sessionExpired(cursor: cur))
                                     continuation.finish()
                                     return
                                 case "error":
                                     let obj = (try? JSONSerialization.jsonObject(with: payloadData)) as? [String: Any]
                                     let code = (obj?["code"] as? String) ?? (obj?["error"] as? String) ?? "stream_error"
-                                    continuation.yield(.terminalError(code: code))
+                                    try emit(.terminalError(code: code))
                                     continuation.finish()
                                     return
                                 default:

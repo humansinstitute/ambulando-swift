@@ -1,6 +1,7 @@
 import AmbulandoSyncCrypto
 import Darwin
 import Foundation
+import Network
 import P256K
 import SQLite3
 import Testing
@@ -688,6 +689,131 @@ struct AgentControlHostTests {
         await #expect(throws: AgentControlCryptoError.rollbackDetected(field: "current_epoch", incoming: 3, floor: 5)) {
             _ = try await client.fetchSnapshot()
         }
+    }
+
+    @Test func fragmentedStreamPreservesDelimitersAndBoundsIncompleteFrames() throws {
+        let chunks = ["event: ready\r", "\nda", "ta: {}\r\n\r", "\nevent: event\n", "data: {}\n", "\n",
+                      "event: error\ndata: {\"code\":\"access_revoked\"}\n", "\r"]
+        var decoder = ControlStreamDecoder()
+        var lines = [String]()
+        for chunk in chunks {
+            for byte in chunk.utf8 {
+                if let line = try decoder.consume(byte) { lines.append(line) }
+            }
+        }
+        #expect(lines == ["event: ready", "data: {}", "", "event: event", "data: {}", "",
+                          "event: error", "data: {\"code\":\"access_revoked\"}"])
+        // Neither a partial line nor complete data lines without a blank line dispatch at EOF.
+        #expect(lines.filter { $0.isEmpty }.count == 2)
+        for fragment in ["x", "data: x\n"] {
+            var bounded = ControlStreamDecoder()
+            #expect(throws: URLError.self) {
+                for _ in 0...ControlStreamDecoder.limit {
+                    for byte in fragment.utf8 { _ = try bounded.consume(byte) }
+                }
+            }
+        }
+    }
+
+    // Keep the SSE response open until teardown. Only the wake-triggered second
+    // snapshot releases the revocation frame, so EOF cannot drive either event.
+    private final class StreamServer: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "agent-control.loopback")
+        private let listener: NWListener
+        private var streams: [NWConnection] = []
+        private var snapshots = 0
+        private let body: Data
+        private let noWrap: Data
+        var counts: (Int, Int) { queue.sync { (streams.count, snapshots) } }
+
+        init(_ snapshot: AgentControlSnapshot) throws {
+            body = try JSONEncoder().encode(snapshot)
+            var obj = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            obj.removeValue(forKey: "my_key_wrap")
+            noWrap = try JSONSerialization.data(withJSONObject: obj)
+            let params = NWParameters.tcp
+            params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+            listener = try NWListener(using: params)
+        }
+
+        func start() async throws -> String {
+            listener.newConnectionHandler = { [weak self] connection in
+                guard let self else { return }
+                connection.start(queue: self.queue)
+                self.read(connection, Data())
+            }
+            listener.start(queue: queue)
+            for _ in 0..<200 {
+                if let port = listener.port, port.rawValue != 0 { return "http://127.0.0.1:\(port.rawValue)" }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            throw URLError(.timedOut)
+        }
+
+        func stop() {
+            queue.sync {
+                listener.cancel()
+                streams.forEach { $0.cancel() }
+            }
+        }
+
+        private func read(_ connection: NWConnection, _ prefix: Data) {
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] bytes, _, _, _ in
+                guard let self, let bytes, prefix.count < 16384 else { connection.cancel(); return }
+                let request = prefix + bytes
+                guard request.range(of: Data("\r\n\r\n".utf8)) != nil else {
+                    self.read(connection, request)
+                    return
+                }
+                if request.starts(with: "GET /api/v5/agent-control/stream?".utf8) {
+                    self.streams.append(connection)
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                    let wake = "event: ready\ndata: {\"cursor\":1}\n\nid: 2\nevent: event\ndata: {\"cursor\":2,\"event_type\":\"agent_desired\"}\n\n"
+                    connection.send(content: Data((headers + wake).utf8), completion: .idempotent)
+                } else {
+                    self.snapshots += 1
+                    let payload = self.snapshots == 1 ? self.body : self.noWrap
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n"
+                    connection.send(content: Data(headers.utf8) + payload, completion: .contentProcessed { _ in connection.cancel() })
+                    if self.snapshots == 2 {
+                        let revoke = "event: error\ndata: {\"code\":\"access_revoked\"}\n\n"
+                        self.streams.first?.send(content: Data(revoke.utf8), completion: .idempotent)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func openURLSessionStreamWakesAndRevokesWithoutReconnect() async throws {
+        let root = try Self.makeTempDir("ac-stream")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let registry = try LocalAgentRegistry(hostRoot: root, baseParent: root.appendingPathComponent("homes"),
+                                              secretStore: InMemorySecretStore())
+        let device = try await registry.ensureDeviceIdentity()
+        let owner = try Self.keyPair(0x33)
+        let server = try StreamServer(Self.makeSnapshot(owner: owner, deviceNpub: device.npub, epoch: 1,
+                                                        policyRev: 1, key: SyncCipher.randomKey(), delegates: [], agents: []))
+        defer { server.stop() }
+        let origin = try await server.start()
+        let db = try LocalAgentDatabase(path: root.appendingPathComponent("stream.sqlite").path)
+        let pairing = try AgentControlPairing(origin: origin, ownerNpub: owner.npub)
+        let client = AgentControlPlaneClient(deviceIdentity: device, pairing: pairing, database: db,
+                                             transport: URLSessionAgentControlHostTransport())
+        let sync = AgentControlPlaneReconciler(registry: registry, client: client, hostDB: db)
+        await sync.start()
+        for _ in 0..<300 {
+            if try db.recentLogs().contains(where: { $0.message.contains("access_revoked") }) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let logs = try db.recentLogs().map(\.message)
+        #expect(logs.contains { $0.contains("access_revoked") })
+        #expect(server.counts.0 == 1)
+        #expect(server.counts.1 == 2)
+        // The same wrap-less snapshot succeeded on wake. After revocation it must fail.
+        await #expect(throws: AgentControlHostError.keyUnavailable(epoch: 1)) {
+            _ = try await client.fetchSnapshot()
+        }
+        await sync.stop()
     }
 
     @Test func daemonBootWaitsForVerifiedOwnerEditBeforeResuming() async throws {
