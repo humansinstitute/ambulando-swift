@@ -8,7 +8,19 @@ private func stepId() -> String { UUID().uuidString.lowercased() }
 /// In-memory host fixture enforcing attempt invariants:
 /// active-attempt agent binding, optimistic `expected_revision` CAS, upstream read checks,
 /// closed-attempt fencing, and durability across completion/failure (up to 512 KiB).
-private actor StepDataServerFixture: RoutineStepDataClient {
+actor StepDataServerFixture: RoutineStepDataClient {
+    private let onRepair: (@Sendable () async throws -> Void)?
+
+    init(onRepair: (@Sendable () async throws -> Void)? = nil) {
+        self.onRepair = onRepair
+    }
+
+    func writeConfidence(occurrence: String, step: String, agent: String, turn: Int) throws {
+        let attempt = try XCTUnwrap(attempts["\(occurrence):\(step)"]?.last)
+        _ = try agentWrite(occurrence: occurrence, stepKey: step, attemptID: attempt.attemptID,
+                           agentNpub: agent, expectedRevision: turn - 1, value: ["confidence": turn == 1 ? 150 : 75])
+    }
+
     func exchangeStepData(_ request: Data, writer: String) async throws -> Data {
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: request) as? RoutineObject)
         let run = try XCTUnwrap(body["occurrence_id"] as? String)
@@ -62,6 +74,7 @@ private actor StepDataServerFixture: RoutineStepDataClient {
         list.append(attempt)
         attempts[k] = list
         allAttemptsByID[attempt.attemptID] = attempt
+        if repairOnly { try await onRepair?() }
         let curRev = revisions[k]?.last?.revision ?? 0
         return RoutineStepDataAttempt(
             attemptID: attempt.attemptID,

@@ -5,6 +5,7 @@ import Network
 import P256K
 import SQLite3
 import Testing
+import RoutineStorage
 @testable import AmbulandoLocalAgent
 
 /// Comprehensive regression suite for Phase 2 headless host:
@@ -990,8 +991,62 @@ struct AgentControlHostTests {
         #expect(pending.pendingApprovalAgentIds == [id])
         try await assertLaunch()
         transport.currentSnapshot = try snapshot(4, "Removed", state: .removed)
-        let removed = try await sync.reconcileSnapshot(try await live.fetchSnapshot())
-        #expect(removed.removedAgentIds == [id])
+        // Suspend openAttempt until the signed removal has completed on the same
+        // registry. The routine retains its original engine throughout the await.
+        let binding = WorkspaceEnrollmentBinding(origin: Self.origin, workspaceId: Self.workspaceA,
+            appNpub: Self.appAmbulando, agentNpub: engine.identity.npub, trustedAuthors: [owner.npub])
+        try engine.db.saveBinding(binding)
+        let schema = RoutineExpectedData(mode: .fields,
+            fields: [.init(key: "confidence", label: "Confidence", type: .percentage, required: true)],
+            validate: true, repairAttempts: 1)
+        let removal = try await live.fetchSnapshot()
+        actor LaunchCount {
+            var value = 0
+            func next() -> Int { value += 1; return value }
+        }
+        for remove in [false, true] {
+            let calls = LaunchCount()
+            let run = UUID().uuidString.lowercased()
+            let steps = StepDataServerFixture {
+                if remove {
+                    let removed = try await sync.reconcileSnapshot(removal)
+                    #expect(removed.removedAgentIds == [id])
+                    #expect(await second.record(controlPlaneAgentId: id) == nil)
+                }
+            }
+            do {
+                let result = try await engine.routineAgent("Extract", inputs: Data("{}".utf8), binding: binding,
+                    stepKey: "score", occurrence: run, expectedData: schema, stepDataClient: steps,
+                    cliStepRunner: { prompt, folders, _ in
+                        let turn = await calls.next()
+                        if turn == 2 {
+                            #expect(folders.isEmpty)
+                            #expect(!prompt.contains("New headless instructions"))
+                        }
+                        try await steps.writeConfidence(occurrence: run, step: "score", agent: binding.agentNpub, turn: turn)
+                        return CLISDKRunOutput(status: "completed", text: "Answer", exitCode: 0)
+                    })
+                #expect(!remove)
+                #expect(result.stepDataRef?.revision == 2)
+            } catch let failure as RoutineStepFailure {
+                #expect(remove)
+                #expect(failure.repairAttempted)
+                #expect(failure.stepDataRef?.revision == 1)
+            }
+            if remove {
+                await #expect(throws: RoutineError.hostDisabled) {
+                    _ = try await engine.routineAgent("Retained engine", inputs: Data("{}".utf8), binding: binding,
+                        cliStepRunner: { _, _, _ in
+                            _ = await calls.next()
+                            return CLISDKRunOutput(status: "completed", text: "Unexpected", exitCode: 0)
+                        })
+                }
+            }
+            // Only the original turn may have launched after removal interrupts repair.
+            #expect(await calls.value == (remove ? 1 : 2))
+            let states = await steps.attemptStates(occurrence: run, stepKey: "score")
+            #expect(states == ["failed", remove ? "failed" : "succeeded"])
+        }
         #expect(await second.record(controlPlaneAgentId: id) == nil)
         await assertBlocked()
         await second.shutdownAll()

@@ -1956,6 +1956,13 @@ extension LocalAgentHostEngine {
         }
         guard try verifyUnchanged() else { throw RoutineError.unsupportedAuthority }
 
+        func requireRepairAccess() throws {
+            try requireLaunchAccess()
+            guard try verifyUnchanged(), try routineCurrent?() != false else {
+                throw RoutineError.unsupportedAuthority
+            }
+        }
+
         let scratchDir: URL?
         let workDir: String
         let launch = try remoteLaunch(folders)
@@ -2075,8 +2082,10 @@ extension LocalAgentHostEngine {
                     guard let runner = makeWorkers().pi else { throw RoutineError.workerUnavailable }
                     var scoped = original
                     scoped.unrestrictedLocalExecution = false
+                    try requireRepairAccess()
                     let result = try await withTaskCancellationHandler {
-                        try await runner.run(jobId: jobId, bindingId: binding.id, prompt: prompt, workDir: workDir,
+                        try Task.checkCancellation()
+                        return try await runner.run(jobId: jobId, bindingId: binding.id, prompt: prompt, workDir: workDir,
                             folders: [], internetGrant: InternetPermissionGrant(), provider: scoped, routineOnly: true,
                             routineSave: "repair", confineWritesToGrants: true, routineActivity: { record($0) })
                     } onCancel: { Task { await runner.cancelActive() } }
@@ -2279,9 +2288,13 @@ extension LocalAgentHostEngine {
                         errors: errors1,
                         expectedData: expectedData
                     )
-                    let repairLease = piSave ? nil : openBridge(attempt: repairAttempt, repairOnly: true)
+                    var repairLease: HostLaunchBridge.Lease?
                     let output2: CLISDKRunOutput
                     do {
+                        // Opening the attempt suspends. Removal or a grant change may
+                        // have invalidated this engine before it regained the actor.
+                        try requireRepairAccess()
+                        if !piSave { repairLease = openBridge(attempt: repairAttempt, repairOnly: true) }
                         // Restrict user folder writes during repair (empty readWriteFolders).
                         if piSave {
                             (output2, verifiedSave) = try await runPiSave(repairPrompt, attempt: repairAttempt,
