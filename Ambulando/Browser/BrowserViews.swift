@@ -164,7 +164,10 @@ struct BrowserView: View {
                 Section { pageActions(tab) }
                 Section {
                     Button { browser.open(nil) } label: { Label("New tab", systemImage: "plus.square.on.square") }
-                    Button(role: .destructive) { browser.close(tab) } label: { Label("Close tab", systemImage: "xmark") }
+                    // AppKit can retain the last tracked menu after the installation closes.
+                    Button(role: .destructive) { [weak tab] in
+                        if let tab { browser.close(tab) }
+                    } label: { Label("Close tab", systemImage: "xmark") }
                 }
                 if tab.privateViewer != nil {
                     let origin = tab.localPermissionOrigin
