@@ -7,6 +7,34 @@ import SQLite3
 public final class LocalAgentDatabase: @unchecked Sendable {
     private var db: OpaquePointer?
     private let lock = NSRecursiveLock() // Settings access can nest inside transaction.
+    // Process-local only. A permit cannot survive a stop/quarantine followed by
+    // re-enable, even when the durable settings have returned to identical values.
+    private var repairGeneration = UUID()
+
+    func repairPermit() -> UUID { lock.withLock { repairGeneration } }
+
+    func invalidateRepairPermits() {
+        lock.withLock { repairGeneration = UUID() }
+    }
+
+    func admitRepair<T>(_ generation: UUID, binding: WorkspaceEnrollmentBinding,
+                        provider: ProviderConfiguration, folders: [FolderGrant],
+                        internet: InternetPermissionGrant, spawn: () throws -> T) throws -> T {
+        // The same recursive lock guards the revocation writes below. Only
+        // synchronous local checks and process creation run inside this section.
+        try withLock {
+            guard generation == repairGeneration, try desiredState() == .enabled,
+                  try getSetting("control_plane_quarantine") != "1",
+                  try getSetting("control_plane_revoked") != "1",
+                  try providerConfig() == provider, try folderGrants() == folders,
+                  try internetGrant() == internet,
+                  try listBindings().contains(where: { $0.enabled && $0.sameAuthority(as: binding) })
+            else { throw RoutineError.unsupportedAuthority }
+            try Task.checkCancellation()
+            return try spawn()
+        }
+    }
+
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     public let path: String
 
@@ -289,6 +317,10 @@ public final class LocalAgentDatabase: @unchecked Sendable {
 
     public func setSetting(_ key: String, value: String) throws {
         try withLock {
+            if (key == "desired_state" && value == DesiredAgentState.stopped.rawValue) ||
+                (value == "1" && (key == "control_plane_quarantine" || key == "control_plane_revoked")) {
+                repairGeneration = UUID()
+            }
             try executeUnlocked(
                 "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 [key, value]

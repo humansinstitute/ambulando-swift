@@ -300,8 +300,9 @@ public actor LocalAgentHostEngine {
     }
 
     public func shutdown() async {
-        await invalidateRouter()
         isShutDown = true
+        db.invalidateRepairPermits()
+        await invalidateRouter()
         loopTask?.cancel()
         loopTask = nil
         networkMonitor?.cancel()
@@ -1973,10 +1974,12 @@ extension LocalAgentHostEngine {
         expectedData: RoutineExpectedData? = nil,
         stepDataClient: (any RoutineStepDataClient)? = nil,
         journal: AttemptJournal? = nil, source: String? = nil,
+        repairProbe: PiDurableRunner.RepairProbe? = nil,
         piStepRunner: (@Sendable (String) async throws -> RoutineResult)? = nil,
         cliStepRunner: (@Sendable (String, [String], HostLaunchBridge.Lease?) async throws -> CLISDKRunOutput)? = nil
     ) async throws -> RoutineResult {
         guard !isShutDown, try db.desiredState() == .enabled else { throw RoutineError.hostDisabled }
+        let repairGeneration = db.repairPermit()
         let original = try db.providerConfig()
         let folders = try db.folderGrants()
         let internet = try db.internetGrant()
@@ -2120,6 +2123,8 @@ extension LocalAgentHostEngine {
                     var scoped = original
                     scoped.unrestrictedLocalExecution = false
                     try requireRepairAccess()
+                    await runner.prepareRepair(.init(generation: repairGeneration, binding: binding,
+                        provider: original, folders: folders, internet: internet, current: routineCurrent, probe: repairProbe))
                     let result = try await withTaskCancellationHandler {
                         try Task.checkCancellation()
                         return try await runner.run(jobId: jobId, bindingId: binding.id, prompt: prompt, workDir: workDir,

@@ -170,6 +170,24 @@ public actor PiDurableRunner {
     private let routerKey: (@Sendable (ProviderMode) async -> String?)?
     private var runningMode: ProviderMode?
     private let session: URLSession
+    struct RepairProbe: Sendable {
+        let prepared: @Sendable (URL) async throws -> Void
+        let launched: @Sendable () -> Void
+    }
+
+    struct RepairAdmission: Sendable {
+        let generation: UUID
+        let binding: WorkspaceEnrollmentBinding
+        let provider: ProviderConfiguration
+        let folders: [FolderGrant]
+        let internet: InternetPermissionGrant
+        let current: (@Sendable () throws -> Bool)?
+        let probe: RepairProbe?
+    }
+
+    private var repairAdmission: RepairAdmission?
+    func prepareRepair(_ admission: RepairAdmission) { repairAdmission = admission }
+
     private var activeProcess: ManagedProcess?
     private var activeRunHadInternet = false
 
@@ -323,13 +341,28 @@ public actor PiDurableRunner {
             writeRoots: writeRoots, cliHome: scratch.path
         )
 
-        try Task.checkCancellation()
-        let proc = try ManagedProcess.launch(
-            executable: "/usr/bin/sandbox-exec",
-            arguments: ["-p", profile, paths.nodeExecutable.path, paths.workerScript.path],
-            environment: cleanChildEnvironment(scratchDir: scratch),
-            directory: routineSave == nil ? workDir : scratch.path
-        )
+        let environment = cleanChildEnvironment(scratchDir: scratch)
+        func spawn() throws -> ManagedProcess {
+            try Task.checkCancellation()
+            return try ManagedProcess.launch(
+                executable: "/usr/bin/sandbox-exec",
+                arguments: ["-p", profile, paths.nodeExecutable.path, paths.workerScript.path],
+                environment: environment,
+                directory: routineSave == nil ? workDir : scratch.path
+            )
+        }
+        let proc: ManagedProcess
+        if routineSave == "repair" {
+            guard let admission = repairAdmission else { throw RoutineError.unsupportedAuthority }
+            repairAdmission = nil
+            try await admission.probe?.prepared(scratch)
+            guard activeProcess == nil, try admission.current?() != false else { throw RoutineError.unsupportedAuthority }
+            proc = try db.admitRepair(admission.generation, binding: admission.binding,
+                provider: admission.provider, folders: admission.folders, internet: admission.internet, spawn: spawn)
+            admission.probe?.launched()
+        } else {
+            proc = try spawn()
+        }
         runningMode = provider.mode
         activeProcess = proc
         activeRunHadInternet = internetAllowedNow

@@ -693,10 +693,14 @@ public actor AgentControlPlaneReconciler {
                 tombstone.removed = true
                 tombstone.eventId = agent.desiredSig.id
                 tombstone.removalReportedEpoch = existingState?.removalReportedEpoch
-                try saveAppliedState(tombstone)
+                // Close spawn admission before committing removal, even if later cleanup fails.
                 if let localRecord {
                     let removedEngine = try await registry.engine(id: localRecord.id)
                     try removedEngine.db.setSetting("control_plane_quarantine", value: "1")
+                }
+                try saveAppliedState(tombstone)
+                if let localRecord {
+                    let removedEngine = try await registry.engine(id: localRecord.id)
                     try await removedEngine.stop()
                     if localRecord.id != "primary" {
                         try await registry.remove(id: localRecord.id)

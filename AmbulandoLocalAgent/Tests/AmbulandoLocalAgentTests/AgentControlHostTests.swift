@@ -1155,6 +1155,111 @@ struct AgentControlHostTests {
         await registry.shutdownAll()
     }
 
+    @Test(arguments: ["allowed", "removed", "reenabled", "cancelled"])
+    func restrictedRepairAtProcessBoundary(_ scenario: String) async throws {
+        let root = try Self.makeTempDir("ac-spawn")
+        let base = try Self.makeTempDir("ac-spawn-home")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: base)
+        }
+        let registry = try LocalAgentRegistry(hostRoot: root, baseParent: base, secretStore: InMemorySecretStore())
+        try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
+        let owner = try Self.keyPair(0x11)
+        let device = try await registry.ensureDeviceIdentity()
+        let db = try await registry.engine(id: "primary").db
+        let key = SyncCipher.randomKey()
+        let transport = MockHostControlTransport(ownerNpub: owner.npub, deviceNpub: device.npub, key: key)
+        let pairing = try AgentControlPairing(origin: Self.origin, ownerNpub: owner.npub)
+        let client = AgentControlPlaneClient(deviceIdentity: device, pairing: pairing, database: db, transport: transport)
+        let sync = AgentControlPlaneReconciler(registry: registry, client: client, hostDB: db)
+        let id = "bbbbbbbb-aaaa-4ccc-8ddd-eeeeeeeeeeee"
+        func snapshot(_ rev: Int64, _ state: AgentControlAgentState) throws -> AgentControlSnapshot {
+            let row = try Self.sealDesiredRow(ownerNpub: owner.npub, deviceNpub: device.npub, agentId: id,
+                epoch: 1, rev: rev, key: key, desired: .init(agentId: id, name: "Repair", instructions: "PRIVATE-AGENT-MARKER"),
+                signer: owner, wireState: state, desiredMode: .standard(state: state))
+            return try Self.makeSnapshot(owner: owner, deviceNpub: device.npub, epoch: 1, policyRev: 1,
+                                         key: key, delegates: [], agents: [row])
+        }
+        transport.currentSnapshot = try snapshot(1, .active)
+        _ = try await sync.reconcileSnapshot(try await client.fetchSnapshot())
+        let engine = try await registry.engine(id: id)
+        transport.currentSnapshot = try snapshot(2, .removed)
+        let removal = try await client.fetchSnapshot()
+        let provider = try LocalHTTPTestServer { request in
+            guard request.pathAndQuery == "/chat/completions" else { return .json(404, [:]) }
+            let call = ["type": "function", "function": ["name": "save_step_data",
+                "arguments": #"{"data":{"confidence":75}}"#]] as RoutineObject
+            return .json(200, ["choices": [["finish_reason": "tool_calls", "message": ["tool_calls": [call]]]]])
+        }
+        let binding = WorkspaceEnrollmentBinding(origin: provider.baseURL, workspaceId: Self.workspaceA,
+            appNpub: Self.appAmbulando, agentNpub: engine.identity.npub, trustedAuthors: [owner.npub])
+        try engine.db.saveBinding(binding)
+        try await engine.setProviderConfig(.init(mode: .byoOpenRouter, modelId: "test/model", openRouterBaseURL: provider.baseURL))
+        try await engine.setOpenRouterAPIKey("fixture")
+        let expected = RoutineExpectedData(mode: .fields,
+            fields: [.init(key: "confidence", label: "Confidence", type: .percentage, required: true)],
+            validate: true, repairAttempts: 1)
+        func uuid() -> String { UUID().uuidString.lowercased() }
+        let scope = RoutineAuthority(origin: binding.origin, service: Self.appOther, workspace: binding.workspaceId,
+            app: binding.appNpub, channel: uuid(), owner: owner.npub, executor: engine.identity.npub,
+            installation: String(repeating: "e", count: 64), suite: RoutineMachine.suite,
+            fingerprint: String(repeating: "f", count: 64), routine: uuid(), binding: uuid(), decision: uuid(),
+            edition: uuid(), grant: uuid(), snapshot: String(repeating: "1", count: 64), workspaceDevice: true)
+        final class Observation: @unchecked Sendable {
+            let lock = NSLock()
+            private var scratch: URL?
+            private var launches = 0
+            func prepared(_ url: URL) { lock.withLock { scratch = url } }
+            func launched() { lock.withLock { launches += 1 } }
+            var result: (URL?, Int) { lock.withLock { (scratch, launches) } }
+        }
+        let observed = Observation()
+        let probe = PiDurableRunner.RepairProbe(prepared: { scratch in
+            observed.prepared(scratch)
+            #expect(FileManager.default.fileExists(atPath: scratch.path))
+            #expect(!scratch.path.hasPrefix(base.path))
+            // The Pi actor suspends here with the sandbox profile already built.
+            switch scenario {
+            case "removed":
+                let result = try await sync.reconcileSnapshot(removal)
+                #expect(result.removedAgentIds == [id])
+                #expect(await registry.record(controlPlaneAgentId: id) == nil)
+            case "reenabled":
+                try await engine.stop()
+                try await engine.start()
+            case "cancelled":
+                withUnsafeCurrentTask { $0?.cancel() }
+            default: break
+            }
+        }, launched: { observed.launched() })
+        let steps = StepDataServerFixture()
+        let occurrence = uuid()
+        let task = Task {
+            try await engine.routineAgent("Extract", inputs: Data("{}".utf8), binding: binding,
+                routineScope: scope, stepKey: "score", occurrence: occurrence, expectedData: expected,
+                stepDataClient: steps, repairProbe: probe, piStepRunner: { _ in
+                    RoutineResult(result: "First answer", data: Data(#"{"confidence":150}"#.utf8))
+                })
+        }
+        let result = await task.result
+        let (scratch, launches) = observed.result
+        let path = try #require(scratch)
+        #expect(!FileManager.default.fileExists(atPath: path.path))
+        let allowed = scenario == "allowed"
+        #expect(launches == (allowed ? 1 : 0))
+        #expect(provider.requests.count == (allowed ? 1 : 0))
+        if allowed {
+            let answer = try result.get()
+            #expect(answer.stepDataRef?.revision == 2)
+            let body = try #require(provider.requests.first?.body)
+            #expect(!String(decoding: body, as: UTF8.self).contains("PRIVATE-AGENT-MARKER"))
+        } else if case .success = result {
+            Issue.record("Invalidated repair succeeded")
+        }
+        await registry.shutdownAll()
+    }
+
     @Test func daemonBootWaitsForVerifiedOwnerEditBeforeResuming() async throws {
         let root = try Self.makeTempDir("ac-reboot")
         let base = try Self.makeTempDir("ac-reboot-base")
