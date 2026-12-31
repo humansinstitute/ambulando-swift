@@ -1442,7 +1442,8 @@ struct AgentControlHostTests {
         #expect(try await registry.controlPlanePairing()?.origin == Self.origin)
         try await registry.unpairControlPlane()
         let server = try HostControlServer(registry: registry, descriptorURL: root.appendingPathComponent("control.json"))
-        let client = LocalAgentHostClient(descriptor: try await server.start())
+        let endpoint = try await server.start()
+        let client = LocalAgentHostClient(descriptor: endpoint)
         defer { server.stop() }
         let origin = "http://127.0.0.1:1"
         #expect(try await client.controlPlanePairing() == nil)
@@ -1451,10 +1452,31 @@ struct AgentControlHostTests {
             try await client.pairControlPlane(origin: origin, ownerNpub: ownerNpub, deviceNpub: ownerNpub)
         }
         #expect(try await client.controlPlanePairing() == nil)
+        let preflight = try await client.pairingStatus()
+        #expect(preflight.hostVersion == LocalAgentHostEngine.hostVersion)
+        #expect(!preflight.running && preflight.saved == nil)
+        for invalid in [HostPairingStatus(hostVersion: "", supportsBoundPairing: true, saved: nil, running: false),
+                        HostPairingStatus(hostVersion: "1", supportsBoundPairing: false, saved: nil, running: false)] {
+            #expect(throws: LocalAgentError.self) { try invalid.requireBoundPairing() }
+        }
+        // Cancel after dispatch. Persistence completes but startup fails.
+        let interrupted = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await registry.pairControlPlane(origin: origin, ownerNpub: ownerNpub, deviceNpub: key)
+        }
+        await #expect(throws: CancellationError.self) { try await interrupted.value }
+        let disconnected = LocalAgentHostClient(descriptor: .init(version: endpoint.version, port: endpoint.port,
+            token: "invalid", pid: endpoint.pid, agentNpub: endpoint.agentNpub))
+        await #expect(throws: LocalAgentError.self) {
+            _ = try await disconnected.pairControlPlane(origin: origin, ownerNpub: ownerNpub, deviceNpub: key)
+        }
+        let partial = try await client.pairingStatus()
+        #expect(partial.saved?.ownerNpub == ownerNpub && !partial.running)
         let before = await registry.records.map(\.id)
         for _ in 0..<2 {
             let saved = try await client.pairControlPlane(origin: origin, ownerNpub: ownerNpub, deviceNpub: key)
             #expect(saved.origin == origin && saved.ownerNpub == ownerNpub)
+            #expect(try await client.pairingStatus().running)
             #expect(try await client.controlPlanePairing()?.ownerNpub == ownerNpub)
         }
         #expect(await registry.records.map(\.id) == before)

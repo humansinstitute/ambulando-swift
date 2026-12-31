@@ -260,7 +260,12 @@ import Testing
             }
         }
         let server = MockAgentControlServer()
-        let origin = try TowerOrigin("https://nstack.example.test")
+        let origin = try TowerOrigin("https://\(UUID().uuidString).example.test")
+        defer {
+            for id in [deviceA.npub, deviceB.npub] {
+                UserDefaults.standard.removeObject(forKey: "agentControl.ownerProof.\(origin).\(owner.npub).\(id)")
+            }
+        }
         let ownerClient = TowerClient(origin: origin, transport: server, signer: owner.service)
         let cosClient = TowerClient(origin: origin, transport: server, signer: cos.service)
         let ownerCP = AgentControlPlane(client: ownerClient, identity: owner.service, signerNpub: owner.npub)
@@ -344,6 +349,46 @@ import Testing
         #expect(pendingEpoch2.originEventId == originalEventId)
         #expect(pendingEpoch2.effectiveState == .pendingOwnerApproval)
         #expect(pendingEpoch2.desiredPlaintext == pendingBefore.desiredPlaintext)
+
+        // Device unwraps the owner's new key and signs a fresh metadata slot.
+        let wrap = try #require(server.keyWraps[deviceA.npub])
+        let peer = try #require(AgentControlBech32.publicKeyHex(npub: owner.npub))
+        let me = try #require(AgentControlBech32.publicKeyHex(npub: deviceA.npub))
+        let plain = try await deviceA.service.nip44(.decrypt(peer: peer, payload: wrap.wrappedKey), expectedPublicKey: me)
+        let key = try AgentControlCrypto.parseWrapKeyPlaintext(plain, expectedOwnerNpub: owner.npub, expectedEpoch: 2)
+        let meta = AgentControlDeviceMetadata(name: "Resealed", hostVersion: "2")
+        let aad = try AgentControlAAD(ownerNpub: owner.npub, epoch: 2, slot: .device, subjectId: deviceA.npub, rev: 2)
+        let enc = try AgentControlCrypto.seal(JSONEncoder().encode(meta), key: key, aad: aad)
+        let proof = try AgentControlCrypto.signSlotProof(envelope: enc, ownerNpub: owner.npub, slot: .device,
+            subjectId: deviceA.npub, rev: 2, secretScalar: deviceA.secret)
+        server.devices[deviceA.npub] = AgentControlDeviceRecord(deviceNpub: deviceA.npub, metaEnc: enc,
+            metaSig: proof, metaRev: 2, stale: false, revokedAt: nil)
+        let restarted = AgentControlPlane(client: ownerClient, identity: owner.service, signerNpub: owner.npub)
+        let count = server.recordedRequests.count
+        let reused = try await restarted.pairDevice(deviceNpub: deviceA.npub, metadata: meta)
+        #expect(reused.devices.first { $0.record.deviceNpub == deviceA.npub }?.verifiedSignerNpub == deviceA.npub)
+        #expect(server.recordedRequests.dropFirst(count).map(\.method) == ["GET"])
+        let valid = try #require(server.devices[deviceA.npub])
+        server.devices["duplicate"] = valid
+        await #expect(throws: AgentControlClientError.accessRevoked) {
+            _ = try await restarted.pairDevice(deviceNpub: deviceA.npub, metadata: meta)
+        }
+        server.devices["duplicate"] = nil
+        for row in [
+            AgentControlDeviceRecord(deviceNpub: deviceA.npub, metaEnc: enc, metaSig: nil, metaRev: 2),
+            AgentControlDeviceRecord(deviceNpub: deviceA.npub, metaEnc: enc, metaSig: proof, metaRev: 3),
+            AgentControlDeviceRecord(deviceNpub: deviceA.npub, metaEnc: enc, metaSig: proof, metaRev: 2, revokedAt: "2026-12-31T04:00:00Z")
+        ] {
+            server.devices[deviceA.npub] = row
+            await #expect(throws: AgentControlClientError.accessRevoked) {
+                _ = try await restarted.pairDevice(deviceNpub: deviceA.npub, metadata: meta)
+            }
+        }
+        server.devices[deviceA.npub] = valid
+        UserDefaults.standard.removeObject(forKey: "agentControl.ownerProof.\(origin).\(owner.npub).\(deviceA.npub)")
+        await #expect(throws: AgentControlClientError.accessRevoked) {
+            _ = try await restarted.pairDevice(deviceNpub: deviceA.npub, metadata: meta)
+        }
 
         // 5. Repeated rotation epoch 2 -> 3 preserves ORIGINAL origin_id & pending state even if server strips state!
         let snapEpoch3 = try await ownerCP.rotate(resealDevices: false)

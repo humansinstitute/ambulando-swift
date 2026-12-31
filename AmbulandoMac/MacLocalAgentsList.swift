@@ -650,9 +650,8 @@ private struct MacPairButton: View {
                 defer { busy = false }
                 do {
                     try await pair()
-                    status = "Pairing saved. Device sync runs in the background."
                 } catch {
-                    status = "Pairing couldn’t be confirmed. Check the account, helper and connection, then retry."
+                    if status.isEmpty { status = "Pairing couldn’t be confirmed. Check the account and connection, then retry." }
                 }
             }
         }
@@ -669,8 +668,16 @@ private struct MacPairButton: View {
         }
         try check()
         let owner = connection.signerNpub
-        let target = try AgentControlPairing(origin: connection.origin, ownerNpub: owner)
-        if let saved = try await host.controlPlanePairing() {
+        guard URLComponents(string: connection.origin)?.scheme?.lowercased() == "https",
+              let target = try? AgentControlPairing(origin: connection.origin, ownerNpub: owner) else {
+            status = "Pairing requires an HTTPS server. HTTP and native .fips connections are unsupported."
+            return
+        }
+        guard let helper = try? await host.pairingStatus() else {
+            status = "Can't verify pairing support. Start or update the Agent Host and retry."
+            return
+        }
+        if let saved = helper.saved {
             guard saved.origin == target.origin, saved.ownerNpub == owner else { throw IdentityError.locked }
         }
         let device = try await host.device()
@@ -678,10 +685,18 @@ private struct MacPairButton: View {
         try check()
         let client = TowerClient(origin: try TowerOrigin(connection.origin), transport: sync.transport, signer: sync.identity)
         let plane = AgentControlPlane(client: client, identity: sync.identity, signerNpub: owner)
-        let version = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"
-        _ = try await plane.pairDevice(deviceNpub: key, metadata: .init(name: device.name, hostVersion: version))
+        _ = try await plane.pairDevice(deviceNpub: key, metadata: .init(name: device.name, hostVersion: helper.hostVersion))
+        status = "Device registered. Local pairing unconfirmed. Retry to finish."
         try check()
-        let saved = try await host.pairControlPlane(origin: target.origin, ownerNpub: owner, deviceNpub: key)
-        guard saved.origin == target.origin, saved.ownerNpub == owner else { throw IdentityError.locked }
+        // A lost response can follow a successful save, even if startup failed.
+        _ = try? await host.pairControlPlane(origin: target.origin, ownerNpub: owner, deviceNpub: key)
+        try check()
+        let result = try await host.pairingStatus()
+        try check()
+        guard let saved = result.saved, saved.origin == target.origin, saved.ownerNpub == owner,
+              try await host.device().deviceNpub == key else { return }
+        try check()
+        status = result.running ? "Pairing saved. Sync loop started. Connection unverified."
+            : "Pairing saved. Sync isn’t running. Retry to start it."
     }
 }

@@ -429,6 +429,9 @@ public actor AgentControlPlane {
         } catch AgentControlClientError.accountNotInitialized where initializeIfMissing {
             snapshot = try await initializeAccount()
         }
+        // Device metadata is mutable. Retain the independently signed owner
+        // authorization across helper failures, app restarts and epoch changes.
+        let receiptKey = "agentControl.ownerProof.\(client.origin).\(signerNpub).\(deviceNpub)"
         func registered(_ value: AgentControlDecryptedSnapshot) throws -> Bool {
             guard value.ownerNpub == signerNpub, value.verificationFailures.isEmpty else {
                 throw AgentControlClientError.accessRevoked
@@ -436,9 +439,21 @@ public actor AgentControlPlane {
             let matches = value.devices.filter { $0.record.deviceNpub == deviceNpub }
             guard let device = matches.first else { return false }
             guard matches.count == 1, !device.record.isRevoked, !device.record.isStale,
-                  device.verifiedSignerNpub == signerNpub, device.metadata != nil else {
+                  device.metadata != nil else {
                 throw AgentControlClientError.accessRevoked
             }
+            if device.verifiedSignerNpub == signerNpub {
+                UserDefaults.standard.set(try JSONEncoder().encode(device.record), forKey: receiptKey)
+                return true
+            }
+            guard device.verifiedSignerNpub == deviceNpub,
+                  let data = UserDefaults.standard.data(forKey: receiptKey),
+                  let prior = try? JSONDecoder().decode(AgentControlDeviceRecord.self, from: data),
+                  prior.deviceNpub == deviceNpub, prior.metaRev < device.record.metaRev,
+                  let enc = prior.metaEnc, enc.epoch < value.currentEpoch, let proof = prior.metaSig,
+                  (try? AgentControlCrypto.verifySlotProof(proof, envelope: enc, ownerNpub: signerNpub,
+                      slot: .device, subjectId: deviceNpub, epoch: enc.epoch, rev: prior.metaRev)) == signerNpub
+            else { throw AgentControlClientError.accessRevoked }
             return true
         }
         // A previous registration may have succeeded before local IPC failed.

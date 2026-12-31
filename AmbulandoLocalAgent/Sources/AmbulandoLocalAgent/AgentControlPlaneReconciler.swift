@@ -90,6 +90,7 @@ public actor AgentControlPlaneReconciler {
     private let hostDB: LocalAgentDatabase
     private let enrollWorkspace: WorkspaceEnroller
 
+    var isRunning: Bool { loopTask != nil }
     private var loopTask: Task<Void, Never>?
     private var lastPublishedDeviceEpoch: Int = 0
     private var lastCursor: String?
@@ -157,6 +158,7 @@ public actor AgentControlPlaneReconciler {
     }
 
     private func runLoop() async {
+        defer { if !Task.isCancelled { loopTask = nil } }
         await observeRevocation()
         var backoffSeconds: Double = 1.0
         while !Task.isCancelled {

@@ -1,6 +1,19 @@
 import Foundation
 import Network
 
+public struct HostPairingStatus: Codable, Sendable {
+    public let hostVersion: String
+    public let supportsBoundPairing: Bool
+    public let saved: AgentControlPairing?
+    public let running: Bool
+
+    public func requireBoundPairing() throws {
+        guard supportsBoundPairing, !hostVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw LocalAgentError.message("Update the Agent Host to pair this Mac.")
+        }
+    }
+}
+
 /// Descriptor written with `0600` permissions inside the host runtime directory so `AmbulandoMac`
 /// can locate and authenticate to `AmbulandoAgentHost` over loopback HTTP (`local_agent_ipc.v1`).
 public struct HostControlEndpointDescriptor: Codable, Sendable, Equatable {
@@ -212,6 +225,8 @@ public final class HostControlServer: @unchecked Sendable {
                     return (200, encodeJSON(try await registry.applyCapacity(value)))
                 case ("GET", "/v1/device"):
                     return (200, encodeJSON(await registry.deviceIdentity()))
+                case ("GET", "/v1/control-plane/pair-status"):
+                    return (200, encodeJSON(try await registry.pairingStatus()))
                 case ("GET", "/v1/control-plane/pairing"):
                     return (200, encodeJSON(try await registry.controlPlanePairing()))
                 case ("POST", "/v1/control-plane/pair-bound"):
@@ -509,6 +524,12 @@ public actor LocalAgentHostClient {
 
     public func device() async throws -> LocalDeviceIdentity {
         try await send("GET", path: "/v1/device", as: LocalDeviceIdentity.self)
+    }
+
+    public func pairingStatus() async throws -> HostPairingStatus {
+        let status = try await send("GET", path: "/v1/control-plane/pair-status", as: HostPairingStatus.self)
+        try status.requireBoundPairing()
+        return status
     }
 
     public func controlPlanePairing() async throws -> AgentControlPairing? {

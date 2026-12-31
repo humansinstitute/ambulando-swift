@@ -78,6 +78,12 @@ public actor LocalAgentRegistry {
     var scheduleRuns = [String: Task<Void, Never>]()
     private var deliveryTask: Task<Void, Never>?
     private var scheduleTask: Task<Void, Never>?
+    func pairingStatus() async throws -> HostPairingStatus {
+        let running = await controlPlaneReconciler?.isRunning ?? false
+        return HostPairingStatus(hostVersion: LocalAgentHostEngine.hostVersion,
+            supportsBoundPairing: true, saved: try controlPlanePairing(), running: running)
+    }
+
     private var controlPlaneReconciler: AgentControlPlaneReconciler?
     private var observersInstalled = false
 
@@ -513,6 +519,7 @@ public actor LocalAgentRegistry {
         let hostDB = try hostSettingsDatabase()
         try hostDB.saveJSON(pairing, key: AgentControlPlaneClient.pairingSettingKey)
         if startLoop {
+            try Task.checkCancellation()
             try await startControlPlane(pairing: pairing, transport: transport)
         }
         return pairing
