@@ -256,9 +256,37 @@ public actor LocalAgentHostEngine {
         await startInternal(reason: "explicit_start")
     }
 
+    // Called on the engine actor so a local Stop cannot interleave between
+    // checking its generation and committing the requested start.
+    func finishVerifiedActivation(enabled: Bool, stopGeneration: String?,
+                                  current: @Sendable () throws -> Bool) async throws -> Bool {
+        guard try current(), !isShutDown, !controlPlaneRevoked,
+              try db.getSetting("control_plane_revoked") != "1" else { throw CancellationError() }
+        let resume = try db.getSetting("control_plane_resume") == "1"
+        let generation = try db.getSetting("control_plane_stop_generation") ?? ""
+        try db.setSetting("control_plane_quarantine", value: "")
+        let state = try db.desiredState()
+        if enabled, let stopGeneration, generation != stopGeneration, state != .enabled {
+            return false
+        }
+        if enabled && (stopGeneration != nil || resume) && state != .enabled {
+            try await start()
+        } else if !enabled && state != .stopped {
+            try await stop()
+        }
+        try db.setSetting("control_plane_resume", value: "")
+        return true
+    }
+
+    private func recordStop() throws {
+        try db.setSetting("control_plane_stop_generation", value: UUID().uuidString)
+        try db.setSetting("control_plane_resume", value: "")
+        try db.setDesiredState(.stopped)
+    }
+
     /// Explicit Stop: persists `desired_state = stopped` across relaunch/wake/reboot, cancels active work, closes streams.
     public func stop() async throws {
-        try db.setDesiredState(.stopped)
+        try db.transaction { try recordStop() }
         loopTask?.cancel()
         loopTask = nil
         // Withdraw queued permits without cancelling the persisted backlog.
@@ -2699,7 +2727,7 @@ extension LocalAgentHostEngine {
         switch action {
         case .enrolWorkspace, .revokeWorkspace: return false
         case .start, .stop:
-            try db.setDesiredState(action == .start ? .enabled : .stopped)
+            if action == .stop { try recordStop() } else { try db.setDesiredState(.enabled) }
         case .internet:
             guard let mode = InternetPermissionMode(rawValue: argument) else { return false }
             let current = try db.internetGrant()

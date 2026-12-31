@@ -238,6 +238,7 @@ struct AgentControlHostTests {
         var currentSnapshot: AgentControlSnapshot?
         var lastReport: AgentControlPutReportedRequest?
         var failReports = false
+        var loseReportResponse = false
         var forcedError: (status: Int, code: String)?
         var publishedDeviceMetas: [(rev: Int64, epoch: Int, metadata: AgentControlDeviceMetadata)] = []
         var publishedReports: [(agentId: String, state: AgentControlAgentState?, agentNpub: String?, epoch: Int, rev: Int64, payload: AgentControlReportedPayload)] = []
@@ -300,6 +301,7 @@ struct AgentControlHostTests {
                     let payload = try JSONDecoder().decode(AgentControlReportedPayload.self, from: plain)
                     lastReport = req
                     publishedReports.append((agentId, req.state, req.agentNpub, req.reportedEnc.epoch, rev, payload))
+                    if loseReportResponse { throw URLError(.networkConnectionLost) }
                     return (Data(#"{"ok":true}"#.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
                 }
                 return (Data(#"{"code":"not_found"}"#.utf8), HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!)
@@ -395,6 +397,126 @@ struct AgentControlHostTests {
             reportedRev: reportedRev,
             reportedStale: reportedStale
         )
+    }
+
+    @Test(arguments: ["recover", "manual", "supersede", "revoked", "narrowed"])
+    func recoverDurableEnableBeforeReporting(_ scenario: String) async throws {
+        let root = try Self.makeTempDir("ac-enable")
+        let base = try Self.makeTempDir("ac-enable-home")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: base)
+        }
+        let store = InMemorySecretStore()
+        let first = try LocalAgentRegistry(hostRoot: root, baseParent: base, secretStore: store)
+        try await first.bootAll(installSystemObservers: false, sweepOrphans: false)
+        let owner = try Self.keyPair(0x11)
+        let delegate = try Self.keyPair(0x44)
+        let rule = AgentControlDelegateRule(npub: delegate.npub, scopes: [.read, .configure],
+            allowedDevices: ["*"], allowHostEscalation: true)
+        let device = try await first.ensureDeviceIdentity()
+        let key = SyncCipher.randomKey()
+        let transport = MockHostControlTransport(ownerNpub: owner.npub, deviceNpub: device.npub, key: key)
+        let pairing = try AgentControlPairing(origin: Self.origin, ownerNpub: owner.npub)
+        let id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        func command(_ rev: Int64, _ mode: String) throws -> AgentControlAgentRecord {
+            try Self.sealDesiredRow(ownerNpub: owner.npub, deviceNpub: device.npub, agentId: id,
+                epoch: 1, rev: rev, key: key, desired: .init(agentId: id, name: "Restart",
+                instructions: "Verified", desiredState: mode), signer: scenario == "narrowed" && rev == 2 ? delegate : owner, wireState: .active,
+                reportedRev: Int64(transport.publishedReports.count), previousReport: transport.lastReport, reportedStale: false)
+        }
+        func snapshot(_ row: AgentControlAgentRecord) throws -> AgentControlSnapshot {
+            try Self.makeSnapshot(owner: owner, deviceNpub: device.npub, epoch: 1, policyRev: 1,
+                                  key: key, delegates: [rule], agents: [row])
+        }
+        let db = try await first.engine(id: "primary").db
+        let client = AgentControlPlaneClient(deviceIdentity: device, pairing: pairing, database: db, transport: transport)
+        let sync = AgentControlPlaneReconciler(registry: first, client: client, hostDB: db)
+        transport.currentSnapshot = try snapshot(command(1, "stopped"))
+        _ = try await sync.reconcileSnapshot(try await client.fetchSnapshot())
+        let before = try await first.engine(id: id)
+        try #require(try before.db.desiredState() == .stopped)
+
+        // Abort the first engine enable write after the host's durable apply.
+        func sql(_ statement: String) throws {
+            var conn: OpaquePointer?
+            try #require(sqlite3_open(before.db.path, &conn) == SQLITE_OK)
+            defer { sqlite3_close(conn) }
+            try #require(sqlite3_exec(conn, statement, nil, nil, nil) == SQLITE_OK)
+        }
+        try sql("""
+            CREATE TRIGGER interrupt_enable BEFORE INSERT ON settings
+            WHEN NEW.key='desired_state' AND NEW.value='enabled'
+            BEGIN SELECT RAISE(ABORT, 'simulated crash before start'); END
+            """)
+        let enable = try command(2, "enabled")
+        transport.currentSnapshot = try snapshot(enable)
+        _ = try await sync.reconcileSnapshot(try await client.fetchSnapshot())
+        let intent = try await sync.loadAppliedState(agentId: id)
+        #expect(intent?.eventId == enable.desiredSig.id)
+        #expect(intent?.activationStopGeneration != nil)
+        #expect(transport.publishedReports.count == 1)
+        #expect(try before.db.desiredState() == .stopped)
+        try sql("DROP TRIGGER interrupt_enable")
+        if scenario == "manual" { try await before.stop() }
+        await first.shutdownAll()
+
+        let second = try LocalAgentRegistry(hostRoot: root, baseParent: base, secretStore: store)
+        try await second.bootAll(installSystemObservers: false, sweepOrphans: false)
+        let engine = try await second.engine(id: id)
+        let reopened = try await second.engine(id: "primary").db
+        let restored = AgentControlPlaneClient(deviceIdentity: device, pairing: pairing, database: reopened, transport: transport)
+        let replay = AgentControlPlaneReconciler(registry: second, client: restored, hostDB: reopened)
+        func starts() throws -> Int {
+            try engine.db.recentLogs().filter { $0.message.contains("Starting local agent") }.count
+        }
+        let verified = try await restored.fetchSnapshot()
+        #expect(try starts() == 0)
+        if scenario == "narrowed" {
+            let readOnly = AgentControlDelegateRule(npub: delegate.npub, scopes: [.read],
+                allowedDevices: ["*"], allowHostEscalation: false)
+            transport.currentSnapshot = try Self.makeSnapshot(owner: owner, deviceNpub: device.npub, epoch: 1,
+                policyRev: 2, key: key, delegates: [readOnly], agents: [enable])
+            let denied = try await replay.reconcileSnapshot(try await restored.fetchSnapshot())
+            #expect(denied.ignoredAgentIds == [id])
+            await #expect(throws: (any Error).self) { _ = try await replay.reconcileSnapshot(verified) }
+            #expect(transport.publishedReports.count == 1)
+        } else if scenario == "revoked" {
+            transport.forcedError = (403, "device_revoked")
+            await #expect(throws: (any Error).self) { _ = try await restored.fetchSnapshot() }
+            await #expect(throws: (any Error).self) { _ = try await replay.reconcileSnapshot(verified) }
+        } else if scenario == "supersede" {
+            transport.currentSnapshot = try snapshot(command(3, "stopped"))
+            _ = try await replay.reconcileSnapshot(try await restored.fetchSnapshot())
+            _ = try await replay.reconcileSnapshot(verified)
+        } else if scenario == "manual" {
+            _ = try await replay.reconcileSnapshot(verified)
+            _ = try await replay.reconcileSnapshot(verified)
+            #expect(transport.publishedReports.count == 1)
+        } else {
+            transport.loseReportResponse = true
+            let failure = try await replay.reconcileSnapshot(verified)
+            #expect(failure.needsReportRetry)
+            #expect(try engine.db.desiredState() == .enabled)
+            #expect(try await replay.loadAppliedState(agentId: id)?.activationStopGeneration == nil)
+            transport.loseReportResponse = false
+            let committed = try #require(transport.lastReport)
+            let advanced = AgentControlAgentRecord(agentId: id, deviceNpub: device.npub, agentNpub: committed.agentNpub,
+                state: .active, desiredEnc: enable.desiredEnc, desiredSig: enable.desiredSig,
+                desiredSignerNpub: owner.npub, desiredRev: 2, reportedEnc: committed.reportedEnc,
+                reportedSig: committed.reportedSig, reportedRev: 2, reportedStale: false)
+            transport.currentSnapshot = try snapshot(advanced)
+            let fresh = try await restored.fetchSnapshot()
+            _ = try await replay.reconcileSnapshot(fresh)
+            #expect(transport.publishedReports.map { $0.rev } == [1, 2, 3])
+            #expect(transport.publishedReports.map { $0.payload.appliedDesiredRev } == [1, 2, 2])
+            try await engine.stop()
+            _ = try await replay.reconcileSnapshot(fresh)
+            #expect(transport.publishedReports.count == 3)
+        }
+        #expect(try starts() == (scenario == "recover" ? 1 : 0))
+        #expect(try engine.db.desiredState() == .stopped)
+        await second.shutdownAll()
     }
 
     @Test func interruptedProvisioningAndSameEpochReportRetry() async throws {
