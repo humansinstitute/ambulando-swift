@@ -33,6 +33,13 @@ public struct LocalAgentRecord: Codable, Sendable, Equatable, Identifiable {
     public var remote: RemoteAgentBinding? = nil
     /// Optional control-plane UUID binding (used when mapping an existing agent such as `primary` to a control-plane `agent_id`).
     public var controlPlaneAgentId: String? = nil
+    // Written atomically with the registry entry, before configuring the engine.
+    struct Provisioning: Codable, Sendable, Equatable {
+        let scope: String
+        let event: String
+        let revision: Int64
+    }
+    var provisioning: Provisioning? = nil
 }
 
 /// Live summary of one agent for the Agents list.
@@ -359,7 +366,8 @@ public actor LocalAgentRegistry {
     /// Everything from the duplicate checks to `persist()` stays synchronous, so concurrent requests for the same definition
     /// or slug cannot both pass the checks inside this actor.
     func create(id explicitId: String? = nil, name: String, baseFolder: String? = nil, claudeToken: String? = nil,
-                remote: RemoteAgentBinding?, launch: RemoteLaunch? = nil) async throws -> LocalAgentSummary {
+                remote: RemoteAgentBinding?, launch: RemoteLaunch? = nil,
+                provisioning: LocalAgentRecord.Provisioning? = nil) async throws -> LocalAgentSummary {
         let token = try claudeToken.map(ClaudeSubscription.validated)
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 60 else { throw LocalAgentError.message("Agent name must be 1 to 60 characters.") }
@@ -384,7 +392,7 @@ public actor LocalAgentRegistry {
         }
         try home.prepare(new: true)
         let recordId = explicitId ?? UUID().uuidString.lowercased()
-        let record = LocalAgentRecord(id: recordId, name: trimmed, slug: slug, baseFolder: home.path, separateState: true, deviceId: device.deviceId, createdAt: Date(), remote: remote, controlPlaneAgentId: explicitId)
+        let record = LocalAgentRecord(id: recordId, name: trimmed, slug: slug, baseFolder: home.path, separateState: true, deviceId: device.deviceId, createdAt: Date(), remote: remote, controlPlaneAgentId: explicitId, provisioning: provisioning)
         let engine = try makeEngine(record)
         // Configure the new engine before publishing it. Keep this synchronous until
         // persist succeeds so another request cannot race the slug and folder checks.

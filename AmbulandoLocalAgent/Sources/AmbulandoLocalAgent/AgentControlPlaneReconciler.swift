@@ -62,6 +62,7 @@ public struct AgentControlReconcileOutcome: Sendable, Equatable {
     public var republishedDeviceMetadata: Bool = false
     public var republishedReportedAgentIds: [String] = []
     public var deviceRevoked: Bool = false
+    var needsReportRetry = false
 
     public init() {}
 }
@@ -129,6 +130,7 @@ public actor AgentControlPlaneReconciler {
                     hostDB.log("warn", category: "control-plane", "Device was revoked on the agent control plane; stopping sync loop.")
                     return
                 }
+                if outcome.needsReportRetry { throw ReportFailure() }
                 backoffSeconds = 1.0
 
                 let stream = try await client.streamEvents(cursor: lastCursor)
@@ -146,6 +148,7 @@ public actor AgentControlPlaneReconciler {
                             let refreshed = try await client.fetchSnapshot()
                             lastCursor = refreshed.snapshot.cursor
                             let rotOutcome = try await reconcileSnapshot(refreshed, forceRepublishForEpoch: true)
+                            if rotOutcome.needsReportRetry { throw ReportFailure() }
                             if rotOutcome.deviceRevoked {
                                 await client.clearCachedKey()
                                 return
@@ -154,6 +157,7 @@ public actor AgentControlPlaneReconciler {
                             let refreshed = try await client.fetchSnapshot()
                             lastCursor = refreshed.snapshot.cursor
                             let updateOutcome = try await reconcileSnapshot(refreshed)
+                            if updateOutcome.needsReportRetry { throw ReportFailure() }
                             if updateOutcome.deviceRevoked {
                                 await client.clearCachedKey()
                                 return
@@ -226,7 +230,10 @@ public actor AgentControlPlaneReconciler {
                     now: now,
                     outcome: &outcome
                 )
+            } catch AgentControlHostError.accessRevoked(let code) {
+                throw AgentControlHostError.accessRevoked(code: code)
             } catch {
+                if error is ReportFailure { outcome.needsReportRetry = true }
                 hostDB.log(
                     "warn",
                     category: "control-plane",
@@ -312,9 +319,25 @@ public actor AgentControlPlaneReconciler {
         let existingState = try loadAppliedState(agentId: agent.agentId)
         let localRecord = await registry.record(controlPlaneAgentId: agent.agentId)
         // A local ID from another pairing must never authorize mutation or removal.
-        if let localRecord, localRecord.controlPlaneAgentId != agent.agentId || existingState == nil {
-            outcome.ignoredAgentIds.append(agent.agentId)
-            return
+        if let localRecord {
+            let binding = localRecord.provisioning
+            let scope = SHA256Hex.of(appliedStateKey(agent.agentId))
+            guard localRecord.controlPlaneAgentId == agent.agentId,
+                  binding == nil || binding?.scope == scope else {
+                outcome.ignoredAgentIds.append(agent.agentId)
+                return
+            }
+            // Resume interrupted creation only while the original engine is
+            // quarantined. A new proof must still pass create authorization below.
+            if existingState == nil {
+                let engine = try await registry.engine(id: localRecord.id)
+                guard let binding, try engine.db.getSetting("control_plane_quarantine") == "1",
+                      agent.desiredRev > binding.revision ||
+                        (agent.desiredRev == binding.revision && binding.event == agent.desiredSig.id) else {
+                    outcome.ignoredAgentIds.append(agent.agentId)
+                    return
+                }
+            }
         }
         if let state = existingState {
             let floor = max(state.appliedDesiredRev, state.pendingDesiredRev ?? 0)
@@ -325,7 +348,8 @@ public actor AgentControlPlaneReconciler {
                 return
             }
         }
-        let reportedNeedsRepublish = forceRepublishForEpoch
+        let confirmed = try hostDB.getSetting(reportKey(agent.agentId)) == agent.desiredSig.id
+        let reportedNeedsRepublish = !confirmed || forceRepublishForEpoch
             || agent.isReportedStale
             || agent.reportedEnc?.epoch != epoch
 
@@ -421,9 +445,7 @@ public actor AgentControlPlaneReconciler {
                         pendingDesiredRev: agent.desiredRev,
                         pendingReason: reason
                     )
-                    try await client.publishReported(
-                        agentId: agent.agentId,
-                        expectedReportedRev: agent.reportedRev,
+                    try await publishReported(agent,
                         payload: reported,
                         agentNpub: reported.agentNpub,
                         state: .pendingOwnerApproval,
@@ -457,9 +479,7 @@ public actor AgentControlPlaneReconciler {
                         pendingDesiredRev: nil,
                         pendingReason: nil
                     )
-                    try await client.publishReported(
-                        agentId: agent.agentId,
-                        expectedReportedRev: agent.reportedRev,
+                    try await publishReported(agent,
                         payload: reported,
                         agentNpub: engine.identity.npub,
                         state: .active,
@@ -535,9 +555,7 @@ public actor AgentControlPlaneReconciler {
                         pendingDesiredRev: nil,
                         pendingReason: nil
                     )
-                    try await client.publishReported(
-                        agentId: agent.agentId,
-                        expectedReportedRev: agent.reportedRev,
+                    try await publishReported(agent,
                         payload: reported,
                         agentNpub: engine.identity.npub,
                         state: .active,
@@ -643,10 +661,8 @@ public actor AgentControlPlaneReconciler {
                     enrolledWorkspaces: [],
                     lastError: nil
                 )
-                if tombstone.removalReportedEpoch != epoch {
-                    try await client.publishReported(
-                        agentId: agent.agentId,
-                        expectedReportedRev: agent.reportedRev,
+                if !confirmed || tombstone.removalReportedEpoch != epoch {
+                    try await publishReported(agent,
                         payload: reported,
                         agentNpub: agent.agentNpub,
                         state: .removed,
@@ -674,9 +690,7 @@ public actor AgentControlPlaneReconciler {
                             pendingDesiredRev: agent.desiredRev,
                             pendingReason: reason
                         )
-                        try await client.publishReported(
-                            agentId: agent.agentId,
-                            expectedReportedRev: agent.reportedRev,
+                        try await publishReported(agent,
                             payload: reported,
                             agentNpub: reported.agentNpub,
                             state: .pendingOwnerApproval,
@@ -704,9 +718,7 @@ public actor AgentControlPlaneReconciler {
                         pendingDesiredRev: nil,
                         pendingReason: nil
                     )
-                    try await client.publishReported(
-                        agentId: agent.agentId,
-                        expectedReportedRev: agent.reportedRev,
+                    try await publishReported(agent,
                         payload: reported,
                         agentNpub: engine.identity.npub,
                         state: .active,
@@ -773,7 +785,7 @@ public actor AgentControlPlaneReconciler {
         outcome: inout AgentControlReconcileOutcome
     ) async throws {
         // New agent (not provisioned locally yet).
-        if localRecord == nil {
+        if localRecord == nil || (existingState?.appliedDesiredRev ?? 0) == 0 {
             switch authority {
             case .owner:
                 if agent.state == .pendingOwnerApproval {
@@ -792,7 +804,7 @@ public actor AgentControlPlaneReconciler {
                     )
                     return
                 }
-                try await applyAuthorizedDesired(agent: agent, desired: desired, localRecord: nil, epoch: epoch, key: key, outcome: &outcome)
+                try await applyAuthorizedDesired(agent: agent, desired: desired, localRecord: localRecord, epoch: epoch, key: key, outcome: &outcome)
 
             case .delegate(let rule):
                 guard rule.hasScope(.createAgent) else {
@@ -815,7 +827,7 @@ public actor AgentControlPlaneReconciler {
                         outcome: &outcome
                     )
                 } else {
-                    try await applyAuthorizedDesired(agent: agent, desired: desired, localRecord: nil, epoch: epoch, key: key, outcome: &outcome)
+                    try await applyAuthorizedDesired(agent: agent, desired: desired, localRecord: localRecord, epoch: epoch, key: key, outcome: &outcome)
                 }
             }
             return
@@ -916,9 +928,7 @@ public actor AgentControlPlaneReconciler {
                 pendingDesiredRev: agent.desiredRev,
                 pendingReason: reason
             )
-            try await client.publishReported(
-                agentId: agent.agentId,
-                expectedReportedRev: agent.reportedRev,
+            try await publishReported(agent,
                 payload: reported,
                 agentNpub: reported.agentNpub,
                 state: .pendingOwnerApproval,
@@ -947,7 +957,9 @@ public actor AgentControlPlaneReconciler {
                 id: agent.agentId,
                 name: desired.name,
                 baseFolder: desired.workingFolder,
-                remote: nil
+                remote: nil,
+                provisioning: .init(scope: SHA256Hex.of(appliedStateKey(agent.agentId)),
+                                    event: agent.desiredSig.id, revision: agent.desiredRev)
             )
             targetId = summary.id
             baseFolder = summary.baseFolder
@@ -965,6 +977,7 @@ public actor AgentControlPlaneReconciler {
         )
         nextApplied.eventId = agent.desiredSig.id
         try saveAppliedState(nextApplied)
+        try await activate(desired, engine: engine)
         let reported = try await buildReportedPayload(
             agentId: agent.agentId,
             engine: engine,
@@ -972,9 +985,7 @@ public actor AgentControlPlaneReconciler {
             pendingDesiredRev: nil,
             pendingReason: nil
         )
-        try await client.publishReported(
-            agentId: agent.agentId,
-            expectedReportedRev: agent.reportedRev,
+        try await publishReported(agent,
             payload: reported,
             agentNpub: engine.identity.npub,
             state: .active,
@@ -992,6 +1003,9 @@ public actor AgentControlPlaneReconciler {
         baseFolder: String?,
         preserveTimer: Bool
     ) async throws {
+        if try engine.db.getSetting("control_plane_quarantine") == "1" {
+            try engine.db.setSetting("control_plane_resume", value: desired.desiredState == "enabled" ? "1" : "")
+        }
         try engine.db.setSetting("control_plane_name", value: desired.name)
         try engine.db.setSetting("control_plane_display_name", value: desired.displayName ?? desired.name)
         try engine.db.setSetting("control_plane_about", value: desired.about ?? "")
@@ -1079,8 +1093,9 @@ public actor AgentControlPlaneReconciler {
         for (key, existing) in currentByKey where !desiredKeys.contains(key) {
             try await engine.revokeWorkspaceEnrollment(bindingId: existing.id)
         }
+    }
 
-        try engine.db.setSetting("control_plane_resume", value: "")
+    private func activate(_ desired: AgentControlDesiredPayload, engine: LocalAgentHostEngine) async throws {
         try engine.db.setSetting("control_plane_quarantine", value: "")
         let currentDesired = try engine.db.desiredState()
         let wantsStopped = desired.desiredState == "stopped" || desired.desiredState == "disabled"
@@ -1089,6 +1104,7 @@ public actor AgentControlPlaneReconciler {
         } else if desired.desiredState == "enabled" && currentDesired != .enabled {
             try await engine.start()
         }
+        try engine.db.setSetting("control_plane_resume", value: "")
     }
 
     private func resolveBaseline(
@@ -1207,6 +1223,30 @@ public actor AgentControlPlaneReconciler {
     }
 
     // MARK: - Durable Applied State in Host SQLite
+
+    private struct ReportFailure: Error {}
+
+    private func reportKey(_ id: String) -> String {
+        appliedStateKey(id) + ":reported_event"
+    }
+
+    private func publishReported(_ agent: AgentControlAgentRecord, payload: AgentControlReportedPayload,
+                                 agentNpub: String?, state: AgentControlAgentState, epoch: Int, key: Data) async throws {
+        // A same-epoch envelope can describe an earlier desired event. Only a
+        // successful PUT confirms this event, including after a forced refresh.
+        let confirmation = reportKey(agent.agentId)
+        do {
+            try hostDB.setSetting(confirmation, value: "")
+            try await client.publishReported(agentId: agent.agentId, expectedReportedRev: agent.reportedRev,
+                                             payload: payload, agentNpub: agentNpub, state: state, epoch: epoch, key: key)
+            try hostDB.setSetting(confirmation, value: agent.desiredSig.id)
+        } catch let error as AgentControlHostError {
+            if case .accessRevoked = error { throw error }
+            throw ReportFailure()
+        } catch {
+            throw ReportFailure()
+        }
+    }
 
     private func appliedStateKey(_ agentId: String) -> String {
         "control_plane_applied:\(client.pairing.origin):\(client.pairing.ownerNpub):\(client.deviceIdentity.npub):\(agentId)"
