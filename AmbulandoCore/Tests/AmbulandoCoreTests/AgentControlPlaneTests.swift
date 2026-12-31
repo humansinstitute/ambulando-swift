@@ -337,6 +337,17 @@ import Testing
 
         // 6. Explicit owner approval with exact epoch 3 proposal_id transitions to active.
         let epoch3ProposalId = pendingTampered.record.desiredSig.id
+        await #expect(throws: (any Error).self) {
+            try await ownerCP.approvePendingAgent(agentId: pendingId, deviceNpub: deviceA.npub,
+                expectedDesiredRev: pendingTampered.record.desiredRev, proposalId: epoch3ProposalId,
+                approvedDesired: pendingTampered.desired, rawApprovedPlaintext: Data("{}".utf8))
+        }
+        await #expect(throws: AgentControlClientError.rejectionUnsupported) {
+            try await ownerCP.revertPendingAgent(agentId: pendingId, deviceNpub: deviceA.npub,
+                expectedDesiredRev: pendingTampered.record.desiredRev, proposalId: epoch3ProposalId,
+                priorDesired: pendingTampered.desired)
+        }
+        #expect(try await ownerCP.fetchSnapshot().agents.first { $0.record.agentId == pendingId }?.record.desiredSig.id == epoch3ProposalId)
         try await ownerCP.approvePendingAgent(
             agentId: pendingId,
             deviceNpub: deviceA.npub,

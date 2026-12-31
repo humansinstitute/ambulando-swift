@@ -226,6 +226,11 @@ public actor LocalAgentRegistry {
             do { try await engine.migrateClaudeToken() }
             catch { engine.db.log("warn", category: "provider", "Could not migrate the Claude token. Check Model access.") }
             await engine.useHome(home, claim: record.remote?.claim)
+            // A managed agent may have been removed while this daemon was offline.
+            if record.controlPlaneAgentId != nil, try engine.db.desiredState() == .enabled {
+                try engine.db.setSetting("control_plane_resume", value: "1")
+                try engine.db.setDesiredState(.stopped)
+            }
             engines[record.id] = engine
             await engine.boot(installSystemObservers: installSystemObservers, sweepOrphans: false)
             if swept > 0 { engine.db.log("warn", category: "recovery", "Swept \(swept) orphaned child process(es) on host boot.") }

@@ -1134,6 +1134,9 @@ public actor LocalAgentHostEngine {
             ?? folders.first?.canonicalPath
             ?? FileManager.default.temporaryDirectory.path
         var instructions: [String] = []
+        if let managed = try db.getSetting("control_plane_instructions"), !managed.isEmpty {
+            instructions.append(managed)
+        }
         if let launch { instructions.append(launch.instructions) }
         if let selected, selected != home?.path {
             instructions.append(try AgentHome(selected).projectInstructions())

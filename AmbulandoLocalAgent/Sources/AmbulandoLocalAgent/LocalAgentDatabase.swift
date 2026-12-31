@@ -29,6 +29,9 @@ public final class LocalAgentDatabase: @unchecked Sendable {
             try executeUnlocked("PRAGMA journal_mode=WAL")
             try executeUnlocked("PRAGMA synchronous=FULL")
             try executeUnlocked("PRAGMA busy_timeout=5000")
+            try executeUnlocked("BEGIN IMMEDIATE")
+            var committed = false
+            defer { if !committed { try? executeUnlocked("ROLLBACK") } }
             try executeUnlocked("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             try executeUnlocked("""
                 CREATE TABLE IF NOT EXISTS bindings(
@@ -48,8 +51,16 @@ public final class LocalAgentDatabase: @unchecked Sendable {
                     updated_at REAL NOT NULL
                 )
                 """)
+            // Recover old non-atomic builds interrupted between DROP and RENAME.
+            if !(try rowsUnlocked("PRAGMA table_info(bindings_v2)")).isEmpty,
+               try rowsUnlocked("SELECT 1 FROM bindings LIMIT 1").isEmpty {
+                try executeUnlocked("DROP TABLE bindings")
+                try executeUnlocked("ALTER TABLE bindings_v2 RENAME TO bindings")
+            }
             try migrateBindingsSchemaUnlocked()
             try executeUnlocked("CREATE UNIQUE INDEX IF NOT EXISTS idx_bindings_origin_workspace_agent ON bindings(origin, workspace_id, agent_npub)")
+            try executeUnlocked("COMMIT")
+            committed = true
             try executeUnlocked("""
                 CREATE TABLE IF NOT EXISTS jobs(
                     id TEXT PRIMARY KEY,
@@ -170,7 +181,7 @@ public final class LocalAgentDatabase: @unchecked Sendable {
         let appNpubNotNull = info.first(where: { $0["name"] == "app_npub" })?["notnull"] == "1"
         guard !hasAllowedApps || appNpubNotNull else { return }
 
-        let allowedExpr = hasAllowedApps ? "COALESCE(NULLIF(allowed_apps_json, ''), '[\"*\"]')" : "'[\"*\"]'"
+        let allowedExpr = hasAllowedApps ? "COALESCE(allowed_apps_json, '[]')" : "'[\"*\"]'"
         try executeUnlocked("DROP TABLE IF EXISTS bindings_v2")
         try executeUnlocked("""
             CREATE TABLE bindings_v2(
@@ -388,7 +399,7 @@ public final class LocalAgentDatabase: @unchecked Sendable {
             let rawRows = try rowsUnlocked("SELECT * FROM bindings ORDER BY created_at ASC")
             return rawRows.map { row in
                 let authors = (row["trusted_authors"].flatMap { Data($0.utf8) }.flatMap { try? JSONDecoder().decode([String].self, from: $0) }) ?? []
-                let allowedApps = (row["allowed_apps_json"].flatMap { Data($0.utf8) }.flatMap { try? JSONDecoder().decode([String].self, from: $0) }) ?? ["*"]
+                let allowedApps = (row["allowed_apps_json"].flatMap { Data($0.utf8) }.flatMap { try? JSONDecoder().decode([String].self, from: $0) }) ?? []
                 let sub = row["subscription_id"] ?? ""
                 let cursor = row["cursor"] ?? ""
                 let gap = row["cursor_gap"] ?? ""

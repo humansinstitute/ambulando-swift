@@ -11,6 +11,10 @@ public struct AgentControlAppliedState: Codable, Sendable, Equatable {
     public var appliedDesiredRev: Int64
     public var appliedDesired: AgentControlDesiredPayload?
     /// Active pending-approval latch: current pending `desired_sig.id` (updated across reseals).
+    public var pendingBytes: Data?
+    public var removed: Bool?
+    public var removalReportedEpoch: Int?
+    public var eventId: String?
     public var pendingProposalId: String?
     /// Original unrotated event ID of the pending proposal.
     public var pendingOriginId: String?
@@ -207,27 +211,6 @@ public actor AgentControlPlaneReconciler {
             return outcome
         }
 
-        // Republish device metadata if stale/missing (rotation invalidated it) or sealed under an older epoch.
-        if let myDevice = snapshot.devices.first(where: { $0.deviceNpub == deviceNpub }) {
-            let needsEpochReseal = forceRepublishForEpoch
-                || myDevice.isStale
-                || myDevice.metaEnc?.epoch != verified.epoch
-                || (lastPublishedDeviceEpoch > 0 && lastPublishedDeviceEpoch < verified.epoch)
-            if needsEpochReseal {
-                let meta = await buildDeviceMetadata()
-                try await client.publishDeviceMetadata(
-                    meta,
-                    expectedRev: myDevice.metaRev,
-                    epoch: verified.epoch,
-                    key: verified.key
-                )
-                lastPublishedDeviceEpoch = verified.epoch
-                outcome.republishedDeviceMetadata = true
-            } else if lastPublishedDeviceEpoch == 0 {
-                lastPublishedDeviceEpoch = verified.epoch
-            }
-        }
-
         let policy = snapshot.delegationPolicy
 
         for agent in snapshot.agents where agent.deviceNpub == deviceNpub {
@@ -250,6 +233,27 @@ public actor AgentControlPlaneReconciler {
                     "Ignored or failed reconciliation for agent \(agent.agentId): \(SecretRedactor.redact(error.localizedDescription))"
                 )
                 outcome.ignoredAgentIds.append(agent.agentId)
+            }
+        }
+
+        // Republish device metadata if stale/missing (rotation invalidated it) or sealed under an older epoch.
+        if let myDevice = snapshot.devices.first(where: { $0.deviceNpub == deviceNpub }) {
+            let needsEpochReseal = forceRepublishForEpoch
+                || myDevice.isStale
+                || myDevice.metaEnc?.epoch != verified.epoch
+                || (lastPublishedDeviceEpoch > 0 && lastPublishedDeviceEpoch < verified.epoch)
+            if needsEpochReseal {
+                let meta = await buildDeviceMetadata()
+                try await client.publishDeviceMetadata(
+                    meta,
+                    expectedRev: myDevice.metaRev,
+                    epoch: verified.epoch,
+                    key: verified.key
+                )
+                lastPublishedDeviceEpoch = verified.epoch
+                outcome.republishedDeviceMetadata = true
+            } else if lastPublishedDeviceEpoch == 0 {
+                lastPublishedDeviceEpoch = verified.epoch
             }
         }
 
@@ -292,7 +296,8 @@ public actor AgentControlPlaneReconciler {
         outcome: inout AgentControlReconcileOutcome
     ) async throws {
         // 1. Envelope must match current epoch and parse exact Strengthened A tag mode.
-        guard agent.desiredEnc.epoch == epoch else {
+        guard agent.desiredRev > 0, agent.desiredEnc.epoch > 0,
+              agent.desiredEnc.epoch == epoch || (agent.state == .removed && agent.desiredEnc.epoch < epoch) else {
             outcome.ignoredAgentIds.append(agent.agentId)
             return
         }
@@ -306,6 +311,20 @@ public actor AgentControlPlaneReconciler {
 
         let existingState = try loadAppliedState(agentId: agent.agentId)
         let localRecord = await registry.record(controlPlaneAgentId: agent.agentId)
+        // A local ID from another pairing must never authorize mutation or removal.
+        if let localRecord, localRecord.controlPlaneAgentId != agent.agentId || existingState == nil {
+            outcome.ignoredAgentIds.append(agent.agentId)
+            return
+        }
+        if let state = existingState {
+            let floor = max(state.appliedDesiredRev, state.pendingDesiredRev ?? 0)
+            guard agent.desiredRev >= floor,
+                  state.removed != true || agent.state == .removed,
+                  agent.desiredRev != floor || (state.pendingProposalId ?? state.eventId) == agent.desiredSig.id else {
+                outcome.ignoredAgentIds.append(agent.agentId)
+                return
+            }
+        }
         let reportedNeedsRepublish = forceRepublishForEpoch
             || agent.isReportedStale
             || agent.reportedEnc?.epoch != epoch
@@ -313,6 +332,10 @@ public actor AgentControlPlaneReconciler {
         // 2. Verify cryptographic proof according to exact mode.
         switch proofMode {
         case .reseal(let resealState, let originSigner, let originId):
+            guard agent.state != .removed else {
+                outcome.ignoredAgentIds.append(agent.agentId)
+                return
+            }
             // Reseal MUST be signed by owner_npub with exact 11 tags AND carry verified desired_origin_sig.
             do {
                 _ = try AgentControlCrypto.verifySlotProof(
@@ -361,10 +384,32 @@ public actor AgentControlPlaneReconciler {
             let isPending = (resealState == .pendingOwnerApproval) || (agent.state == .pendingOwnerApproval) || hostHasPendingLatch
 
             if isPending {
+                let bytes = try desiredBytes(agent, ownerNpub: ownerNpub, epoch: epoch, key: key)
+                if let prior = existingState, prior.hasPendingLatch {
+                    guard prior.pendingOriginId == originId, prior.pendingOriginSigner == originSigner,
+                          prior.pendingBytes == bytes, prior.pendingDesired == desired else {
+                        outcome.ignoredAgentIds.append(agent.agentId)
+                        return
+                    }
+                }
                 // Retain pending latch, advance pendingProposalId to the newly rotated desired_sig.id,
                 // keep original originId & originSigner, and NEVER apply locally.
                 let reason = existingState?.pendingReason
                     ?? (localRecord == nil ? "owner_approval_required_create" : "owner_approval_required_escalation")
+                var updatedLatch = AgentControlAppliedState(
+                    agentId: agent.agentId,
+                    localRecordId: existingState?.localRecordId ?? localRecord?.id ?? "",
+                    appliedDesiredRev: existingState?.appliedDesiredRev ?? 0,
+                    appliedDesired: existingState?.appliedDesired,
+                    pendingProposalId: agent.desiredSig.id,
+                    pendingOriginId: existingState?.pendingOriginId ?? originId,
+                    pendingOriginSigner: existingState?.pendingOriginSigner ?? originSigner,
+                    pendingDesiredRev: agent.desiredRev,
+                    pendingReason: reason,
+                    pendingDesired: desired
+                )
+                updatedLatch.pendingBytes = bytes
+                try saveAppliedState(updatedLatch)
                 let needsReport = reportedNeedsRepublish
                     || existingState?.pendingProposalId != agent.desiredSig.id
                     || agent.state != .pendingOwnerApproval
@@ -386,19 +431,6 @@ public actor AgentControlPlaneReconciler {
                         key: key
                     )
                 }
-                let updatedLatch = AgentControlAppliedState(
-                    agentId: agent.agentId,
-                    localRecordId: existingState?.localRecordId ?? localRecord?.id ?? "",
-                    appliedDesiredRev: existingState?.appliedDesiredRev ?? 0,
-                    appliedDesired: existingState?.appliedDesired,
-                    pendingProposalId: agent.desiredSig.id,
-                    pendingOriginId: existingState?.pendingOriginId ?? originId,
-                    pendingOriginSigner: existingState?.pendingOriginSigner ?? originSigner,
-                    pendingDesiredRev: agent.desiredRev,
-                    pendingReason: reason,
-                    pendingDesired: desired
-                )
-                try saveAppliedState(updatedLatch)
                 outcome.pendingApprovalAgentIds.append(agent.agentId)
                 return
             }
@@ -407,15 +439,17 @@ public actor AgentControlPlaneReconciler {
             // Independently enforce original signer authorization; fail closed if prior authorization cannot be established.
             if let localRecord, let existingState, existingState.appliedDesired == desired {
                 // Active continuity across rotation: already authorized and applied locally with unchanged plaintext.
-                let updated = AgentControlAppliedState(
+                var updated = AgentControlAppliedState(
                     agentId: agent.agentId,
                     localRecordId: localRecord.id,
                     appliedDesiredRev: agent.desiredRev,
                     appliedDesired: desired
                 )
+                updated.eventId = agent.desiredSig.id
                 try saveAppliedState(updated)
+                let engine = try await registry.engine(id: localRecord.id)
+                try await resumeVerifiedEngine(engine, desired: desired)
                 if reportedNeedsRepublish {
-                    let engine = try await registry.engine(id: localRecord.id)
                     let reported = try await buildReportedPayload(
                         agentId: agent.agentId,
                         engine: engine,
@@ -491,8 +525,9 @@ public actor AgentControlPlaneReconciler {
 
             // Already applied this exact approval rev? Just republish if stale.
             if let existingState, !existingState.hasPendingLatch, existingState.appliedDesiredRev == agent.desiredRev, let localRecord {
+                let engine = try await registry.engine(id: localRecord.id)
+                try await resumeVerifiedEngine(engine, desired: desired)
                 if reportedNeedsRepublish {
-                    let engine = try await registry.engine(id: localRecord.id)
                     let reported = try await buildReportedPayload(
                         agentId: agent.agentId,
                         engine: engine,
@@ -514,14 +549,11 @@ public actor AgentControlPlaneReconciler {
                 return
             }
 
-            // Verify exact pending proposal binding when a pending latch is held locally.
-            // Reject stale or substituted proposal_id!
-            if let existingState, existingState.hasPendingLatch {
-                guard existingState.pendingProposalId == proposalId else {
-                    hostDB.log("warn", category: "control-plane", "Rejected stale or mismatched approve proposal_id \(proposalId) for \(agent.agentId).")
-                    outcome.ignoredAgentIds.append(agent.agentId)
-                    return
-                }
+            guard let prior = existingState, prior.pendingProposalId == proposalId,
+                  prior.pendingDesiredRev == agent.desiredRev - 1, prior.pendingDesired == desired,
+                  prior.pendingBytes == (try desiredBytes(agent, ownerNpub: ownerNpub, epoch: epoch, key: key)) else {
+                outcome.ignoredAgentIds.append(agent.agentId)
+                return
             }
 
             // Owner explicitly approved the exact pending proposal: provision or update locally and clear pending latch!
@@ -554,7 +586,7 @@ public actor AgentControlPlaneReconciler {
                     ownerNpub: ownerNpub,
                     slot: .desired,
                     subjectId: agent.agentId,
-                    epoch: epoch,
+                    epoch: agent.desiredEnc.epoch,
                     rev: agent.desiredRev,
                     deviceNpub: deviceNpub,
                     desiredMode: proofMode,
@@ -577,7 +609,6 @@ public actor AgentControlPlaneReconciler {
                 return
             }
 
-            let desired = try openAndValidateDesired(agent: agent, ownerNpub: ownerNpub, epoch: epoch, key: key)
 
             // Explicit owner removal always permitted (delegates cannot remove).
             if agent.state == .removed {
@@ -586,11 +617,19 @@ public actor AgentControlPlaneReconciler {
                     outcome.ignoredAgentIds.append(agent.agentId)
                     return
                 }
+                var tombstone = AgentControlAppliedState(agentId: agent.agentId, localRecordId: localRecord?.id ?? "",
+                    appliedDesiredRev: agent.desiredRev, appliedDesired: nil)
+                tombstone.removed = true
+                tombstone.eventId = agent.desiredSig.id
+                tombstone.removalReportedEpoch = existingState?.removalReportedEpoch
+                try saveAppliedState(tombstone)
                 if let localRecord {
                     if localRecord.id == "primary" {
                         let engine = try await registry.engine(id: "primary")
                         try await engine.stop()
                     } else {
+                        let engine = try await registry.engine(id: localRecord.id)
+                        try await engine.stop()
                         try await registry.remove(id: localRecord.id)
                     }
                 }
@@ -606,7 +645,7 @@ public actor AgentControlPlaneReconciler {
                     enrolledWorkspaces: [],
                     lastError: nil
                 )
-                if existingState?.appliedDesiredRev != agent.desiredRev || reportedNeedsRepublish {
+                if tombstone.removalReportedEpoch != epoch {
                     try await client.publishReported(
                         agentId: agent.agentId,
                         expectedReportedRev: agent.reportedRev,
@@ -616,12 +655,14 @@ public actor AgentControlPlaneReconciler {
                         epoch: epoch,
                         key: key
                     )
+                    tombstone.removalReportedEpoch = epoch
+                    try saveAppliedState(tombstone)
                 }
-                try clearAppliedState(agentId: agent.agentId)
                 outcome.removedAgentIds.append(agent.agentId)
                 return
             }
 
+            let desired = try openAndValidateDesired(agent: agent, ownerNpub: ownerNpub, epoch: epoch, key: key)
             // Ordinary writes CANNOT clear an active pending latch (only purpose=approve + exact proposal_id can!).
             if let existingState, existingState.hasPendingLatch {
                 if existingState.pendingDesiredRev == agent.desiredRev && existingState.pendingProposalId == agent.desiredSig.id {
@@ -655,8 +696,9 @@ public actor AgentControlPlaneReconciler {
 
             // Already applied at this exact rev with no pending latch?
             if let existingState, existingState.appliedDesiredRev == agent.desiredRev, let localRecord {
+                let engine = try await registry.engine(id: localRecord.id)
+                try await resumeVerifiedEngine(engine, desired: desired)
                 if reportedNeedsRepublish {
-                    let engine = try await registry.engine(id: localRecord.id)
                     let reported = try await buildReportedPayload(
                         agentId: agent.agentId,
                         engine: engine,
@@ -692,6 +734,12 @@ public actor AgentControlPlaneReconciler {
                 outcome: &outcome
             )
         }
+    }
+
+    private func desiredBytes(_ agent: AgentControlAgentRecord, ownerNpub: String, epoch: Int, key: Data) throws -> Data {
+        let aad = try AgentControlAAD(ownerNpub: ownerNpub, epoch: epoch, slot: .desired,
+                                      subjectId: agent.agentId, rev: agent.desiredRev)
+        return try AgentControlCrypto.open(agent.desiredEnc, key: key, aad: aad)
     }
 
     private func openAndValidateDesired(
@@ -806,7 +854,6 @@ public actor AgentControlPlaneReconciler {
             }
             let baseline = try await resolveBaseline(
                 agentId: agent.agentId,
-                existingState: existingState,
                 record: record,
                 engine: engine
             )
@@ -844,6 +891,20 @@ public actor AgentControlPlaneReconciler {
         reportedNeedsRepublish: Bool,
         outcome: inout AgentControlReconcileOutcome
     ) async throws {
+        var pendingState = AgentControlAppliedState(
+            agentId: agent.agentId,
+            localRecordId: existingState?.localRecordId ?? localRecord?.id ?? "",
+            appliedDesiredRev: existingState?.appliedDesiredRev ?? 0,
+            appliedDesired: existingState?.appliedDesired,
+            pendingProposalId: agent.desiredSig.id,
+            pendingOriginId: originId,
+            pendingOriginSigner: originSigner,
+            pendingDesiredRev: agent.desiredRev,
+            pendingReason: reason,
+            pendingDesired: desired
+        )
+        pendingState.pendingBytes = try desiredBytes(agent, ownerNpub: client.pairing.ownerNpub, epoch: epoch, key: key)
+        try saveAppliedState(pendingState)
         let alreadyReported = agent.state == .pendingOwnerApproval
             && !reportedNeedsRepublish
             && existingState?.pendingProposalId == agent.desiredSig.id
@@ -867,19 +928,6 @@ public actor AgentControlPlaneReconciler {
                 key: key
             )
         }
-        let pendingState = AgentControlAppliedState(
-            agentId: agent.agentId,
-            localRecordId: existingState?.localRecordId ?? localRecord?.id ?? "",
-            appliedDesiredRev: existingState?.appliedDesiredRev ?? 0,
-            appliedDesired: existingState?.appliedDesired,
-            pendingProposalId: agent.desiredSig.id,
-            pendingOriginId: originId,
-            pendingOriginSigner: originSigner,
-            pendingDesiredRev: agent.desiredRev,
-            pendingReason: reason,
-            pendingDesired: desired
-        )
-        try saveAppliedState(pendingState)
         outcome.pendingApprovalAgentIds.append(agent.agentId)
     }
 
@@ -907,13 +955,17 @@ public actor AgentControlPlaneReconciler {
             baseFolder = summary.baseFolder
         }
         let engine = try await registry.engine(id: targetId)
-        try await applyDesired(desired, to: engine, baseFolder: baseFolder)
-        let nextApplied = AgentControlAppliedState(
+        let prior = try loadAppliedState(agentId: agent.agentId)
+        let preserveTimer = prior?.appliedDesired?.internetMode == desired.internetMode
+            && ["24h", "7d"].contains(desired.internetMode) && prior?.hasPendingLatch != true
+        try await applyDesired(desired, to: engine, baseFolder: baseFolder, preserveTimer: preserveTimer)
+        var nextApplied = AgentControlAppliedState(
             agentId: agent.agentId,
             localRecordId: targetId,
             appliedDesiredRev: agent.desiredRev,
             appliedDesired: desired
         )
+        nextApplied.eventId = agent.desiredSig.id
         try saveAppliedState(nextApplied)
         let reported = try await buildReportedPayload(
             agentId: agent.agentId,
@@ -939,7 +991,8 @@ public actor AgentControlPlaneReconciler {
     private func applyDesired(
         _ desired: AgentControlDesiredPayload,
         to engine: LocalAgentHostEngine,
-        baseFolder: String?
+        baseFolder: String?,
+        preserveTimer: Bool
     ) async throws {
         try engine.db.setSetting("control_plane_name", value: desired.name)
         try engine.db.setSetting("control_plane_display_name", value: desired.displayName ?? desired.name)
@@ -984,7 +1037,7 @@ public actor AgentControlPlaneReconciler {
 
         let mappedInternet: InternetPermissionMode? = desired.internetMode == "on"
             ? .always : InternetPermissionMode(rawValue: desired.internetMode)
-        if let mode = mappedInternet {
+        if let mode = mappedInternet, !preserveTimer {
             let current = try engine.db.internetGrant()
             let currentEffective: InternetPermissionMode = current.isCurrentlyAllowed() ? current.mode : .off
             if currentEffective != mode {
@@ -1029,6 +1082,7 @@ public actor AgentControlPlaneReconciler {
             try await engine.revokeWorkspaceEnrollment(bindingId: existing.id)
         }
 
+        try engine.db.setSetting("control_plane_resume", value: "")
         let currentDesired = try engine.db.desiredState()
         let wantsStopped = desired.desiredState == "stopped" || desired.desiredState == "disabled"
         if wantsStopped && currentDesired != .stopped {
@@ -1040,13 +1094,9 @@ public actor AgentControlPlaneReconciler {
 
     private func resolveBaseline(
         agentId: String,
-        existingState: AgentControlAppliedState?,
         record: LocalAgentRecord,
         engine: LocalAgentHostEngine
     ) async throws -> AgentControlDesiredPayload {
-        if let existingState, let applied = existingState.appliedDesired, existingState.appliedDesiredRev > 0 {
-            return applied
-        }
         let provider = try engine.db.providerConfig()
         let grants = try engine.db.folderGrants()
         let internet = try engine.db.internetGrant()
@@ -1160,7 +1210,7 @@ public actor AgentControlPlaneReconciler {
     // MARK: - Durable Applied State in Host SQLite
 
     private func appliedStateKey(_ agentId: String) -> String {
-        "control_plane_applied:\(agentId)"
+        "control_plane_applied:\(client.pairing.origin):\(client.pairing.ownerNpub):\(client.deviceIdentity.npub):\(agentId)"
     }
 
     public func loadAppliedState(agentId: String) throws -> AgentControlAppliedState? {
@@ -1174,8 +1224,11 @@ public actor AgentControlPlaneReconciler {
         try hostDB.saveJSON(state, key: appliedStateKey(state.agentId))
     }
 
-    private func clearAppliedState(agentId: String) throws {
-        try hostDB.setSetting(appliedStateKey(agentId), value: "")
+    private func resumeVerifiedEngine(_ engine: LocalAgentHostEngine, desired: AgentControlDesiredPayload) async throws {
+        if try engine.db.getSetting("control_plane_resume") == "1", desired.desiredState == "enabled" {
+            try await engine.start()
+            try engine.db.setSetting("control_plane_resume", value: "")
+        }
     }
 }
 

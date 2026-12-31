@@ -96,6 +96,8 @@ struct AgentControlHostTests {
             INSERT INTO bindings VALUES('new-row','\(Self.origin)','\(Self.workspaceA)','\(Self.appAlexandria)','\(agentNpub)','c2','s2','[]','20','',1,200,200);
             """
         try #require(sqlite3_exec(rawDB, legacySQL, nil, nil, nil) == SQLITE_OK)
+        // Simulate an interrupted rebuild. SQLite must roll back DROP on close.
+        try #require(sqlite3_exec(rawDB, "BEGIN IMMEDIATE; CREATE TABLE bindings_v2 AS SELECT * FROM bindings; DROP TABLE bindings", nil, nil, nil) == SQLITE_OK)
         sqlite3_close(rawDB)
 
         // Opening via LocalAgentDatabase migrates schema and deduplicates to the newest enabled row.
@@ -105,6 +107,13 @@ struct AgentControlHostTests {
         #expect(migrated[0].id == "new-row")
         #expect(migrated[0].allowedApps == ["*"])
         #expect(migrated[0].cursor == "20")
+
+        try #require(sqlite3_open(dbPath, &rawDB) == SQLITE_OK)
+        try #require(sqlite3_exec(rawDB, "UPDATE bindings SET allowed_apps_json='bad'; ALTER TABLE bindings RENAME TO bindings_v2", nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(rawDB)
+        let recovered = try LocalAgentDatabase(path: dbPath)
+        #expect(try recovered.listBindings().first?.allowedApps == [])
+        #expect(try recovered.listBindings().first?.cursor == "20")
 
         // Saving a multi-app binding without `appNpub` and explicit `allowedApps` replaces by `(origin, workspace_id, agent_npub)`.
         let multiApp = WorkspaceEnrollmentBinding(
@@ -225,6 +234,7 @@ struct AgentControlHostTests {
     private final class MockHostControlTransport: AgentControlHostTransport, @unchecked Sendable {
         private let lock = NSLock()
         var currentSnapshot: AgentControlSnapshot?
+        var failReports = false
         var forcedError: (status: Int, code: String)?
         var publishedDeviceMetas: [(rev: Int64, epoch: Int, metadata: AgentControlDeviceMetadata)] = []
         var publishedReports: [(agentId: String, state: AgentControlAgentState?, agentNpub: String?, epoch: Int, rev: Int64, payload: AgentControlReportedPayload)] = []
@@ -273,6 +283,7 @@ struct AgentControlHostTests {
                     return (Data(#"{"ok":true}"#.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
                 }
                 if method == "PUT", url.path.hasPrefix("/api/v5/agent-control/agents/"), url.path.hasSuffix("/reported") {
+                    if failReports { throw URLError(.notConnectedToInternet) }
                     let agentId = String(url.path.dropFirst("/api/v5/agent-control/agents/".count).dropLast("/reported".count))
                     let req = try JSONDecoder().decode(AgentControlPutReportedRequest.self, from: try #require(request.httpBody))
                     let rev = req.expectedReportedRev + 1
@@ -350,7 +361,9 @@ struct AgentControlHostTests {
         reportedStale: Bool? = nil
     ) throws -> AgentControlAgentRecord {
         let aad = try AgentControlAAD(ownerNpub: ownerNpub, epoch: epoch, slot: .desired, subjectId: agentId, rev: rev)
-        let enc = try AgentControlCrypto.seal(try JSONEncoder().encode(desired), key: key, aad: aad)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let enc = try AgentControlCrypto.seal(try encoder.encode(desired), key: key, aad: aad)
         let sig = try AgentControlCrypto.signSlotProof(
             envelope: enc,
             ownerNpub: ownerNpub,
@@ -475,8 +488,14 @@ struct AgentControlHostTests {
         #expect(out2.appliedAgentIds == [activeId])
         #expect(try grugEngine.db.getSetting("control_plane_instructions") == "Even simpler instructions")
 
+        let context = try await grugEngine.sessionContext("Run", explicitWorkDir: nil, folders: [])
+        #expect(context.1.contains(nonEscalating.instructions))
+        #expect(!context.1.contains(activeDesired.instructions))
+        var narrowed = grugBindings[0]
+        narrowed.allowedApps = [Self.appAmbulando]
+        try grugEngine.db.saveBinding(narrowed)
         var escalating = nonEscalating
-        escalating.internetMode = "always"
+        escalating.instructions = "Do not restore revoked apps"
         let grugRev3 = try Self.sealDesiredRow(
             ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub, agentId: activeId,
             epoch: 1, rev: 3, key: key1, desired: escalating, signer: cos, wireState: .active, reportedRev: 2
@@ -485,10 +504,34 @@ struct AgentControlHostTests {
             owner: owner, deviceNpub: deviceIdentity.npub, epoch: 1, policyRev: 1, key: key1,
             delegates: [cosRule], agents: [grugRev3, pendingRow1]
         )
+        transport.failReports = true
+        _ = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot())
+        #expect(try await reconciler.loadAppliedState(agentId: activeId)?.pendingProposalId == grugRev3.desiredSig.id)
+        transport.failReports = false
         let out3 = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot())
         #expect(out3.pendingApprovalAgentIds.contains(activeId))
+        #expect(try grugEngine.db.listBindings().first?.allowedApps == [Self.appAmbulando])
         // Local internet permission MUST remain off!
         #expect(try !grugEngine.db.internetGrant().isCurrentlyAllowed())
+
+        let timerId = "cccccccc-dddd-4eee-8fff-aaaaaaaaaaaa"
+        var timed = AgentControlDesiredPayload(agentId: timerId, name: "Timed", instructions: "Run", internetMode: "24h")
+        for rev: Int64 in 1...3 {
+            timed.instructions = "Edit " + String(rev)
+            let row = try Self.sealDesiredRow(ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub,
+                agentId: timerId, epoch: 1, rev: rev, key: key1, desired: timed,
+                signer: rev == 3 ? cos : owner, wireState: .active)
+            transport.currentSnapshot = try Self.makeSnapshot(owner: owner, deviceNpub: deviceIdentity.npub,
+                epoch: 1, policyRev: 1, key: key1, delegates: [cosRule], agents: [row])
+            let result = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot())
+            let db = try await registry.engine(id: timerId).db
+            if rev == 1 {
+                try db.setInternetGrant(.granted(.hours24, now: Date(timeIntervalSince1970: 100)))
+            } else {
+                #expect(try db.internetGrant().expiresAt == Date(timeIntervalSince1970: 86500))
+                if rev == 3 { #expect(result.pendingApprovalAgentIds == [timerId]) }
+            }
+        }
 
         // --- Case D: Rotation epoch 1 -> 2 -> 3 with server stripping state to "active" on reseal! ---
         // Host MUST preserve pending latch on pendingId, NEVER treat reseal as approval, and republish stale device metadata & reports!
@@ -561,6 +604,18 @@ struct AgentControlHostTests {
         #expect(outStale.ignoredAgentIds == [pendingId])
         #expect(await registry.record(controlPlaneAgentId: pendingId) == nil)
 
+        for rev: Int64 in [4, 5] {
+            var changed = pendingDesired
+            if rev == 4 { changed.instructions += " substituted" }
+            let bad = try Self.sealDesiredRow(ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub,
+                agentId: pendingId, epoch: 3, rev: rev, key: key3, desired: changed, signer: owner,
+                wireState: .active, desiredMode: .approve(proposalId: pendingReseal3.desiredSig.id))
+            transport.currentSnapshot = try Self.makeSnapshot(owner: owner, deviceNpub: deviceIdentity.npub,
+                epoch: 3, policyRev: 3, key: key3, delegates: [cosRule], agents: [bad])
+            let rejected = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot())
+            #expect(rejected.ignoredAgentIds == [pendingId])
+        }
+
         // --- Case F: Legitimate explicit owner approval with EXACT epoch 3 proposal_id provisions Scout! ---
         let validApprove = try Self.sealDesiredRow(
             ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub, agentId: pendingId,
@@ -572,6 +627,10 @@ struct AgentControlHostTests {
             owner: owner, deviceNpub: deviceIdentity.npub, epoch: 3, policyRev: 3, key: key3,
             delegates: [cosRule], agents: [validApprove]
         )
+        let empty = try LocalAgentDatabase(path: root.appendingPathComponent("empty.sqlite").path)
+        let noLatch = AgentControlPlaneReconciler(registry: registry, client: client, hostDB: empty)
+        let absent = try await noLatch.reconcileSnapshot(try await client.fetchSnapshot())
+        #expect(absent.ignoredAgentIds == [pendingId])
         let outApprove = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot())
         #expect(outApprove.appliedAgentIds == [pendingId])
         let scoutRecord = try #require(await registry.record(controlPlaneAgentId: pendingId))
@@ -600,14 +659,83 @@ struct AgentControlHostTests {
         #expect(transport.publishedReports.last?.epoch == 4)
         #expect(transport.publishedReports.last?.state == .active)
 
+        // Miss removal at epoch 4, reconnect at epoch 5 with only the new key.
+        let removed = try Self.sealDesiredRow(ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub,
+            agentId: pendingId, epoch: 4, rev: 6, key: key4, desired: pendingDesired, signer: owner,
+            wireState: .removed, desiredMode: .standard(state: .removed))
+        let key5 = SyncCipher.randomKey()
+        transport.decryptKey = key5
+        transport.currentSnapshot = try Self.makeSnapshot(owner: owner, deviceNpub: deviceIdentity.npub,
+            epoch: 5, policyRev: 5, key: key5, delegates: [cosRule], agents: [removed])
+        let removal = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot())
+        #expect(removal.removedAgentIds == [pendingId])
+        #expect(await registry.record(controlPlaneAgentId: pendingId) == nil)
+        let restarted = AgentControlPlaneReconciler(registry: registry, client: client, hostDB: hostDB)
+        _ = try await restarted.reconcileSnapshot(try await client.fetchSnapshot())
+        #expect(transport.publishedReports.filter { $0.state == .removed }.count == 1)
+        let replay = try Self.sealDesiredRow(ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub,
+            agentId: pendingId, epoch: 5, rev: 4, key: key5, desired: pendingDesired, signer: owner, wireState: .active)
+        transport.currentSnapshot = try Self.makeSnapshot(owner: owner, deviceNpub: deviceIdentity.npub,
+            epoch: 5, policyRev: 5, key: key5, delegates: [cosRule], agents: [replay])
+        let replayed = try await restarted.reconcileSnapshot(try await client.fetchSnapshot())
+        #expect(replayed.ignoredAgentIds == [pendingId])
+
         // --- Case H: Rollback of epoch 4 -> 3 fails closed! ---
         transport.currentSnapshot = try Self.makeSnapshot(
             owner: owner, deviceNpub: deviceIdentity.npub, epoch: 3, policyRev: 4, key: key3,
             delegates: [cosRule], agents: [validApprove]
         )
-        await #expect(throws: AgentControlCryptoError.rollbackDetected(field: "current_epoch", incoming: 3, floor: 4)) {
+        await #expect(throws: AgentControlCryptoError.rollbackDetected(field: "current_epoch", incoming: 3, floor: 5)) {
             _ = try await client.fetchSnapshot()
         }
+    }
+
+    @Test func daemonBootWaitsForVerifiedOwnerEditBeforeResuming() async throws {
+        let root = try Self.makeTempDir("ac-reboot")
+        let base = try Self.makeTempDir("ac-reboot-base")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: base)
+        }
+        let store = InMemorySecretStore()
+        let first = try LocalAgentRegistry(hostRoot: root, baseParent: base, secretStore: store)
+        try await first.bootAll(installSystemObservers: false, sweepOrphans: false)
+        let owner = try Self.keyPair(0x33)
+        let device = try await first.ensureDeviceIdentity()
+        let key = SyncCipher.randomKey()
+        let transport = MockHostControlTransport(ownerNpub: owner.npub, deviceNpub: device.npub, key: key)
+        let id = "dddddddd-cccc-4bbb-8aaa-ffffffffffff"
+        func snapshot(_ rev: Int64, _ instructions: String) throws -> AgentControlSnapshot {
+            let desired = AgentControlDesiredPayload(agentId: id, name: "Managed", instructions: instructions, desiredState: "enabled")
+            let row = try Self.sealDesiredRow(ownerNpub: owner.npub, deviceNpub: device.npub, agentId: id,
+                epoch: 1, rev: rev, key: key, desired: desired, signer: owner, wireState: .active)
+            return try Self.makeSnapshot(owner: owner, deviceNpub: device.npub, epoch: 1, policyRev: 1,
+                                         key: key, delegates: [], agents: [row])
+        }
+        transport.currentSnapshot = try snapshot(1, "Initial instructions")
+        let pairing = try await first.pairControlPlane(origin: Self.origin, ownerNpub: owner.npub, startLoop: false)
+        let db = try await first.engine(id: "primary").db
+        let client = AgentControlPlaneClient(deviceIdentity: device, pairing: pairing, database: db, transport: transport)
+        let reconciler = AgentControlPlaneReconciler(registry: first, client: client, hostDB: db)
+        _ = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot())
+        #expect(try await first.engine(id: id).db.desiredState() == .enabled)
+        await first.shutdownAll()
+
+        let second = try LocalAgentRegistry(hostRoot: root, baseParent: base, secretStore: store)
+        try await second.bootAll(installSystemObservers: false, sweepOrphans: false)
+        let engine = try await second.engine(id: id)
+        #expect(try engine.db.desiredState() == .stopped)
+        transport.currentSnapshot = try snapshot(2, "New headless instructions")
+        await second.startControlPlaneIfPaired(transport: transport)
+        for _ in 0..<200 {
+            if try engine.db.desiredState() == .enabled { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let context = try await engine.sessionContext("Task", explicitWorkDir: nil, folders: [])
+        #expect(context.1.contains("New headless instructions"))
+        #expect(!context.1.contains("Initial instructions"))
+        #expect(try engine.db.desiredState() == .enabled)
+        await second.shutdownAll()
     }
 
     @Test func ipcControlPlanePairingPersistsOnlyOriginAndOwner() async throws {

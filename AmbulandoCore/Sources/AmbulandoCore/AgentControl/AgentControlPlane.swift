@@ -3,6 +3,7 @@ import Foundation
 
 /// Explicit failures from `AgentControlPlane` (never downgrades or skips signature verification).
 public enum AgentControlClientError: LocalizedError, Equatable, Sendable {
+    case rejectionUnsupported
     case signerRequired
     case keyUnavailable(epoch: Int)
     case missingPolicySignature
@@ -19,6 +20,7 @@ public enum AgentControlClientError: LocalizedError, Equatable, Sendable {
 
     public var errorDescription: String? {
         switch self {
+        case .rejectionUnsupported: "Signed rejection is unavailable. The proposal remains pending and current restrictions stay in effect."
         case .signerRequired: "An unlocked direct Nostr identity is required for agent control."
         case .keyUnavailable(let epoch): "The agent control-plane key for epoch \(epoch) is unavailable for this identity."
         case .missingPolicySignature: "The server returned a delegation policy without an owner signature."
@@ -770,7 +772,16 @@ public actor AgentControlPlane {
         let (epoch, key) = try await currentKey(ownerNpub: signerNpub)
         let nextRev = expectedDesiredRev + 1
         let aad = try AgentControlAAD(ownerNpub: signerNpub, epoch: epoch, slot: .desired, subjectId: agentId, rev: nextRev)
-        let plaintext = try rawApprovedPlaintext ?? Self.encodeJSON(approvedDesired)
+        let snapshot = try await fetchSnapshot(ownerNpub: signerNpub)
+        guard snapshot.currentEpoch == epoch,
+              let pending = snapshot.agents.first(where: { $0.record.agentId == agentId }),
+              pending.record.deviceNpub == deviceNpub, pending.record.desiredRev == expectedDesiredRev,
+              pending.effectiveState == .pendingOwnerApproval, pending.record.desiredSig.id == proposalId,
+              pending.desired == approvedDesired,
+              rawApprovedPlaintext == nil || rawApprovedPlaintext == pending.desiredPlaintext else {
+            throw AgentControlCryptoError.invalidSignature("Proposal changed or is not pending")
+        }
+        let plaintext = pending.desiredPlaintext
         let enc = try AgentControlCrypto.seal(plaintext, key: key, aad: aad)
         let sig = try await signSlot(
             envelope: enc,
@@ -795,8 +806,7 @@ public actor AgentControlPlane {
         )
     }
 
-    /// One-tap owner revert/dismiss: explicitly clears the pending proposal by approving the reverted config
-    /// bound to `proposalId` with `state = "active"`.
+    /// V1 has no signed reject operation. Keep the installed API fail-closed.
     public func revertPendingAgent(
         agentId: String,
         deviceNpub: String,
@@ -804,13 +814,7 @@ public actor AgentControlPlane {
         proposalId: String,
         priorDesired: AgentControlDesiredPayload
     ) async throws {
-        try await approvePendingAgent(
-            agentId: agentId,
-            deviceNpub: deviceNpub,
-            expectedDesiredRev: expectedDesiredRev,
-            proposalId: proposalId,
-            approvedDesired: priorDesired
-        )
+        throw AgentControlClientError.rejectionUnsupported
     }
 
     // MARK: - SSE Stream (`GET /api/v5/agent-control/stream`)
