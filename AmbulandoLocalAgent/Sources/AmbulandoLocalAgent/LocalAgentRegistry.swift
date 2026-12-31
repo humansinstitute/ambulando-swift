@@ -227,8 +227,11 @@ public actor LocalAgentRegistry {
             catch { engine.db.log("warn", category: "provider", "Could not migrate the Claude token. Check Model access.") }
             await engine.useHome(home, claim: record.remote?.claim)
             // A managed agent may have been removed while this daemon was offline.
-            if record.controlPlaneAgentId != nil, try engine.db.desiredState() == .enabled {
-                try engine.db.setSetting("control_plane_resume", value: "1")
+            if record.controlPlaneAgentId != nil {
+                try engine.db.setSetting("control_plane_quarantine", value: "1")
+                if try engine.db.desiredState() == .enabled {
+                    try engine.db.setSetting("control_plane_resume", value: "1")
+                }
                 try engine.db.setDesiredState(.stopped)
             }
             engines[record.id] = engine
@@ -386,6 +389,10 @@ public actor LocalAgentRegistry {
         // Configure the new engine before publishing it. Keep this synchronous until
         // persist succeeds so another request cannot race the slug and folder checks.
         do {
+            if explicitId != nil {
+                try engine.db.setSetting("control_plane_quarantine", value: "1")
+                try engine.db.setDesiredState(.stopped)
+            }
             if let launch {
                 var config = try engine.db.providerConfig()
                 config.unrestrictedLocalExecution = false

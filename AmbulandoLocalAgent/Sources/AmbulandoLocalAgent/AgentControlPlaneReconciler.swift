@@ -624,12 +624,10 @@ public actor AgentControlPlaneReconciler {
                 tombstone.removalReportedEpoch = existingState?.removalReportedEpoch
                 try saveAppliedState(tombstone)
                 if let localRecord {
-                    if localRecord.id == "primary" {
-                        let engine = try await registry.engine(id: "primary")
-                        try await engine.stop()
-                    } else {
-                        let engine = try await registry.engine(id: localRecord.id)
-                        try await engine.stop()
+                    let removedEngine = try await registry.engine(id: localRecord.id)
+                    try removedEngine.db.setSetting("control_plane_quarantine", value: "1")
+                    try await removedEngine.stop()
+                    if localRecord.id != "primary" {
                         try await registry.remove(id: localRecord.id)
                     }
                 }
@@ -1083,6 +1081,7 @@ public actor AgentControlPlaneReconciler {
         }
 
         try engine.db.setSetting("control_plane_resume", value: "")
+        try engine.db.setSetting("control_plane_quarantine", value: "")
         let currentDesired = try engine.db.desiredState()
         let wantsStopped = desired.desiredState == "stopped" || desired.desiredState == "disabled"
         if wantsStopped && currentDesired != .stopped {
@@ -1225,6 +1224,7 @@ public actor AgentControlPlaneReconciler {
     }
 
     private func resumeVerifiedEngine(_ engine: LocalAgentHostEngine, desired: AgentControlDesiredPayload) async throws {
+        try engine.db.setSetting("control_plane_quarantine", value: "")
         if try engine.db.getSetting("control_plane_resume") == "1", desired.desiredState == "enabled" {
             try await engine.start()
             try engine.db.setSetting("control_plane_resume", value: "")

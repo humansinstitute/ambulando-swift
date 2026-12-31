@@ -233,8 +233,15 @@ public actor LocalAgentHostEngine {
         }
     }
 
+    private func requireLaunchAccess() throws {
+        guard !isShutDown, try db.getSetting("control_plane_quarantine") != "1" else {
+            throw LocalAgentError.message("Agent unavailable pending verified control-plane access.")
+        }
+    }
+
     /// Explicit Start: persists `desired_state = enabled` and immediately begins connecting/processing.
     public func start() async throws {
+        try requireLaunchAccess()
         try db.setDesiredState(.enabled)
         lastError = nil
         await startInternal(reason: "explicit_start")
@@ -942,7 +949,7 @@ public actor LocalAgentHostEngine {
     // MARK: - Job Execution (Local folder task or NStack-dispatched job)
 
     public func runLocalFolderTask(prompt: String, folderPath: String, waitForCompletion: Bool = true) async throws -> LocalAgentJob {
-        guard !isShutDown else { throw CancellationError() }
+        try requireLaunchAccess()
         let canonical = canonicalFilesystemPath(folderPath)
         let jobId = try capacity.admit {
             var grants = try db.folderGrants()
@@ -1127,6 +1134,7 @@ public actor LocalAgentHostEngine {
     }
 
     func sessionContext(_ prompt: String, explicitWorkDir: String?, folders: [FolderGrant], metadata: String? = nil) throws -> (String, String) {
+        try requireLaunchAccess()
         let launch = try remoteLaunch(folders)
         let selected = try directoryOverride(folders)
         let directory = explicitWorkDir ?? selected ?? launch?.workingFolder ?? home?.path
@@ -1227,7 +1235,7 @@ public actor LocalAgentHostEngine {
     }
 
     private func enqueue(_ job: LocalAgentJob, directory: String?) {
-        guard tasks[job.id] == nil, !isShutDown else { return }
+        guard tasks[job.id] == nil, (try? requireLaunchAccess()) != nil else { return }
         let raw = (try? db.getJobTriggerJSON(job.id)) ?? ""
         let fields = try? JSONDecoder().decode([String: String].self, from: Data(raw.utf8))
         let conversation = fields?["thread_id"] ?? fields?["task_id"] ?? fields?["channel_id"] ?? job.id

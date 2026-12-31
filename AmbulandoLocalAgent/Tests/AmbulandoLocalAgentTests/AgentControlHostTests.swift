@@ -705,10 +705,12 @@ struct AgentControlHostTests {
         let key = SyncCipher.randomKey()
         let transport = MockHostControlTransport(ownerNpub: owner.npub, deviceNpub: device.npub, key: key)
         let id = "dddddddd-cccc-4bbb-8aaa-ffffffffffff"
-        func snapshot(_ rev: Int64, _ instructions: String) throws -> AgentControlSnapshot {
-            let desired = AgentControlDesiredPayload(agentId: id, name: "Managed", instructions: instructions, desiredState: "enabled")
+        func snapshot(_ rev: Int64, _ instructions: String, state: AgentControlAgentState = .active,
+                      unauthorized: Bool = false) throws -> AgentControlSnapshot {
+            let desired = AgentControlDesiredPayload(agentId: id, name: "Managed", instructions: instructions, desiredState: "enabled", cliKind: "codex")
             let row = try Self.sealDesiredRow(ownerNpub: owner.npub, deviceNpub: device.npub, agentId: id,
-                epoch: 1, rev: rev, key: key, desired: desired, signer: owner, wireState: .active)
+                epoch: 1, rev: rev, key: key, desired: desired, signer: unauthorized ? Self.keyPair(0x55) : owner,
+                wireState: state, desiredMode: state == .removed ? .standard(state: .removed) : nil)
             return try Self.makeSnapshot(owner: owner, deviceNpub: device.npub, epoch: 1, policyRev: 1,
                                          key: key, delegates: [], agents: [row])
         }
@@ -725,16 +727,63 @@ struct AgentControlHostTests {
         try await second.bootAll(installSystemObservers: false, sweepOrphans: false)
         let engine = try await second.engine(id: id)
         #expect(try engine.db.desiredState() == .stopped)
+        let work = try Self.makeTempDir("ac-launch")
+        defer { try? FileManager.default.removeItem(at: work) }
+        let cli = work.appendingPathComponent("codex")
+        let capture = work.appendingPathComponent("received")
+        try """
+        #!/bin/sh
+        echo "$*" > received
+        echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
+        """.write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+        try await engine.setProviderConfig(.init(mode: .byoCLISDK, modelId: "fixture", cliKind: .codex,
+                                                 cliExecutablePath: cli.path))
+        func assertBlocked() async {
+            await #expect(throws: (any Error).self) { try await engine.start() }
+            await #expect(throws: (any Error).self) {
+                _ = try await engine.runLocalFolderTask(prompt: "Blocked", folderPath: work.path)
+            }
+            #expect(!FileManager.default.fileExists(atPath: capture.path))
+        }
+        await assertBlocked()
         transport.currentSnapshot = try snapshot(2, "New headless instructions")
         await second.startControlPlaneIfPaired(transport: transport)
         for _ in 0..<200 {
             if try engine.db.desiredState() == .enabled { break }
             try await Task.sleep(for: .milliseconds(10))
         }
-        let context = try await engine.sessionContext("Task", explicitWorkDir: nil, folders: [])
-        #expect(context.1.contains("New headless instructions"))
-        #expect(!context.1.contains("Initial instructions"))
+        await second.stopControlPlane()
         #expect(try engine.db.desiredState() == .enabled)
+        func assertLaunch() async throws {
+            let config = try engine.db.providerConfig()
+            try #require(config.cliExecutablePath == cli.path && config.cliKind == .codex)
+            let job = try await engine.runLocalFolderTask(prompt: "Launch task", folderPath: work.path)
+            #expect(job.status == "completed")
+            let received = try String(contentsOf: capture, encoding: .utf8)
+            #expect(received.contains("Launch task"))
+            #expect(received.contains("New headless instructions"))
+            #expect(!received.contains("Initial instructions"))
+            #expect(!received.contains("Forbidden"))
+            try FileManager.default.removeItem(at: capture)
+        }
+        try await assertLaunch()
+        let hostDB = try await second.engine(id: "primary").db
+        let live = AgentControlPlaneClient(deviceIdentity: device, pairing: pairing, database: hostDB, transport: transport)
+        let sync = AgentControlPlaneReconciler(registry: second, client: live, hostDB: hostDB)
+        transport.currentSnapshot = try snapshot(3, "Forbidden unsigned authority", unauthorized: true)
+        let ignored = try await sync.reconcileSnapshot(try await live.fetchSnapshot())
+        #expect(ignored.ignoredAgentIds == [id])
+        try await assertLaunch()
+        transport.currentSnapshot = try snapshot(3, "Forbidden pending", state: .pendingOwnerApproval)
+        let pending = try await sync.reconcileSnapshot(try await live.fetchSnapshot())
+        #expect(pending.pendingApprovalAgentIds == [id])
+        try await assertLaunch()
+        transport.currentSnapshot = try snapshot(4, "Removed", state: .removed)
+        let removed = try await sync.reconcileSnapshot(try await live.fetchSnapshot())
+        #expect(removed.removedAgentIds == [id])
+        #expect(await second.record(controlPlaneAgentId: id) == nil)
+        await assertBlocked()
         await second.shutdownAll()
     }
 
