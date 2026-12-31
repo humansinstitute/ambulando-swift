@@ -7,6 +7,72 @@ import Testing
 /// Tests `AmbulandoCore.AgentControlPlane` (owner & delegate client, pairing, policy validation,
 /// atomic Strengthened A rotation across repeated epochs, explicit approval, rollback defense, and SSE).
 @Suite struct AgentControlPlaneTests {
+    @MainActor private final class SwitchProbe: EventSigner, HTTPTransport {
+        let signer: IdentityService
+        let server = MockAgentControlServer()
+        let switchAt: String
+        var current = true
+        var signatures = 0
+
+        init(_ signer: IdentityService, at point: String) {
+            self.signer = signer
+            switchAt = point
+        }
+
+        func publicKeyHex() async throws -> String { try await signer.publicKeyHex() }
+
+        func sign(_ template: NostrEventTemplate) async throws -> NostrEvent {
+            let event = try await signer.sign(template)
+            signatures += 1
+            if switchAt == "sign\(signatures)" { current = false }
+            return event
+        }
+
+        func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+            let response = try await server.send(request)
+            if switchAt == "response\(server.recordedRequests.count)" { current = false }
+            return response
+        }
+    }
+
+    @Test @MainActor func latePairingSwitch() async throws {
+        let owner = try await Self.makeIdentity(secretByte: 11)
+        let device = try await Self.makeIdentity(secretByte: 12)
+        defer {
+            try? FileManager.default.removeItem(at: owner.dir)
+            try? FileManager.default.removeItem(at: device.dir)
+        }
+        let flow = ["GET", "POST", "GET", "PUT", "GET"]
+        for (point, count) in [("sign1", 0), ("response1", 1), ("sign2", 1), ("response2", 2),
+                               ("response3", 3), ("sign4", 3), ("response4", 4), ("response5", 5), ("success", 5)] {
+            let origin = try TowerOrigin("https://\(UUID().uuidString).example.test")
+            defer {
+                UserDefaults.standard.removeObject(forKey: "agentControl.ownerProof.\(origin).\(owner.npub).\(device.npub)")
+            }
+            let probe = SwitchProbe(owner.service, at: point)
+            let transport = PairingTransport(base: probe) {
+                guard probe.current else { throw IdentityError.locked }
+            }
+            let client = TowerClient(origin: origin, transport: transport, signer: probe)
+            func register() async throws {
+                let plane = AgentControlPlane(client: client, identity: owner.service, signerNpub: owner.npub)
+                _ = try await plane.pairDevice(deviceNpub: device.npub, metadata: .init(name: "Mac", hostVersion: "2"))
+            }
+            do {
+                try await register()
+                #expect(point == "success")
+            } catch IdentityError.locked {
+                #expect(!probe.current)
+            }
+            let captured = probe.server.recordedRequests.map(\.method)
+            print(point, captured)
+            #expect(captured == Array(flow.prefix(count)))
+            probe.current = true
+            try await register()
+            #expect(probe.server.recordedRequests.map(\.method).filter { $0 != "GET" } == ["POST", "PUT"])
+        }
+    }
+
     private static func makeIdentity(secretByte: UInt8) async throws -> (service: IdentityService, npub: String, secret: Data, dir: URL) {
         let secret = Data(repeating: secretByte, count: 32)
         let nsec = Bech32.encode(hrp: "nsec", data: secret)

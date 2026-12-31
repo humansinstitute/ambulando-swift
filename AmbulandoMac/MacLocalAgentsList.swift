@@ -662,11 +662,16 @@ private struct MacPairButton: View {
     private func pair() async throws {
         guard let connection = model.connection, let sync = model.sync,
               let host = ui.localAgent.rootClient else { throw IdentityError.locked }
-        func check() throws {
+        @MainActor @Sendable func checkScope() throws {
+            try Task.checkCancellation()
             guard model.agentAccount == account, ui.localAgent.rootClient === host,
                   model.sync?.engine === sync.engine else { throw IdentityError.locked }
         }
-        try check()
+        @MainActor @Sendable func check() throws {
+            try checkScope()
+            guard ui.localAgent.readyForPairing else { throw IdentityError.locked }
+        }
+        try checkScope()
         let owner = connection.signerNpub
         guard URLComponents(string: connection.origin)?.scheme?.lowercased() == "https",
               let target = try? AgentControlPairing(origin: connection.origin, ownerNpub: owner) else {
@@ -684,7 +689,8 @@ private struct MacPairButton: View {
             (model.agentAccount, model.sync?.engine, ui.localAgent.rootClient === host && ui.localAgent.readyForPairing)
         }, device: { try await host.device() }) { device in
             guard let key = device.deviceNpub, key != owner else { throw IdentityError.locked }
-            let client = TowerClient(origin: try TowerOrigin(connection.origin), transport: sync.transport, signer: sync.identity)
+            let client = TowerClient(origin: try TowerOrigin(connection.origin),
+                transport: PairingTransport(base: sync.transport, check: check), signer: sync.identity)
             let plane = AgentControlPlane(client: client, identity: sync.identity, signerNpub: owner)
             _ = try await plane.pairDevice(deviceNpub: key, metadata: .init(name: device.name, hostVersion: helper.hostVersion))
             return key
