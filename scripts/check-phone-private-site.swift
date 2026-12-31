@@ -24,15 +24,19 @@ import WebKit
         data[data.count / 2] ^= 1
         precondition((try? PrivatePackage(data)) == nil)
         precondition(package.iconPNG != nil)
-        precondition(Policy.supports(package.manifest, origin: Policy.server, workspaceID: Policy.workspace, app: Policy.routing))
-        precondition(!Policy.supports(package.manifest, origin: Policy.server, workspaceID: UUID().uuidString, app: Policy.routing))
-        precondition(!Policy.supports(package.manifest, origin: Policy.server, workspaceID: Policy.workspace, app: Policy.dataApp))
+        func approved(_ workspace: String, _ app: String) -> String? {
+            Policy.approvedApp(package.manifest, origin: Policy.server, workspaceID: workspace, app: app,
+                               fileID: "", channel: "", revision: 0, digest: package.digest)
+        }
+        precondition(approved(Policy.workspace, Policy.routing) == Policy.dataApp)
+        precondition(approved(UUID().uuidString, Policy.routing) == nil)
+        precondition(approved(Policy.workspace, Policy.dataApp) == nil)
         let path = Policy.namespace + "/rows-v1/records/query"
-        precondition(Policy.allows(path, method: "POST"))
-        precondition(!Policy.allows(path, method: "GET"))
+        precondition(Policy.allows(path, method: "POST", approvedApp: Policy.dataApp))
+        precondition(!Policy.allows(path, method: "GET", approvedApp: Policy.dataApp))
         for bad in [path + "?x", path + "/../query", path.replacingOccurrences(of: Policy.dataApp, with: Policy.routing),
                     path.replacingOccurrences(of: Policy.server, with: Policy.server + ".invalid")] {
-            precondition(!Policy.allows(bad, method: "POST"))
+            precondition(!Policy.allows(bad, method: "POST", approvedApp: Policy.dataApp))
         }
         let host = try await PrivateSiteViewer(package: package, profile: profile, configure: { _ in })
         defer { host.revoke(); host.web.stopLoading() }

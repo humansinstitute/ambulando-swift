@@ -277,7 +277,7 @@ extension AppModel {
                 let package = try await Task.detached { try PrivatePackage(bytes) }.value
                 guard package.digest == install.sha256, package.manifest.alias == install.alias,
                       package.manifest.origins == install.origins else { throw NSiteUpdateRejection.corrupt }
-                try checkNetworkProfile(package.manifest)
+                try checkNetworkProfile(package, fileID: install.fileID, channel: install.channelID, revision: install.revision)
                 let host = try await PrivateSiteViewer(package: package, profile: installed.profile) { self.browser.installSigner(in: $0) }
                 // Status fields (an available update) may change meanwhile; the trusted release must not.
                 guard nsiteOpening == launch, !Task.isCancelled, nsiteValid(installed, install, generation: generation) else {
@@ -320,11 +320,15 @@ extension AppModel {
             file.workspaceId.lowercased() != install.workspaceID || file.channelId.lowercased() != install.channelID
     }
 
-    private func checkNetworkProfile(_ manifest: SiteManifest) throws {
+    private func checkNetworkProfile(_ package: PrivatePackage, fileID: String, channel: String, revision: Int) throws {
         #if os(iOS)
         guard let boundary = selectedWorkspaceBoundary else { throw NSiteFailure.invalid }
-        guard manifest.origins.isEmpty || PrivateRowsPolicy.supports(manifest, origin: boundary.origin,
-            workspaceID: boundary.workspaceId, app: boundary.appNpub) else { throw NSiteFailure.invalid }
+        let manifest = package.manifest
+        if manifest.origins.isEmpty, manifest.alias != "socialplan.ambulando",
+           fileID != PrivateRowsPolicy.plannerFile { return }
+        guard PrivateRowsPolicy.approvedApp(manifest, origin: boundary.origin,
+            workspaceID: boundary.workspaceId, app: boundary.appNpub, fileID: fileID, channel: channel,
+            revision: revision, digest: package.digest) != nil else { throw NSiteFailure.invalid }
         #endif
     }
 
@@ -367,6 +371,7 @@ extension AppModel {
         #if os(iOS)
         host.browser = browser
         host.network.boundary = selectedWorkspaceBoundary
+        host.network.installation = install
         host.visible = { [weak browser, weak tab] in
             guard let tab, let browser else { return false }
             return browser.presented && browser.selected === tab && tab.webView.window != nil
@@ -523,7 +528,7 @@ extension AppModel {
         if let link = site.link, !latest, package.manifest.alias != link.alias || package.manifest.name != link.title {
             throw NSiteFailure.stale
         }
-        try checkNetworkProfile(package.manifest)
+        try checkNetworkProfile(package, fileID: file.id, channel: file.channelId, revision: file.rowVersion)
         #if os(macOS)
         let publicApps = await publicSites.store.list(scope: site.scope)
         guard !publicApps.contains(where: { $0.alias == package.manifest.label }) else { throw NSiteUpdateRejection.aliasTaken }

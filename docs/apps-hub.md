@@ -432,12 +432,14 @@ installation can publish a missing link again. **Hide on this phone** and
 Mac removal are local choices. Use **Restore hidden private apps** on
 iPhone to undo hiding.
 
-The phone accepts offline v1 packages and supports the Tracker v1 network
-profile in `PrivateRowsPolicy.swift`. The latter binds the configured server,
-workspace, routing app and Tracker data namespace separately. Only the
-approved NIP-98 requests for identity, registration and private rows pass
-through the phone bridge. Tracker handles its own encrypted records.
-A different origin or network profile requires a compatible client.
+The phone accepts offline v1 packages and supports separate Tracker and
+Social Planner network profiles in `PrivateRowsPolicy.swift`. The phone
+checks the server, workspace, routing app and data namespace before approving
+NIP-98 requests. Social Planner also requires the reviewed File, channel,
+revision 9 and ZIP digest at review, launch and runtime. Future revisions
+require a client policy update. Planner can read identity and registration,
+check status, query and mutate private rows. It cannot provision registration
+or policy. The page uses the existing NIP-07 and NIP-44 approval flow.
 Ordinary links retain their normal browser behavior. Generated JSON exports
 use the system file picker and are limited to 10 MB.
 
@@ -465,6 +467,19 @@ swiftc -parse-as-library -swift-version 6 -target arm64-apple-macos15.0 \
   -lsqlite3 -lz -D PRIVATE_UPDATE_CHECK Ambulando/Browser/PhonePrivateApps.swift \
   scripts/check-private-sync.swift -o "$scratch/check-sync"
 "$scratch/check-sync" "$zip"
+```
+
+For Social Planner use the same Mac build and private copies of the prior
+and reviewed archives. The check seeds revision 5 locally for the upgrade
+case and also exercises an empty installation store.
+
+```sh
+swiftc -parse-as-library -swift-version 6 -target arm64-apple-macos15.0 \
+  -I "$p" -I Config/PrivateHTTP -Xcc -fmodule-map-file="$b/Intermediates.noindex/GeneratedModuleMaps/libsecp256k1.modulemap" \
+  "$p"/{AmbulandoCore,AmbulandoSyncCrypto,CryptoSwift,FxProtocol,P256K,libsecp256k1}.o \
+  -lsqlite3 -lz Ambulando/Browser/Private{SiteViewer,Package,Fetch,RowsPolicy}.swift \
+  scripts/check-social-planner.swift -o "$scratch/check-planner"
+"$scratch/check-planner" "$prior_zip" "$reviewed_zip"
 ```
 
 ### Regression checks

@@ -95,7 +95,8 @@ struct NSiteReviewSheet: View {
         if manifest.origins.isEmpty { Text("Network access blocked") }
         else {
             #if os(iOS)
-            Text("Allow signed Tracker requests on " + PrivateRowsPolicy.server + " for data app " + PrivateRowsPolicy.dataApp)
+            let app = manifest.alias == "socialplan.ambulando" ? PrivateRowsPolicy.planner : PrivateRowsPolicy.dataApp
+            Text("Allow signed " + manifest.name + " requests on " + PrivateRowsPolicy.server + " for data app " + app)
             #else
             Text("Allow sending data to these HTTPS origins").bold()
             Text(manifest.origins.joined(separator: "\n"))

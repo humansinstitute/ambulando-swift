@@ -67,6 +67,7 @@ private final class NoPrivateRedirects: NSObject, URLSessionTaskDelegate {
 
     #else
     var boundary: WorkspaceBoundary?
+    var installation: NSiteInstallation?
     private var approvals: [NostrEvent] = []
 
     func approved(_ event: NostrEvent) {
@@ -114,10 +115,12 @@ private final class NoPrivateRedirects: NSObject, URLSessionTaskDelegate {
     }
 
     func allows(_ target: String, method: String) -> Bool {
-        guard let boundary, let manifest = viewer?.manifest,
-              PrivateRowsPolicy.supports(manifest, origin: boundary.origin, workspaceID: boundary.workspaceId,
-                                         app: boundary.appNpub) else { return false }
-        return PrivateRowsPolicy.allows(target, method: method)
+        guard let boundary, let installation, let manifest = viewer?.manifest,
+              let app = PrivateRowsPolicy.approvedApp(manifest, origin: boundary.origin, workspaceID: boundary.workspaceId,
+                                         app: boundary.appNpub, fileID: installation.fileID,
+                                         channel: installation.channelID, revision: installation.revision,
+                                         digest: installation.sha256) else { return false }
+        return PrivateRowsPolicy.allows(target, method: method, approvedApp: app)
     }
     #endif
 
