@@ -401,6 +401,28 @@ extension MacThreadRegression {
                             event.tags.count == 21 && event.tags.last?.last?.count == 131, "approved full event")
             } else { try require(result == "denied", "denied signature") }
         }
+        let initialMenu = try await menuTitles(popup, button: "browser.menu")
+        try require(!initialMenu.contains("Revoke permissions"), "no approvals to revoke")
+        for choice in ["nostr.allowType", "nostr.deny"] {
+            _ = try await web.evaluateJavaScript("window.nostr.getPublicKey().catch(() => {}); true")
+            for _ in 0..<100 where browser.prompt == nil { try await Task.sleep(for: .milliseconds(50)) }
+            await settle()
+            guard let sheet = popup.attachedSheet, browser.prompt?.context.origin == tab.localPermissionOrigin else {
+                throw Failure(description: "expected scoped key prompt for " + choice)
+            }
+            try press(sheet, choice)
+            await settle()
+            if choice == "nostr.allowType" {
+                try require(find(popup, "nostr.revokeAll") == nil, "no inline permission banner")
+                let titles = try await menuTitles(popup, button: "browser.menu")
+                try require(titles.contains { $0.hasPrefix("Revoke Public key") }, "individual revocation")
+                try await menuAction(popup, title: "Revoke permissions", button: "browser.menu")
+                await settle()
+                let cleared = try await menuTitles(popup, button: "browser.menu")
+                try require(!cleared.contains("Revoke permissions"), "revoke action disappears")
+            }
+        }
+        print("PRIVATE_MENU_PASS remembered approval, overflow revoke and fresh prompt")
         if let api = manifest.origins.first {
             // Exercise the browser provider without submitting a signed request.
             let denied = try await web.callAsyncJavaScript("""
@@ -449,7 +471,7 @@ extension MacThreadRegression {
                 catch { return true }
                 """, arguments: [:], contentWorld: .page)
             try require(blocked as? Bool == true, "hour cannot bypass destination")
-            try press(popup, "nostr.revokeAll")
+            try await menuAction(popup, title: "Revoke permissions", button: "browser.menu")
             await settle()
             try require(browser.permissions(origin: tab.localPermissionOrigin).isEmpty && browser.keyWindows.isEmpty, "revoke both")
             for choice in ["nostr.allowDay", "nostr.allowWeek"] {
@@ -459,8 +481,9 @@ extension MacThreadRegression {
                 guard let sheet = popup.attachedSheet else { throw Failure(description: "missing duration sheet") }
                 try press(sheet, choice)
                 await settle()
-                try require(find(popup, "nostr.remaining") != nil, "visible remaining time")
-                try press(popup, "nostr.revokeAll")
+                let titles = try await menuTitles(popup, button: "browser.menu")
+                try require(titles.contains { $0.contains("All key requests") }, "visible remaining time")
+                try await menuAction(popup, title: "Revoke permissions", button: "browser.menu")
                 await settle()
                 try require(browser.keyWindows.isEmpty, "timed approval revoked")
             }
@@ -488,7 +511,7 @@ extension MacThreadRegression {
                 try require(deployment.queried && prompts == 1, "schema fixture \(deployment.count) requests, \(prompts) prompts")
                 print("PRIVATE_DEPLOY_PASS \(deployment.count) signed requests through query, \(prompts) prompt")
                 await settle()
-                try press(popup, "nostr.revokeAll")
+                try await menuAction(popup, title: "Revoke permissions", button: "browser.menu")
                 await settle()
             }
             #endif

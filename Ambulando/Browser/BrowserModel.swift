@@ -499,6 +499,12 @@ final class BrowserModel {
     }
     #endif
 
+    func remainingApproval(origin: String, at date: Date) -> Duration? {
+        keyWindows.compactMap { key, window in
+            key.hasPrefix(origin + "|") && window.active(at: date) ? window.remaining(at: date) : nil
+        }.max()
+    }
+
     func permissions(origin: String) -> [(key: String, label: String)] {
         operationGrants.sorted().compactMap { grant in
             let parts = grant.split(separator: "|", omittingEmptySubsequences: false).map(String.init)

@@ -29,9 +29,6 @@ struct BrowserView: View {
                 notice("Ambulando is locked. Websites cannot use your Nostr key until you unlock.", systemImage: "lock")
                     .accessibilityIdentifier("browser.locked")
             }
-            if let tab = browser.selected, tab.privateViewer != nil {
-                privatePermissions(tab)
-            }
             if browser.grantSaveFailed {
                 HStack {
                     Text("Key permissions could not be saved. Retry before quitting.")
@@ -63,37 +60,6 @@ struct BrowserView: View {
             if dialog.confirm { Button("Cancel", role: .cancel) { dialog.reply(false); browser.dialog = nil } }
             Button("OK") { dialog.reply(true); browser.dialog = nil }
         } message: { dialog in Text(dialog.message) }
-    }
-
-    private func privatePermissions(_ tab: BrowserTab) -> some View {
-        let origin = tab.localPermissionOrigin
-        let permissions = browser.permissions(origin: origin)
-        let windows = browser.keyWindows.filter { $0.key.hasPrefix(origin + "|") }
-        return TimelineView(.periodic(from: .now, by: 1)) { clock in
-            let remaining = windows.values.map { $0.remaining(at: clock.date) }.filter { $0 > .zero }.max()
-            if remaining != nil || !permissions.isEmpty {
-                HStack {
-                    Image(systemName: "key.fill")
-                    VStack(alignment: .leading) {
-                        if let remaining {
-                            Text("All key requests · \(remaining.formatted(.units(allowed: [.days, .hours, .minutes, .seconds], width: .abbreviated))) left")
-                                .monospacedDigit()
-                                .accessibilityIdentifier("nostr.remaining")
-                        }
-                        if !permissions.isEmpty {
-                            Menu(permissions.count == 1 ? permissions[0].label + " until revoked" : "\(permissions.count) remembered key permissions") {
-                                ForEach(permissions, id: \.key) { item in
-                                    Button("Revoke " + item.label) { browser.revoke(grant: item.key) }
-                                }
-                            }.fixedSize()
-                        }
-                    }
-                    Spacer()
-                    Button("Revoke all key approvals") { browser.forget(origin: origin) }
-                        .accessibilityIdentifier("nostr.revokeAll")
-                }.font(.callout).padding(8)
-            }
-        }
     }
 
     private var bottomBar: some View {
@@ -139,7 +105,12 @@ struct BrowserView: View {
                     Button { browser.downloadTransfer?.cancel() } label: { Image(systemName: "xmark.circle").barTarget() }
                         .accessibilityLabel("Cancel download")
                 }
-                menu
+                if let tab = browser.selected, tab.privateViewer != nil,
+                   browser.remainingApproval(origin: tab.localPermissionOrigin, at: .now) != nil {
+                    TimelineView(.periodic(from: .now, by: 1)) { menu(at: $0.date) }
+                } else {
+                    menu(at: .now)
+                }
                 #if os(macOS)
                 MacRefreshDataButton()
                 #endif
@@ -187,7 +158,7 @@ struct BrowserView: View {
 
     /// Everything that is not used on every page, grouped: the current page, the tab, the site and browsing data.
     /// Page-level actions (such as saving the page as a favourite) are in `pageActions`; the bar itself stays at six controls.
-    private var menu: some View {
+    private func menu(at date: Date) -> some View {
         Menu {
             if let tab = browser.selected {
                 Section { pageActions(tab) }
@@ -195,7 +166,24 @@ struct BrowserView: View {
                     Button { browser.open(nil) } label: { Label("New tab", systemImage: "plus.square.on.square") }
                     Button(role: .destructive) { browser.close(tab) } label: { Label("Close tab", systemImage: "xmark") }
                 }
-                if let origin = tab.origin, browser.sites[origin] != nil || !browser.permissions(origin: origin).isEmpty {
+                if tab.privateViewer != nil {
+                    let origin = tab.localPermissionOrigin
+                    let permissions = browser.permissions(origin: origin)
+                    let remaining = browser.remainingApproval(origin: origin, at: date)
+                    if remaining != nil || !permissions.isEmpty {
+                        Section("Site permissions") {
+                            if let remaining {
+                                Text("All key requests · \(remaining.formatted(.units(allowed: [.days, .hours, .minutes, .seconds], width: .abbreviated))) left")
+                                    .accessibilityIdentifier("nostr.remaining")
+                            }
+                            ForEach(permissions, id: \.key) { item in
+                                Button("Revoke " + item.label) { browser.revoke(grant: item.key) }
+                            }
+                            Button("Revoke permissions", role: .destructive) { browser.forget(origin: origin) }
+                                .accessibilityIdentifier("nostr.revokeAll")
+                        }
+                    }
+                } else if let origin = tab.origin, browser.sites[origin] != nil || !browser.permissions(origin: origin).isEmpty {
                     Section("Site permissions") {
                         ForEach(browser.permissions(origin: origin), id: \.key) { permission in
                             Button("Revoke " + permission.label, role: .destructive) { browser.revoke(grant: permission.key) }

@@ -390,8 +390,9 @@ The original deadline applies both when the key is used and when the result
 is returned. A request still running at expiry receives no result.
 Approvals apply only to the current installation, File revision, package,
 workspace and account. An update or reinstall requires fresh approval.
-Check the countdown and active permissions above the browser bar and revoke one remembered
-type or all key approvals there. If a permission save fails, use **Retry save**
+Open the browser’s **…** menu to see the countdown and remembered key approvals.
+Under **Site permissions**, revoke one type or choose **Revoke permissions**
+to clear all key approvals for this installation. If a permission save fails, use **Retry save**
 above the browser bar. A pending local snapshot limits which saved permissions
 can be restored after a restart. File selection and network permissions
 remain separate. The app receives no workspace bridge or private keys.

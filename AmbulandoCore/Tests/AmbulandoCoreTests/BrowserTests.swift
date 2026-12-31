@@ -201,6 +201,34 @@ final class NIP07BrokerTests: XCTestCase {
         XCTAssertEqual(result, .failure(.denied))
     }
 
+    func testForgetOnlyClearsSelectedInstallation() async throws {
+        let broker = makeBroker()
+        let site = "local://tracker.ambulando/install"
+        let sibling = site + "-other"
+        for origin in [site, sibling] {
+            let request = await start(broker, "getPublicKey", origin: origin)
+            broker.resolve(try XCTUnwrap(broker.current).id, .allow(remember: true))
+            _ = try await request.value.get()
+            let sign = await start(broker, "signEvent", ["kind": 1], origin: origin)
+            broker.resolve(try XCTUnwrap(broker.current).id, .allowAll(.hour))
+            _ = try await sign.value.get()
+        }
+        broker.forget(site)
+        XCTAssertEqual(broker.grants.count, 1)
+        XCTAssertEqual(broker.windows.count, 1)
+        XCTAssertTrue(broker.windows.keys.first?.hasPrefix(sibling + "|") == true)
+        broker.endLaunch(sibling)
+        let retained = await start(broker, "getPublicKey", origin: sibling)
+        XCTAssertNil(broker.current)
+        broker.tabClosed(tab)
+        _ = try await retained.value.get()
+        let revoked = await start(broker, "getPublicKey", origin: site)
+        let prompt = try XCTUnwrap(broker.current)
+        XCTAssertEqual(prompt.context.origin, site)
+        broker.resolve(prompt.id, .deny(remember: false))
+        _ = await revoked.value
+    }
+
     func testPrivateInstallationQueueExpiryRestartAndRevocation() async throws {
         try await checkPrivateApproval(.hour, seconds: 3600)
         try await checkPrivateApproval(.day, seconds: 86400)
