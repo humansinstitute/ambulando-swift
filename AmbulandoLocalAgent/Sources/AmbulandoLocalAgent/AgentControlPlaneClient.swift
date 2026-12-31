@@ -171,6 +171,44 @@ public actor AgentControlPlaneClient {
     private let database: LocalAgentDatabase
     private let transport: AgentControlHostTransport
 
+    private var revoked = false
+    private var onRevocation: (@Sendable () async -> Void)?
+    private var revocationKey: String {
+        "control_plane_revoked:" + SHA256Hex.of([pairing.origin, pairing.ownerNpub, deviceIdentity.npub])
+    }
+
+    func observeRevocation(_ handler: @escaping @Sendable () async -> Void) {
+        onRevocation = handler
+    }
+
+    func revokeAccess() async {
+        // The stream reader can deliver denial before the sync loop consumes it.
+        // The loop also handles transports which throw accessRevoked directly.
+        guard !revoked else { return }
+        revoked = true
+        clearCachedKey()
+        do { try database.setSetting(revocationKey, value: "1") }
+        catch { database.log("error", category: "control-plane", "Could not persist device revocation.") }
+        await onRevocation?()
+    }
+
+    func requireAccess() throws {
+        try Task.checkCancellation()
+        let persisted = try database.getSetting(revocationKey)
+        if revoked || persisted == "1" {
+            clearCachedKey()
+            throw AgentControlHostError.accessRevoked(code: "device_revoked")
+        }
+    }
+
+    var hasCachedKey: Bool { cachedKeyBytes != nil }
+
+    private func checkedError(status: Int, data: Data) async -> AgentControlHostError {
+        let error = Self.classifyHTTPError(status: status, data: data)
+        if case .accessRevoked = error { await revokeAccess() }
+        return error
+    }
+
     private var cachedKeyEpoch: Int?
     private var cachedKeyBytes: Data?
 
@@ -227,14 +265,21 @@ public actor AgentControlPlaneClient {
         guard let url = comps.url else { throw LocalAgentError.message("Invalid control plane URL.") }
 
         let req = try signedRequest(url: url, method: "GET", body: nil)
+        try requireAccess()
         let (data, http) = try await transport.send(req)
         guard (200..<300).contains(http.statusCode) else {
-            throw Self.classifyHTTPError(status: http.statusCode, data: data)
+            throw await checkedError(status: http.statusCode, data: data)
         }
 
+        try requireAccess()
         let snapshot = try JSONDecoder().decode(AgentControlSnapshot.self, from: data)
         guard snapshot.ownerNpub == pairing.ownerNpub else {
             throw LocalAgentError.message("Control plane snapshot owner_npub mismatch.")
+        }
+
+        if snapshot.devices.contains(where: { $0.deviceNpub == deviceIdentity.npub && $0.isRevoked }) {
+            await revokeAccess()
+            throw AgentControlHostError.accessRevoked(code: "device_revoked")
         }
 
         // Rollback protection against persisted floors.
@@ -311,9 +356,10 @@ public actor AgentControlPlaneClient {
         comps.queryItems = [URLQueryItem(name: "owner", value: pairing.ownerNpub)]
         guard let url = comps.url else { throw LocalAgentError.message("Invalid device metadata URL.") }
         let req = try signedRequest(url: url, method: "PUT", body: body)
+        try requireAccess()
         let (data, http) = try await transport.send(req)
         guard (200..<300).contains(http.statusCode) else {
-            throw Self.classifyHTTPError(status: http.statusCode, data: data)
+            throw await checkedError(status: http.statusCode, data: data)
         }
     }
 
@@ -357,9 +403,10 @@ public actor AgentControlPlaneClient {
         comps.queryItems = [URLQueryItem(name: "owner", value: pairing.ownerNpub)]
         guard let url = comps.url else { throw LocalAgentError.message("Invalid agent reported URL.") }
         let req = try signedRequest(url: url, method: "PUT", body: body)
+        try requireAccess()
         let (data, http) = try await transport.send(req)
         guard (200..<300).contains(http.statusCode) else {
-            throw Self.classifyHTTPError(status: http.statusCode, data: data)
+            throw await checkedError(status: http.statusCode, data: data)
         }
     }
 
@@ -375,6 +422,7 @@ public actor AgentControlPlaneClient {
         var req = try signedRequest(url: url, method: "GET", body: nil)
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
 
+        try requireAccess()
         let (http, lines) = try await transport.stream(req)
         guard http.statusCode == 200 else {
             var collected = ""
@@ -382,7 +430,7 @@ public actor AgentControlPlaneClient {
                 collected += line
                 if collected.utf8.count >= 4096 { break }
             }
-            throw Self.classifyHTTPError(status: http.statusCode, data: Data(collected.utf8))
+            throw await checkedError(status: http.statusCode, data: Data(collected.utf8))
         }
 
         return AsyncThrowingStream(bufferingPolicy: .bufferingOldest(1024)) { continuation in
@@ -418,6 +466,10 @@ public actor AgentControlPlaneClient {
                                 case "error":
                                     let obj = (try? JSONSerialization.jsonObject(with: payloadData)) as? [String: Any]
                                     let code = (obj?["code"] as? String) ?? (obj?["error"] as? String) ?? "stream_error"
+                                    // Do not wait for the consumer to finish a suspended snapshot refresh.
+                                    if code == "access_revoked" || code == "device_revoked" {
+                                        await self.revokeAccess()
+                                    }
                                     try emit(.terminalError(code: code))
                                     continuation.finish()
                                     return

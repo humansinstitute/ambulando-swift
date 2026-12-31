@@ -807,6 +807,17 @@ struct AgentControlHostTests {
         private let listener: NWListener
         private var streams: [NWConnection] = []
         private var snapshots = 0
+        private var delayed: NWConnection?
+        func releaseDelayedSnapshot() {
+            queue.sync {
+                if let delayed { respond(delayed, body) }
+            }
+        }
+
+        private func respond(_ connection: NWConnection, _ payload: Data) {
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n"
+            connection.send(content: Data(headers.utf8) + payload, completion: .contentProcessed { _ in connection.cancel() })
+        }
         private let body: Data
         private let noWrap: Data
         var counts: (Int, Int) { queue.sync { (streams.count, snapshots) } }
@@ -838,6 +849,7 @@ struct AgentControlHostTests {
         func stop() {
             queue.sync {
                 listener.cancel()
+                delayed?.cancel()
                 streams.forEach { $0.cancel() }
             }
         }
@@ -855,12 +867,14 @@ struct AgentControlHostTests {
                     let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
                     let wake = "event: ready\ndata: {\"cursor\":1}\n\nid: 2\nevent: event\ndata: {\"cursor\":2,\"event_type\":\"agent_desired\"}\n\n"
                     connection.send(content: Data((headers + wake).utf8), completion: .idempotent)
+                } else if request.starts(with: "PUT ".utf8) {
+                    self.respond(connection, Data("{}".utf8))
                 } else {
                     self.snapshots += 1
-                    let payload = self.snapshots == 1 ? self.body : self.noWrap
-                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n"
-                    connection.send(content: Data(headers.utf8) + payload, completion: .contentProcessed { _ in connection.cancel() })
-                    if self.snapshots == 2 {
+                    if self.snapshots < 3 {
+                        self.respond(connection, self.snapshots == 1 ? self.body : self.noWrap)
+                    } else {
+                        self.delayed = connection
                         let revoke = "event: error\ndata: {\"code\":\"access_revoked\"}\n\n"
                         self.streams.first?.send(content: Data(revoke.utf8), completion: .idempotent)
                     }
@@ -872,33 +886,151 @@ struct AgentControlHostTests {
     @Test func openURLSessionStreamWakesAndRevokesWithoutReconnect() async throws {
         let root = try Self.makeTempDir("ac-stream")
         defer { try? FileManager.default.removeItem(at: root) }
-        let registry = try LocalAgentRegistry(hostRoot: root, baseParent: root.appendingPathComponent("homes"),
-                                              secretStore: InMemorySecretStore())
+        let base = try Self.makeTempDir("ac-stream-base")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let store = InMemorySecretStore()
+        let registry = try LocalAgentRegistry(hostRoot: root, baseParent: base, secretStore: store)
+        try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
         let device = try await registry.ensureDeviceIdentity()
         let owner = try Self.keyPair(0x33)
-        let server = try StreamServer(Self.makeSnapshot(owner: owner, deviceNpub: device.npub, epoch: 1,
-                                                        policyRev: 1, key: SyncCipher.randomKey(), delegates: [], agents: []))
+        let key = SyncCipher.randomKey()
+        let id = "eeeeeeee-cccc-4bbb-8aaa-ffffffffffff"
+        let desired = AgentControlDesiredPayload(agentId: id, name: "Held", instructions: "Verified", desiredState: "enabled")
+        let row = try Self.sealDesiredRow(ownerNpub: owner.npub, deviceNpub: device.npub, agentId: id,
+            epoch: 1, rev: 1, key: key, desired: desired, signer: owner, wireState: .active)
+        let snapshot = try Self.makeSnapshot(owner: owner, deviceNpub: device.npub, epoch: 1,
+                                             policyRev: 1, key: key, delegates: [], agents: [row])
+        let server = try StreamServer(snapshot)
         defer { server.stop() }
         let origin = try await server.start()
-        let db = try LocalAgentDatabase(path: root.appendingPathComponent("stream.sqlite").path)
+        let db = try await registry.engine(id: "primary").db
         let pairing = try AgentControlPairing(origin: origin, ownerNpub: owner.npub)
         let client = AgentControlPlaneClient(deviceIdentity: device, pairing: pairing, database: db,
                                              transport: URLSessionAgentControlHostTransport())
         let sync = AgentControlPlaneReconciler(registry: registry, client: client, hostDB: db)
         await sync.start()
         for _ in 0..<300 {
+            if server.counts.1 == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let engine = try await registry.engine(id: id)
+        try #require(try engine.db.desiredState() == .enabled)
+        #expect(await client.hasCachedKey)
+        // Hold a valid wrapped response across the terminal event.
+        let stale = Task { try await client.fetchSnapshot() }
+        for _ in 0..<300 {
             if try db.recentLogs().contains(where: { $0.message.contains("access_revoked") }) { break }
             try await Task.sleep(for: .milliseconds(10))
         }
-        let logs = try db.recentLogs().map(\.message)
-        #expect(logs.contains { $0.contains("access_revoked") })
+        #expect(try db.recentLogs().contains { $0.message.contains("access_revoked") })
         #expect(server.counts.0 == 1)
-        #expect(server.counts.1 == 2)
-        // The same wrap-less snapshot succeeded on wake. After revocation it must fail.
-        await #expect(throws: AgentControlHostError.keyUnavailable(epoch: 1)) {
+        #expect(server.counts.1 == 3)
+        #expect(await !client.hasCachedKey)
+        func blocked(_ retained: LocalAgentHostEngine) async throws {
+            #expect(try retained.db.desiredState() == .stopped)
+            await #expect(throws: (any Error).self) { try await retained.start() }
+            await #expect(throws: (any Error).self) {
+                _ = try await retained.runLocalFolderTask(prompt: "Denied", folderPath: base.path, waitForCompletion: false)
+            }
+            #expect(try retained.db.listJobs().isEmpty)
+        }
+        try await blocked(engine)
+        let primary = try await registry.engine(id: "primary")
+        try await primary.start()
+        #expect(try primary.db.desiredState() == .enabled)
+        server.releaseDelayedSnapshot()
+        await #expect(throws: AgentControlHostError.accessRevoked(code: "device_revoked")) {
+            _ = try await stale.value
+        }
+        #expect(await !client.hasCachedKey)
+        try await blocked(engine)
+        await sync.stop()
+        await registry.shutdownAll()
+
+        let restarted = try LocalAgentRegistry(hostRoot: root, baseParent: base, secretStore: store)
+        try await restarted.bootAll(installSystemObservers: false, sweepOrphans: false)
+        let reopened = try await restarted.engine(id: "primary").db
+        let fresh = AgentControlPlaneClient(deviceIdentity: device, pairing: pairing, database: reopened)
+        let replay = AgentControlPlaneReconciler(registry: restarted, client: fresh, hostDB: reopened)
+        await #expect(throws: AgentControlHostError.accessRevoked(code: "device_revoked")) {
+            _ = try await replay.reconcileSnapshot(.init(snapshot: snapshot, epoch: 1, key: key))
+        }
+        try await blocked(restarted.engine(id: id))
+        #expect(server.counts.0 == 1)
+        await restarted.shutdownAll()
+    }
+
+    @Test(arguments: ["device_revoked", "access_revoked", "snapshot"])
+    func snapshotDenialFencesOnlyMatchingManagedAgents(_ denial: String) async throws {
+        let root = try Self.makeTempDir("ac-denial")
+        let base = try Self.makeTempDir("ac-denial-home")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: base)
+        }
+        let registry = try LocalAgentRegistry(hostRoot: root, baseParent: base, secretStore: InMemorySecretStore())
+        try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
+        let db = try await registry.engine(id: "primary").db
+        let device = try await registry.ensureDeviceIdentity()
+        let owner = try Self.keyPair(0x22)
+        let key = SyncCipher.randomKey()
+        let transport = MockHostControlTransport(ownerNpub: owner.npub, deviceNpub: device.npub, key: key)
+        let id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        let row = try Self.sealDesiredRow(ownerNpub: owner.npub, deviceNpub: device.npub, agentId: id,
+            epoch: 1, rev: 1, key: key, desired: .init(agentId: id, name: "Test", instructions: "Verified"),
+            signer: owner, wireState: .active)
+        let original = try Self.makeSnapshot(owner: owner, deviceNpub: device.npub, epoch: 1,
+            policyRev: 1, key: key, delegates: [], agents: [row])
+        transport.currentSnapshot = original
+        let pairing = try AgentControlPairing(origin: Self.origin, ownerNpub: owner.npub)
+        let client = AgentControlPlaneClient(deviceIdentity: device, pairing: pairing, database: db, transport: transport)
+        let sync = AgentControlPlaneReconciler(registry: registry, client: client, hostDB: db)
+        let verified = try await client.fetchSnapshot()
+        _ = try await sync.reconcileSnapshot(verified)
+        let retained = try await registry.engine(id: id)
+        await sync.stop()
+        try await retained.start()
+        #expect(try retained.db.desiredState() == .enabled)
+        _ = try await client.fetchSnapshot()
+        #expect(await client.hasCachedKey)
+
+        let otherID = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+        let otherPair = try AgentControlPairing(origin: "https://other.example.test", ownerNpub: owner.npub)
+        let otherClient = AgentControlPlaneClient(deviceIdentity: device, pairing: otherPair, database: db, transport: transport)
+        let otherSync = AgentControlPlaneReconciler(registry: registry, client: otherClient, hostDB: db)
+        let otherRow = try Self.sealDesiredRow(ownerNpub: owner.npub, deviceNpub: device.npub, agentId: otherID,
+            epoch: 1, rev: 1, key: key, desired: .init(agentId: otherID, name: "Other", instructions: "Independent"),
+            signer: owner, wireState: .active)
+        transport.currentSnapshot = try Self.makeSnapshot(owner: owner, deviceNpub: device.npub, epoch: 1,
+            policyRev: 1, key: key, delegates: [], agents: [otherRow])
+        _ = try await otherSync.reconcileSnapshot(try await otherClient.fetchSnapshot())
+        let unrelated = try await registry.engine(id: otherID)
+        if denial == "snapshot" {
+            let revoked = AgentControlDeviceRecord(deviceNpub: device.npub, metaEnc: nil, metaSig: nil,
+                metaRev: 1, stale: true, revokedAt: "2026-12-31T00:00:00Z")
+            transport.currentSnapshot = AgentControlSnapshot(ownerNpub: owner.npub, currentEpoch: 2, policyRev: 1,
+                delegationPolicy: original.delegationPolicy, delegationPolicySig: original.delegationPolicySig,
+                myKeyWrap: nil, devices: [revoked], agents: [], cursor: "2")
+        } else {
+            transport.forcedError = (403, denial)
+        }
+        await #expect(throws: AgentControlHostError.accessRevoked(code: denial == "snapshot" ? "device_revoked" : denial)) {
             _ = try await client.fetchSnapshot()
         }
-        await sync.stop()
+        #expect(await !client.hasCachedKey)
+        await #expect(throws: AgentControlHostError.accessRevoked(code: "device_revoked")) {
+            _ = try await sync.reconcileSnapshot(verified)
+        }
+        await #expect(throws: (any Error).self) { try await retained.start() }
+        await #expect(throws: (any Error).self) {
+            _ = try await retained.runLocalFolderTask(prompt: "Denied", folderPath: base.path, waitForCompletion: false)
+        }
+        #expect(try retained.db.listJobs().isEmpty)
+        #expect(try retained.db.desiredState() == .stopped)
+        try await unrelated.start()
+        #expect(try unrelated.db.desiredState() == .enabled)
+        #expect(await otherClient.hasCachedKey)
+        await registry.shutdownAll()
     }
 
     @Test func daemonBootWaitsForVerifiedOwnerEditBeforeResuming() async throws {
@@ -1207,7 +1339,8 @@ struct AgentControlHostTests {
             delegationPolicy: revokedSnapshot.delegationPolicy, delegationPolicySig: revokedSnapshot.delegationPolicySig,
             myKeyWrap: revokedSnapshot.myKeyWrap, devices: [revokedDevice], agents: [], cursor: revokedSnapshot.cursor
         )
-        let outcomeRevoked = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot())
+        let denied = try #require(transport.currentSnapshot)
+        let outcomeRevoked = try await reconciler.reconcileSnapshot(.init(snapshot: denied, epoch: 2, key: key1))
         #expect(outcomeRevoked.deviceRevoked == true)
     }
 }

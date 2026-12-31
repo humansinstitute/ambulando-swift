@@ -118,7 +118,41 @@ public actor AgentControlPlaneReconciler {
         await client.clearCachedKey()
     }
 
+    private func observeRevocation() async {
+        let prefix = appliedStateKey("")
+        await client.observeRevocation { [weak registry, hostDB] in
+            guard let registry else { return }
+            await Self.quarantineManagedEngines(registry, hostDB: hostDB, prefix: prefix)
+        }
+    }
+
+    private static func quarantineManagedEngines(_ registry: LocalAgentRegistry, hostDB: LocalAgentDatabase,
+                                                 prefix: String) async {
+        let records = await registry.records
+        let engines = await registry.engines
+        var affected: [LocalAgentHostEngine] = []
+        for record in records {
+            guard let id = record.controlPlaneAgentId, let engine = engines[record.id] else { continue }
+            let scope = prefix + id
+            if let binding = record.provisioning {
+                guard binding.scope == SHA256Hex.of(scope) else { continue }
+            } else {
+                guard (try? hostDB.getSetting(scope))?.isEmpty == false else { continue }
+            }
+            // Fence every retained reference before awaiting any job cancellation.
+            do {
+                try engine.db.setSetting("control_plane_revoked", value: "1")
+                try engine.db.setSetting("control_plane_quarantine", value: "1")
+            } catch {
+                hostDB.log("error", category: "control-plane", "Could not persist agent quarantine.")
+            }
+            affected.append(engine)
+        }
+        for engine in affected { await engine.revokeControlPlaneAccess() }
+    }
+
     private func runLoop() async {
+        await observeRevocation()
         var backoffSeconds: Double = 1.0
         while !Task.isCancelled {
             do {
@@ -169,7 +203,7 @@ public actor AgentControlPlaneReconciler {
                         if let expiredCursor { lastCursor = expiredCursor }
                     case .terminalError(let code):
                         if code == "access_revoked" || code == "device_revoked" {
-                            await client.clearCachedKey()
+                            await client.revokeAccess()
                             hostDB.log("warn", category: "control-plane", "Control plane stream terminated with \(code).")
                             return
                         }
@@ -179,7 +213,7 @@ public actor AgentControlPlaneReconciler {
                     }
                 }
             } catch AgentControlHostError.accessRevoked(let code) {
-                await client.clearCachedKey()
+                await client.revokeAccess()
                 hostDB.log("warn", category: "control-plane", "Control plane access revoked (\(code)); stopping headless sync.")
                 return
             } catch AgentControlHostError.cursorExpired {
@@ -209,12 +243,15 @@ public actor AgentControlPlaneReconciler {
         let deviceNpub = client.deviceIdentity.npub
         let ownerNpub = client.pairing.ownerNpub
 
-        if let myDevice = snapshot.devices.first(where: { $0.deviceNpub == deviceNpub }), myDevice.isRevoked {
-            await client.clearCachedKey()
+        await observeRevocation()
+        guard snapshot.ownerNpub == ownerNpub else { throw AgentControlHostError.notPaired }
+        if snapshot.devices.contains(where: { $0.deviceNpub == deviceNpub && $0.isRevoked }) {
+            await client.revokeAccess()
             outcome.deviceRevoked = true
             return outcome
         }
 
+        try await client.requireAccess()
         let policy = snapshot.delegationPolicy
 
         for agent in snapshot.agents where agent.deviceNpub == deviceNpub {
@@ -231,6 +268,7 @@ public actor AgentControlPlaneReconciler {
                     outcome: &outcome
                 )
             } catch AgentControlHostError.accessRevoked(let code) {
+                await client.revokeAccess()
                 throw AgentControlHostError.accessRevoked(code: code)
             } catch {
                 if error is ReportFailure { outcome.needsReportRetry = true }
@@ -947,6 +985,7 @@ public actor AgentControlPlaneReconciler {
         key: Data,
         outcome: inout AgentControlReconcileOutcome
     ) async throws {
+        try await client.requireAccess()
         let targetId: String
         let baseFolder: String?
         if let localRecord {
@@ -965,6 +1004,7 @@ public actor AgentControlPlaneReconciler {
             baseFolder = summary.baseFolder
         }
         let engine = try await registry.engine(id: targetId)
+        try await client.requireAccess()
         let prior = try loadAppliedState(agentId: agent.agentId)
         let preserveTimer = prior?.appliedDesired?.internetMode == desired.internetMode
             && ["24h", "7d"].contains(desired.internetMode) && prior?.hasPendingLatch != true
@@ -976,6 +1016,7 @@ public actor AgentControlPlaneReconciler {
             appliedDesired: desired
         )
         nextApplied.eventId = agent.desiredSig.id
+        try await client.requireAccess()
         try saveAppliedState(nextApplied)
         try await activate(desired, engine: engine)
         let reported = try await buildReportedPayload(
@@ -1096,6 +1137,7 @@ public actor AgentControlPlaneReconciler {
     }
 
     private func activate(_ desired: AgentControlDesiredPayload, engine: LocalAgentHostEngine) async throws {
+        try await client.requireAccess()
         try engine.db.setSetting("control_plane_quarantine", value: "")
         let currentDesired = try engine.db.desiredState()
         let wantsStopped = desired.desiredState == "stopped" || desired.desiredState == "disabled"
@@ -1264,6 +1306,7 @@ public actor AgentControlPlaneReconciler {
     }
 
     private func resumeVerifiedEngine(_ engine: LocalAgentHostEngine, desired: AgentControlDesiredPayload) async throws {
+        try await client.requireAccess()
         try engine.db.setSetting("control_plane_quarantine", value: "")
         if try engine.db.getSetting("control_plane_resume") == "1", desired.desiredState == "enabled" {
             try await engine.start()

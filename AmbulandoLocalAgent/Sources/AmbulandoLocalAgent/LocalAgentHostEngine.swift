@@ -233,8 +233,17 @@ public actor LocalAgentHostEngine {
         }
     }
 
+    private var controlPlaneRevoked = false
+
+    func revokeControlPlaneAccess() async {
+        controlPlaneRevoked = true
+        do { try await stop() }
+        catch { await shutdown() }
+    }
+
     private func requireLaunchAccess() throws {
-        guard !isShutDown, try db.getSetting("control_plane_quarantine") != "1" else {
+        guard !isShutDown, !controlPlaneRevoked, try db.getSetting("control_plane_revoked") != "1",
+              try db.getSetting("control_plane_quarantine") != "1" else {
             throw LocalAgentError.message("Agent unavailable pending verified control-plane access.")
         }
     }
