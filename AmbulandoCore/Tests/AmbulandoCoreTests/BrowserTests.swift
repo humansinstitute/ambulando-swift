@@ -139,6 +139,14 @@ final class NIP07BrokerTests: XCTestCase {
         guard case .failure = await task.value else { return XCTFail("Browser signed a private agent command") }
     }
 
+    func testAgentControlProofKindIsNeverAvailableToSites() async {
+        let broker = makeBroker(sites: [origin: .allowed])
+        let params: [String: Any] = ["kind": 33362, "content": String(repeating: "a", count: 64), "tags": [["d", "nstack-agent-cp-v1"]], "created_at": 1_800_000_000]
+        let task = await start(broker, "signEvent", params)
+        XCTAssertNil(broker.current)
+        guard case .failure(.denied) = await task.value else { return XCTFail("Browser signed an internal nstack-agent-cp-v1 kind 33362 proof") }
+    }
+
     func testEverySignatureIsApprovedInASheetNamingTheSite() async throws {
         let broker = makeBroker(sites: [origin: .allowed])
         let params: [String: Any] = ["kind": 1, "content": "hello", "tags": [["t", "x"]], "created_at": 1_800_000_000]

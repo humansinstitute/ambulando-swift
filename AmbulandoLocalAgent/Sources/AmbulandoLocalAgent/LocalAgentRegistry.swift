@@ -6,6 +6,16 @@ public struct LocalDeviceIdentity: Codable, Sendable, Equatable {
     public let deviceId: String
     public var name: String
     public let createdAt: Date
+    /// Persistent cryptographic device identity (`device-primary` in the host Keychain/vault) used for
+    /// direct NIP-98 auth and NIP-44 unwrapping on NStack `/api/v5/agent-control`.
+    public var deviceNpub: String?
+
+    public init(deviceId: String, name: String, createdAt: Date, deviceNpub: String? = nil) {
+        self.deviceId = deviceId
+        self.name = name
+        self.createdAt = createdAt
+        self.deviceNpub = deviceNpub
+    }
 }
 
 /// One configured agent on this device: its own signing identity, base folder, provider, grants and enrolments.
@@ -21,6 +31,8 @@ public struct LocalAgentRecord: Codable, Sendable, Equatable, Identifiable {
     public let createdAt: Date
     /// Present only for agents provisioned from a workspace definition. Older registries decode without it.
     public var remote: RemoteAgentBinding? = nil
+    /// Optional control-plane UUID binding (used when mapping an existing agent such as `primary` to a control-plane `agent_id`).
+    public var controlPlaneAgentId: String? = nil
 }
 
 /// Live summary of one agent for the Agents list.
@@ -51,6 +63,7 @@ public actor LocalAgentRegistry {
     nonisolated let capacity = AgentCapacityPool()
     private(set) var cachedCapacity: DeviceCapacity?
     private var device: LocalDeviceIdentity
+    private var loadedDeviceKeyIdentity: LocalAgentIdentity?
     private(set) var records: [LocalAgentRecord]
     private(set) var engines: [String: LocalAgentHostEngine] = [:]
     var activeRoutineCount = 0
@@ -58,6 +71,7 @@ public actor LocalAgentRegistry {
     var scheduleRuns = [String: Task<Void, Never>]()
     private var deliveryTask: Task<Void, Never>?
     private var scheduleTask: Task<Void, Never>?
+    private var controlPlaneReconciler: AgentControlPlaneReconciler?
     private var observersInstalled = false
 
     private var registryURL: URL { hostRoot.appendingPathComponent("agents.json") }
@@ -120,6 +134,32 @@ public actor LocalAgentRegistry {
 
     public func deviceIdentity() -> LocalDeviceIdentity { device }
 
+    /// Loads or creates the host's persistent cryptographic `device_npub` identity (`device-primary`).
+    /// Never touches the human owner's vault; fails closed if a pinned `deviceNpub` key is missing.
+    @discardableResult
+    public func ensureDeviceIdentity() throws -> LocalAgentIdentity {
+        if let existing = loadedDeviceKeyIdentity {
+            return existing
+        }
+        let identity = try LocalAgentIdentity.loadOrCreateDeviceIdentity(
+            existingNpub: device.deviceNpub,
+            secretStore: secretStore
+        )
+        if device.deviceNpub != identity.npub {
+            device.deviceNpub = identity.npub
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(device).write(to: deviceURL, options: .atomic)
+        }
+        loadedDeviceKeyIdentity = identity
+        return identity
+    }
+
+    public func deviceNpub() throws -> String {
+        try ensureDeviceIdentity().npub
+    }
+
     public func renameDevice(_ name: String) throws {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 80 else { throw LocalAgentError.message("Device name must be 1 to 80 characters.") }
@@ -152,6 +192,7 @@ public actor LocalAgentRegistry {
                 throw LocalAgentError.message("Agent vault migration failed for \(firstFailure.key): \(firstFailure.value)")
             }
         }
+        _ = try ensureDeviceIdentity()
         let swept = sweepOrphans ? ProcessScan.sweepOrphans(markerPrefix: "host-") : 0
         for (index, record) in records.enumerated() {
             let home: AgentHome
@@ -208,6 +249,7 @@ public actor LocalAgentRegistry {
     }
 
     public func shutdownAll() async {
+        await stopControlPlane()
         deliveryTask?.cancel()
         scheduleTask?.cancel()
         scheduleTask = nil
@@ -308,13 +350,19 @@ public actor LocalAgentRegistry {
 
     /// Everything from the duplicate checks to `persist()` stays synchronous, so concurrent requests for the same definition
     /// or slug cannot both pass the checks inside this actor.
-    func create(name: String, baseFolder: String? = nil, claudeToken: String? = nil,
+    func create(id explicitId: String? = nil, name: String, baseFolder: String? = nil, claudeToken: String? = nil,
                 remote: RemoteAgentBinding?, launch: RemoteLaunch? = nil) async throws -> LocalAgentSummary {
         let token = try claudeToken.map(ClaudeSubscription.validated)
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 60 else { throw LocalAgentError.message("Agent name must be 1 to 60 characters.") }
         let slug = Self.slug(from: trimmed)
         guard !slug.isEmpty else { throw LocalAgentError.message("Agent name needs at least one letter or number.") }
+        if let explicitId {
+            guard isLowercaseUUID(explicitId) else { throw LocalAgentError.message("Invalid agent id.") }
+            guard !records.contains(where: { $0.id == explicitId || $0.controlPlaneAgentId == explicitId }) else {
+                throw LocalAgentError.message("An agent with id \(explicitId) already exists on this device.")
+            }
+        }
         guard !records.contains(where: { $0.slug == slug }) else { throw LocalAgentError.message("An agent named \(slug) already exists on this device.") }
         if let remote, records.contains(where: { $0.remote?.definitionId == remote.definitionId }) {
             throw LocalAgentError.message("This agent definition is already provisioned on this device.")
@@ -327,7 +375,8 @@ public actor LocalAgentRegistry {
             home = try allocateHome(slug)
         }
         try home.prepare(new: true)
-        let record = LocalAgentRecord(id: UUID().uuidString.lowercased(), name: trimmed, slug: slug, baseFolder: home.path, separateState: true, deviceId: device.deviceId, createdAt: Date(), remote: remote)
+        let recordId = explicitId ?? UUID().uuidString.lowercased()
+        let record = LocalAgentRecord(id: recordId, name: trimmed, slug: slug, baseFolder: home.path, separateState: true, deviceId: device.deviceId, createdAt: Date(), remote: remote, controlPlaneAgentId: explicitId)
         let engine = try makeEngine(record)
         // Configure the new engine before publishing it. Keep this synchronous until
         // persist succeeds so another request cannot race the slug and folder checks.
@@ -406,6 +455,92 @@ public actor LocalAgentRegistry {
     }
 
     func record(id: String) -> LocalAgentRecord? { records.first { $0.id == id } }
+
+    public func record(controlPlaneAgentId: String) -> LocalAgentRecord? {
+        records.first { $0.id == controlPlaneAgentId || $0.controlPlaneAgentId == controlPlaneAgentId }
+    }
+
+    // MARK: - Headless Control Plane Pairing & Lifecycle
+
+    /// Reads the host-level control-plane pairing from the primary host SQLite `settings` table.
+    public func controlPlanePairing() throws -> AgentControlPairing? {
+        let db = try hostSettingsDatabase()
+        guard let raw = try db.getSetting(AgentControlPlaneClient.pairingSettingKey), !raw.isEmpty else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(AgentControlPairing.self, from: Data(raw.utf8))
+    }
+
+    /// Saves `{ origin, owner_npub, paired_at }` in host SQLite `settings` and starts the headless control-plane loop.
+    /// Never touches or reads the human owner's vault.
+    @discardableResult
+    public func pairControlPlane(
+        origin: String,
+        ownerNpub: String,
+        transport: AgentControlHostTransport? = nil,
+        startLoop: Bool = true
+    ) async throws -> AgentControlPairing {
+        let pairing = try AgentControlPairing(origin: origin, ownerNpub: ownerNpub)
+        _ = try ensureDeviceIdentity()
+        let hostDB = try hostSettingsDatabase()
+        try hostDB.saveJSON(pairing, key: AgentControlPlaneClient.pairingSettingKey)
+        if startLoop {
+            try await startControlPlane(pairing: pairing, transport: transport)
+        }
+        return pairing
+    }
+
+    /// Unpairs the host from the control plane, stops the SSE loop, and wipes cached keys from memory.
+    public func unpairControlPlane() async throws {
+        await stopControlPlane()
+        let hostDB = try hostSettingsDatabase()
+        try hostDB.setSetting(AgentControlPlaneClient.pairingSettingKey, value: "")
+    }
+
+    /// Boots the headless control-plane SSE reconciler if this host is already paired.
+    public func startControlPlaneIfPaired(transport: AgentControlHostTransport? = nil) async {
+        do {
+            guard let pairing = try controlPlanePairing() else { return }
+            try await startControlPlane(pairing: pairing, transport: transport)
+        } catch {
+            if let db = try? hostSettingsDatabase() {
+                db.log("warn", category: "control-plane", "Could not start control-plane sync: \(SecretRedactor.redact(error.localizedDescription))")
+            }
+        }
+    }
+
+    public func stopControlPlane() async {
+        if let reconciler = controlPlaneReconciler {
+            await reconciler.stop()
+            controlPlaneReconciler = nil
+        }
+    }
+
+    private func startControlPlane(
+        pairing: AgentControlPairing,
+        transport: AgentControlHostTransport?
+    ) async throws {
+        await stopControlPlane()
+        let deviceKey = try ensureDeviceIdentity()
+        let hostDB = try hostSettingsDatabase()
+        let resolvedTransport = transport ?? URLSessionAgentControlHostTransport(urlSession: urlSession)
+        let client = AgentControlPlaneClient(
+            deviceIdentity: deviceKey,
+            pairing: pairing,
+            database: hostDB,
+            transport: resolvedTransport
+        )
+        let reconciler = AgentControlPlaneReconciler(registry: self, client: client, hostDB: hostDB)
+        controlPlaneReconciler = reconciler
+        await reconciler.start()
+    }
+
+    private func hostSettingsDatabase() throws -> LocalAgentDatabase {
+        if let primary = engines["primary"] {
+            return primary.db
+        }
+        return try LocalAgentDatabase(path: hostRoot.appendingPathComponent("local-agent.sqlite").path)
+    }
 
     func updateRemote(agentId: String, _ binding: RemoteAgentBinding) throws {
         guard let index = records.firstIndex(where: { $0.id == agentId }),

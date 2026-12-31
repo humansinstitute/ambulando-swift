@@ -576,7 +576,7 @@ public actor LocalAgentHostEngine {
 
     private var enrolmentsInFlight: [String: Task<WorkspaceEnrollmentBinding, Error>] = [:]
 
-    private static func enrolmentKey(_ b: WorkspaceEnrollmentBinding) -> String { "\(b.origin)|\(b.workspaceId)|\(b.appNpub)|\(b.agentNpub)" }
+    private static func enrolmentKey(_ b: WorkspaceEnrollmentBinding) -> String { "\(b.origin)|\(b.workspaceId)|\(b.agentNpub)" }
 
     private func savedBinding(forKey key: String) throws -> WorkspaceEnrollmentBinding? {
         try db.listBindings().first { Self.enrolmentKey($0) == key }
@@ -1069,7 +1069,7 @@ public actor LocalAgentHostEngine {
         let db = db, identity = identity, jobId = job.id
         var sign: HostLaunchBridge.Signer?
         if let bound, let url = URL(string: bound.origin), let origin = try? AgentSigningPolicy.normalizedOrigin(url) {
-            let policy = AgentSigningPolicy.jobBridge(origin: origin, workspace: bound.workspaceId)
+            let policy = AgentSigningPolicy.jobBridge(origin: origin, workspace: bound.workspaceId, allowedApps: bound.allowedApps)
             sign = .init(identity: identity, policy: policy)
         }
         return launchBridge.open(context: context, agentId: agentKey, agentNpub: identity.npub, sign: sign) {

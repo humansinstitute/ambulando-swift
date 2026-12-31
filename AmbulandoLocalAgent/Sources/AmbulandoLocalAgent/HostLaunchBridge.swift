@@ -61,7 +61,7 @@ public struct HostBridgeContext: Codable, Sendable, Equatable {
            let source = object["source"] as? [String: Any] {
             scope = uuid(source["scope_id"] as? String)
         }
-        return .init(origin: binding?.origin, workspace_id: binding?.workspaceId, app_npub: binding?.appNpub,
+        return .init(origin: binding?.origin, workspace_id: binding?.workspaceId, app_npub: binding?.defaultAppNpub,
                      scope_id: scope, channel_id: uuid(trigger?["channel_id"]), thread_id: uuid(trigger?["thread_id"]),
                      task_id: uuid(trigger?["task_id"]), trigger_message_id: uuid(trigger?["message_id"]),
                      job_id: job.id, job_kind: job.kind)
@@ -549,7 +549,10 @@ public final class HostLaunchBridge: @unchecked Sendable {
         do {
             var policy = signer.policy
             policy.routineApp = nil
-            guard session.context.repair_only != true, !url.path.hasPrefix(v5Prefix) else {
+            guard session.context.repair_only != true else {
+                return Self.failure("operation_denied", "Routine data uses a scoped host operation.")
+            }
+            if session.context.job_kind == "routine", url.path.hasPrefix(v5Prefix) {
                 return Self.failure("operation_denied", "Routine data uses a scoped host operation.")
             }
             if request["source_message_id"] != nil || url.path.hasPrefix("/api/v4/storage/") {

@@ -212,6 +212,15 @@ public final class HostControlServer: @unchecked Sendable {
                     return (200, encodeJSON(try await registry.applyCapacity(value)))
                 case ("GET", "/v1/device"):
                     return (200, encodeJSON(await registry.deviceIdentity()))
+                case ("GET", "/v1/control-plane/pairing"):
+                    return (200, encodeJSON(try await registry.controlPlanePairing()))
+                case ("POST", "/v1/control-plane/pair"):
+                    struct Req: Decodable { let origin: String; let ownerNpub: String }
+                    let req = try decoder.decode(Req.self, from: body)
+                    return (200, encodeJSON(try await registry.pairControlPlane(origin: req.origin, ownerNpub: req.ownerNpub)))
+                case ("POST", "/v1/control-plane/unpair"):
+                    try await registry.unpairControlPlane()
+                    return (200, Data("{\"ok\":true}".utf8))
                 case ("POST", "/v1/device/name"):
                     struct Req: Decodable { let name: String }
                     try await registry.renameDevice(try decoder.decode(Req.self, from: body).name)
@@ -321,14 +330,27 @@ public final class HostControlServer: @unchecked Sendable {
                 return (200, encodeJSON(try await engine.changeAuthor(change)))
 
             case ("POST", "/v1/enroll"):
-                struct Req: Decodable { let origin: String; let workspaceId: String; let appNpub: String; let trustedAuthors: [String]; let encrypted: Bool? }
+                struct Req: Decodable {
+                    let origin: String
+                    let workspaceId: String
+                    let appNpub: String?
+                    let trustedAuthors: [String]
+                    let allowedApps: [String]?
+                    let encrypted: Bool?
+                }
                 let req = try decoder.decode(Req.self, from: body)
                 guard req.trustedAuthors.count == 1, let owner = req.trustedAuthors.first,
                       owner != engine.identity.npub, NostrKeys.isValidNpub(owner) else {
                     throw LocalAgentError.message("Enrollment requires one owner.")
                 }
-                let binding = WorkspaceEnrollmentBinding(origin: req.origin, workspaceId: req.workspaceId, appNpub: req.appNpub,
-                                                         agentNpub: engine.identity.npub, trustedAuthors: req.trustedAuthors)
+                let binding = WorkspaceEnrollmentBinding(
+                    origin: req.origin,
+                    workspaceId: req.workspaceId,
+                    appNpub: req.appNpub ?? "",
+                    agentNpub: engine.identity.npub,
+                    trustedAuthors: req.trustedAuthors,
+                    allowedApps: req.allowedApps ?? ["*"]
+                )
                 return (200, encodeJSON(try await engine.enrollWorkspace(binding, requireEncryption: req.encrypted == true)))
 
             case ("POST", "/v1/enroll/revoke"):
@@ -487,6 +509,21 @@ public actor LocalAgentHostClient {
 
     public func device() async throws -> LocalDeviceIdentity {
         try await send("GET", path: "/v1/device", as: LocalDeviceIdentity.self)
+    }
+
+    public func controlPlanePairing() async throws -> AgentControlPairing? {
+        try await send("GET", path: "/v1/control-plane/pairing", as: AgentControlPairing?.self)
+    }
+
+    public func pairControlPlane(origin: String, ownerNpub: String) async throws -> AgentControlPairing {
+        struct Req: Encodable { let origin: String; let ownerNpub: String }
+        let body = try JSONEncoder().encode(Req(origin: origin, ownerNpub: ownerNpub))
+        return try await send("POST", path: "/v1/control-plane/pair", body: body, as: AgentControlPairing.self)
+    }
+
+    public func unpairControlPlane() async throws {
+        struct Ack: Decodable { let ok: Bool }
+        _ = try await send("POST", path: "/v1/control-plane/unpair", as: Ack.self)
     }
 
     public func loginItemStatus() async throws -> LocalAgentLoginItem.Status {

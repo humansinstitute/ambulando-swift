@@ -469,7 +469,9 @@ public actor NStackAgentClient {
             }
         }
         req.setValue(try identity.nstackAuthorization(url: url, method: method, body: bodyData, policy: signing, includeNonce: true), forHTTPHeaderField: "Authorization")
-        req.setValue(binding.appNpub, forHTTPHeaderField: "x-flightdeck-pg-app-npub")
+        if !binding.appNpub.isEmpty {
+            req.setValue(binding.appNpub, forHTTPHeaderField: "x-flightdeck-pg-app-npub")
+        }
         if bodyData != nil {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }

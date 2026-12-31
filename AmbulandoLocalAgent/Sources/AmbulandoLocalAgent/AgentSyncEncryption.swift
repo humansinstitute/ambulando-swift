@@ -25,7 +25,12 @@ extension NStackAgentClient {
     }
 
     private func protectionID(_ binding: WorkspaceEnrollmentBinding) -> String {
-        "notification-epoch:" + SHA256Hex.of([binding.origin, binding.workspaceId, binding.appNpub, binding.agentNpub])
+        "notification-epoch:" + SHA256Hex.of([binding.origin, binding.workspaceId, binding.agentNpub])
+    }
+
+    private func legacyProtectionID(_ binding: WorkspaceEnrollmentBinding) -> String? {
+        guard !binding.appNpub.isEmpty else { return nil }
+        return "notification-epoch:" + SHA256Hex.of([binding.origin, binding.workspaceId, binding.appNpub, binding.agentNpub])
     }
 
     func requireEncryptedWorkspace(_ binding: WorkspaceEnrollmentBinding) throws {
@@ -42,7 +47,9 @@ extension NStackAgentClient {
         let report = try JSONDecoder().decode(KeyReport.self, from: data)
         let id = protectionID(binding)
         let saved = try database?.getSetting(id)
-        let floor = max(protectedEpochs[id] ?? 0, saved.map { Int($0) ?? Int.max } ?? 0)
+        let legacySaved = try legacyProtectionID(binding).flatMap { try database?.getSetting($0) }
+        let savedFloor = max(saved.map { Int($0) ?? Int.max } ?? 0, legacySaved.map { Int($0) ?? Int.max } ?? 0)
+        let floor = max(protectedEpochs[id] ?? 0, savedFloor)
         if !report.enabled {
             guard floor == 0, report.epoch == nil, report.protocol == nil, report.my_keys?.isEmpty != false else {
                 throw LocalAgentError.message("Workspace encryption could not be confirmed.")

@@ -1,0 +1,1186 @@
+import AmbulandoSyncCrypto
+import Foundation
+
+/// Durable per-agent reconciliation baseline and pending-approval latch stored in host SQLite `settings`.
+/// Retains the exact pending proposal event ID (`pendingProposalId`) and original provenance (`pendingOriginId`,
+/// `pendingOriginSigner`) across repeated epoch rotations so neither a server stripping `state` nor a reseal
+/// can bypass explicit owner approval.
+public struct AgentControlAppliedState: Codable, Sendable, Equatable {
+    public var agentId: String
+    public var localRecordId: String
+    public var appliedDesiredRev: Int64
+    public var appliedDesired: AgentControlDesiredPayload?
+    /// Active pending-approval latch: current pending `desired_sig.id` (updated across reseals).
+    public var pendingProposalId: String?
+    /// Original unrotated event ID of the pending proposal.
+    public var pendingOriginId: String?
+    /// Original signer npub of the pending proposal.
+    public var pendingOriginSigner: String?
+    public var pendingDesiredRev: Int64?
+    public var pendingReason: String?
+    public var pendingDesired: AgentControlDesiredPayload?
+
+    public init(
+        agentId: String,
+        localRecordId: String,
+        appliedDesiredRev: Int64,
+        appliedDesired: AgentControlDesiredPayload?,
+        pendingProposalId: String? = nil,
+        pendingOriginId: String? = nil,
+        pendingOriginSigner: String? = nil,
+        pendingDesiredRev: Int64? = nil,
+        pendingReason: String? = nil,
+        pendingDesired: AgentControlDesiredPayload? = nil
+    ) {
+        self.agentId = agentId
+        self.localRecordId = localRecordId
+        self.appliedDesiredRev = appliedDesiredRev
+        self.appliedDesired = appliedDesired
+        self.pendingProposalId = pendingProposalId
+        self.pendingOriginId = pendingOriginId
+        self.pendingOriginSigner = pendingOriginSigner
+        self.pendingDesiredRev = pendingDesiredRev
+        self.pendingReason = pendingReason
+        self.pendingDesired = pendingDesired
+    }
+
+    public var hasPendingLatch: Bool {
+        pendingProposalId != nil || pendingDesiredRev != nil
+    }
+}
+
+/// Summary of one reconciliation pass over a verified control-plane snapshot (for diagnostics and tests).
+public struct AgentControlReconcileOutcome: Sendable, Equatable {
+    public var appliedAgentIds: [String] = []
+    public var pendingApprovalAgentIds: [String] = []
+    public var removedAgentIds: [String] = []
+    public var ignoredAgentIds: [String] = []
+    public var republishedDeviceMetadata: Bool = false
+    public var republishedReportedAgentIds: [String] = []
+    public var deviceRevoked: Bool = false
+
+    public init() {}
+}
+
+/// Headless host reconciler & approval gate for NStack Encrypted Agent Control Plane
+/// (`agent-control-plane-v1` + Rev 1 §2.3 Strengthened A amendment).
+///
+/// Security invariants independently enforced locally on the host:
+/// 1. Independently verifies owner-signed `delegation_policy_sig` and every `desired_sig` (exact kind `33362` tags).
+/// 2. Never treats `purpose=reseal` as owner approval — even if the server strips `state` to `"active"`.
+/// 3. Retains a durable pending latch (`pendingProposalId`, `pendingOriginId`) across repeated rotations.
+/// 4. Requires explicit owner approval (`purpose=approve` + exact `proposal_id` matching the current pending
+///    `desired_sig.id`) to clear a pending latch; ordinary writes cannot clear pending state.
+/// 5. Rejects stale/substituted approvals, tampered tags, missing provenance, and unauthorized/expired delegates (fail closed).
+public actor AgentControlPlaneReconciler {
+    public typealias WorkspaceEnroller = @Sendable (LocalAgentHostEngine, WorkspaceEnrollmentBinding) async throws -> WorkspaceEnrollmentBinding
+
+    private let registry: LocalAgentRegistry
+    private let client: AgentControlPlaneClient
+    private let hostDB: LocalAgentDatabase
+    private let enrollWorkspace: WorkspaceEnroller
+
+    private var loopTask: Task<Void, Never>?
+    private var lastPublishedDeviceEpoch: Int = 0
+    private var lastCursor: String?
+
+    public init(
+        registry: LocalAgentRegistry,
+        client: AgentControlPlaneClient,
+        hostDB: LocalAgentDatabase,
+        enrollWorkspace: WorkspaceEnroller? = nil
+    ) {
+        self.registry = registry
+        self.client = client
+        self.hostDB = hostDB
+        self.enrollWorkspace = enrollWorkspace ?? { engine, binding in
+            try await engine.enrollWorkspace(binding)
+        }
+    }
+
+    // MARK: - Background SSE Loop
+
+    public func start() {
+        guard loopTask == nil else { return }
+        loopTask = Task { [weak self] in
+            await self?.runLoop()
+        }
+    }
+
+    public func stop() async {
+        loopTask?.cancel()
+        loopTask = nil
+        await client.clearCachedKey()
+    }
+
+    private func runLoop() async {
+        var backoffSeconds: Double = 1.0
+        while !Task.isCancelled {
+            do {
+                let verified = try await client.fetchSnapshot()
+                lastCursor = verified.snapshot.cursor
+                let outcome = try await reconcileSnapshot(verified)
+                if outcome.deviceRevoked {
+                    await client.clearCachedKey()
+                    hostDB.log("warn", category: "control-plane", "Device was revoked on the agent control plane; stopping sync loop.")
+                    return
+                }
+                backoffSeconds = 1.0
+
+                let stream = try await client.streamEvents(cursor: lastCursor)
+                for try await event in stream {
+                    if Task.isCancelled { return }
+                    switch event {
+                    case .ready(let readyCursor, _):
+                        if let readyCursor { lastCursor = readyCursor }
+                        backoffSeconds = 1.0
+                    case .event(let notice):
+                        lastCursor = String(notice.cursor)
+                        switch notice.eventType {
+                        case .epochRotated:
+                            await client.clearCachedKey()
+                            let refreshed = try await client.fetchSnapshot()
+                            lastCursor = refreshed.snapshot.cursor
+                            let rotOutcome = try await reconcileSnapshot(refreshed, forceRepublishForEpoch: true)
+                            if rotOutcome.deviceRevoked {
+                                await client.clearCachedKey()
+                                return
+                            }
+                        case .policyUpdated, .agentDesired, .deviceUpdated:
+                            let refreshed = try await client.fetchSnapshot()
+                            lastCursor = refreshed.snapshot.cursor
+                            let updateOutcome = try await reconcileSnapshot(refreshed)
+                            if updateOutcome.deviceRevoked {
+                                await client.clearCachedKey()
+                                return
+                            }
+                        case .agentReported:
+                            break
+                        }
+                    case .sessionExpired(let expiredCursor):
+                        if let expiredCursor { lastCursor = expiredCursor }
+                    case .terminalError(let code):
+                        if code == "access_revoked" || code == "device_revoked" {
+                            await client.clearCachedKey()
+                            hostDB.log("warn", category: "control-plane", "Control plane stream terminated with \(code).")
+                            return
+                        }
+                        if code == "cursor_expired" {
+                            lastCursor = nil
+                        }
+                    }
+                }
+            } catch AgentControlHostError.accessRevoked(let code) {
+                await client.clearCachedKey()
+                hostDB.log("warn", category: "control-plane", "Control plane access revoked (\(code)); stopping headless sync.")
+                return
+            } catch AgentControlHostError.cursorExpired {
+                lastCursor = nil
+                backoffSeconds = 1.0
+            } catch is CancellationError {
+                return
+            } catch {
+                hostDB.log("warn", category: "control-plane", "Control plane sync error: \(SecretRedactor.redact(error.localizedDescription))")
+                let sleepDuration = backoffSeconds
+                backoffSeconds = min(backoffSeconds * 2.0, 60.0)
+                try? await Task.sleep(for: .seconds(sleepDuration))
+            }
+        }
+    }
+
+    // MARK: - Snapshot Reconciliation
+
+    @discardableResult
+    public func reconcileSnapshot(
+        _ verified: VerifiedHostControlSnapshot,
+        forceRepublishForEpoch: Bool = false,
+        now: Date = Date()
+    ) async throws -> AgentControlReconcileOutcome {
+        var outcome = AgentControlReconcileOutcome()
+        let snapshot = verified.snapshot
+        let deviceNpub = client.deviceIdentity.npub
+        let ownerNpub = client.pairing.ownerNpub
+
+        if let myDevice = snapshot.devices.first(where: { $0.deviceNpub == deviceNpub }), myDevice.isRevoked {
+            await client.clearCachedKey()
+            outcome.deviceRevoked = true
+            return outcome
+        }
+
+        // Republish device metadata if stale/missing (rotation invalidated it) or sealed under an older epoch.
+        if let myDevice = snapshot.devices.first(where: { $0.deviceNpub == deviceNpub }) {
+            let needsEpochReseal = forceRepublishForEpoch
+                || myDevice.isStale
+                || myDevice.metaEnc?.epoch != verified.epoch
+                || (lastPublishedDeviceEpoch > 0 && lastPublishedDeviceEpoch < verified.epoch)
+            if needsEpochReseal {
+                let meta = await buildDeviceMetadata()
+                try await client.publishDeviceMetadata(
+                    meta,
+                    expectedRev: myDevice.metaRev,
+                    epoch: verified.epoch,
+                    key: verified.key
+                )
+                lastPublishedDeviceEpoch = verified.epoch
+                outcome.republishedDeviceMetadata = true
+            } else if lastPublishedDeviceEpoch == 0 {
+                lastPublishedDeviceEpoch = verified.epoch
+            }
+        }
+
+        let policy = snapshot.delegationPolicy
+
+        for agent in snapshot.agents where agent.deviceNpub == deviceNpub {
+            do {
+                try await reconcileAgent(
+                    agent,
+                    ownerNpub: ownerNpub,
+                    deviceNpub: deviceNpub,
+                    policy: policy,
+                    epoch: verified.epoch,
+                    key: verified.key,
+                    forceRepublishForEpoch: forceRepublishForEpoch,
+                    now: now,
+                    outcome: &outcome
+                )
+            } catch {
+                hostDB.log(
+                    "warn",
+                    category: "control-plane",
+                    "Ignored or failed reconciliation for agent \(agent.agentId): \(SecretRedactor.redact(error.localizedDescription))"
+                )
+                outcome.ignoredAgentIds.append(agent.agentId)
+            }
+        }
+
+        return outcome
+    }
+
+    // MARK: - Single Agent Reconciliation & Strengthened A Approval Gate
+
+    private enum SignerAuthority {
+        case owner
+        case delegate(AgentControlDelegateRule)
+    }
+
+    private func resolveAuthority(
+        signerNpub: String,
+        ownerNpub: String,
+        deviceNpub: String,
+        policy: AgentControlDelegationPolicy,
+        now: Date
+    ) -> SignerAuthority? {
+        if signerNpub == ownerNpub {
+            return .owner
+        }
+        guard let rule = policy.activeDelegate(npub: signerNpub, at: now),
+              rule.permitsDevice(deviceNpub) else {
+            return nil
+        }
+        return .delegate(rule)
+    }
+
+    private func reconcileAgent(
+        _ agent: AgentControlAgentRecord,
+        ownerNpub: String,
+        deviceNpub: String,
+        policy: AgentControlDelegationPolicy,
+        epoch: Int,
+        key: Data,
+        forceRepublishForEpoch: Bool,
+        now: Date,
+        outcome: inout AgentControlReconcileOutcome
+    ) async throws {
+        // 1. Envelope must match current epoch and parse exact Strengthened A tag mode.
+        guard agent.desiredEnc.epoch == epoch else {
+            outcome.ignoredAgentIds.append(agent.agentId)
+            return
+        }
+        let proofMode: AgentControlDesiredProofMode
+        do {
+            proofMode = try AgentControlCrypto.parseDesiredProofMode(from: agent.desiredSig)
+        } catch {
+            outcome.ignoredAgentIds.append(agent.agentId)
+            return
+        }
+
+        let existingState = try loadAppliedState(agentId: agent.agentId)
+        let localRecord = await registry.record(controlPlaneAgentId: agent.agentId)
+        let reportedNeedsRepublish = forceRepublishForEpoch
+            || agent.isReportedStale
+            || agent.reportedEnc?.epoch != epoch
+
+        // 2. Verify cryptographic proof according to exact mode.
+        switch proofMode {
+        case .reseal(let resealState, let originSigner, let originId):
+            // Reseal MUST be signed by owner_npub with exact 11 tags AND carry verified desired_origin_sig.
+            do {
+                _ = try AgentControlCrypto.verifySlotProof(
+                    agent.desiredSig,
+                    envelope: agent.desiredEnc,
+                    ownerNpub: ownerNpub,
+                    slot: .desired,
+                    subjectId: agent.agentId,
+                    epoch: epoch,
+                    rev: agent.desiredRev,
+                    deviceNpub: deviceNpub,
+                    desiredMode: proofMode,
+                    expectedSignerNpub: ownerNpub
+                )
+            } catch {
+                outcome.ignoredAgentIds.append(agent.agentId)
+                return
+            }
+            guard originSigner == agent.desiredSignerNpub,
+                  let originSig = agent.desiredOriginSig else {
+                hostDB.log("warn", category: "control-plane", "Rejected reseal for \(agent.agentId): missing or mismatched origin provenance.")
+                outcome.ignoredAgentIds.append(agent.agentId)
+                return
+            }
+            do {
+                try AgentControlCrypto.verifyOriginDesiredProof(
+                    originSig,
+                    ownerNpub: ownerNpub,
+                    agentId: agent.agentId,
+                    deviceNpub: deviceNpub,
+                    expectedOriginSignerNpub: originSigner,
+                    expectedOriginId: originId
+                )
+            } catch {
+                hostDB.log("warn", category: "control-plane", "Rejected reseal for \(agent.agentId): invalid desired_origin_sig.")
+                outcome.ignoredAgentIds.append(agent.agentId)
+                return
+            }
+
+            // Decrypt and validate desired payload.
+            let desired = try openAndValidateDesired(agent: agent, ownerNpub: ownerNpub, epoch: epoch, key: key)
+
+            // CRITICAL STRENGTHENED A INVARIANT:
+            // Never treat purpose=reseal as owner approval, even if server stripped state to "active"!
+            let hostHasPendingLatch = existingState?.hasPendingLatch == true
+            let isPending = (resealState == .pendingOwnerApproval) || (agent.state == .pendingOwnerApproval) || hostHasPendingLatch
+
+            if isPending {
+                // Retain pending latch, advance pendingProposalId to the newly rotated desired_sig.id,
+                // keep original originId & originSigner, and NEVER apply locally.
+                let reason = existingState?.pendingReason
+                    ?? (localRecord == nil ? "owner_approval_required_create" : "owner_approval_required_escalation")
+                let needsReport = reportedNeedsRepublish
+                    || existingState?.pendingProposalId != agent.desiredSig.id
+                    || agent.state != .pendingOwnerApproval
+                if needsReport {
+                    let reported = try await buildPendingReportedPayload(
+                        agentId: agent.agentId,
+                        localRecord: localRecord,
+                        appliedDesiredRev: existingState?.appliedDesiredRev ?? 0,
+                        pendingDesiredRev: agent.desiredRev,
+                        pendingReason: reason
+                    )
+                    try await client.publishReported(
+                        agentId: agent.agentId,
+                        expectedReportedRev: agent.reportedRev,
+                        payload: reported,
+                        agentNpub: reported.agentNpub,
+                        state: .pendingOwnerApproval,
+                        epoch: epoch,
+                        key: key
+                    )
+                }
+                let updatedLatch = AgentControlAppliedState(
+                    agentId: agent.agentId,
+                    localRecordId: existingState?.localRecordId ?? localRecord?.id ?? "",
+                    appliedDesiredRev: existingState?.appliedDesiredRev ?? 0,
+                    appliedDesired: existingState?.appliedDesired,
+                    pendingProposalId: agent.desiredSig.id,
+                    pendingOriginId: existingState?.pendingOriginId ?? originId,
+                    pendingOriginSigner: existingState?.pendingOriginSigner ?? originSigner,
+                    pendingDesiredRev: agent.desiredRev,
+                    pendingReason: reason,
+                    pendingDesired: desired
+                )
+                try saveAppliedState(updatedLatch)
+                outcome.pendingApprovalAgentIds.append(agent.agentId)
+                return
+            }
+
+            // Active reseal continuity: resealState == .active, agent.state == .active, no pending latch.
+            // Independently enforce original signer authorization; fail closed if prior authorization cannot be established.
+            if let localRecord, let existingState, existingState.appliedDesired == desired {
+                // Active continuity across rotation: already authorized and applied locally with unchanged plaintext.
+                let updated = AgentControlAppliedState(
+                    agentId: agent.agentId,
+                    localRecordId: localRecord.id,
+                    appliedDesiredRev: agent.desiredRev,
+                    appliedDesired: desired
+                )
+                try saveAppliedState(updated)
+                if reportedNeedsRepublish {
+                    let engine = try await registry.engine(id: localRecord.id)
+                    let reported = try await buildReportedPayload(
+                        agentId: agent.agentId,
+                        engine: engine,
+                        appliedDesiredRev: agent.desiredRev,
+                        pendingDesiredRev: nil,
+                        pendingReason: nil
+                    )
+                    try await client.publishReported(
+                        agentId: agent.agentId,
+                        expectedReportedRev: agent.reportedRev,
+                        payload: reported,
+                        agentNpub: engine.identity.npub,
+                        state: .active,
+                        epoch: epoch,
+                        key: key
+                    )
+                    outcome.republishedReportedAgentIds.append(agent.agentId)
+                }
+                return
+            }
+
+            // Not yet locally applied with this exact config: independently evaluate original signer authority!
+            guard let originAuthority = resolveAuthority(
+                signerNpub: originSigner,
+                ownerNpub: ownerNpub,
+                deviceNpub: deviceNpub,
+                policy: policy,
+                now: now
+            ) else {
+                hostDB.log("warn", category: "control-plane", "Fail closed on reseal for \(agent.agentId): original signer \(originSigner) not authorized.")
+                outcome.ignoredAgentIds.append(agent.agentId)
+                return
+            }
+            try await enforceAuthorityAndApply(
+                agent: agent,
+                desired: desired,
+                authority: originAuthority,
+                originSigner: originSigner,
+                originId: originId,
+                existingState: existingState,
+                localRecord: localRecord,
+                epoch: epoch,
+                key: key,
+                reportedNeedsRepublish: reportedNeedsRepublish,
+                outcome: &outcome
+            )
+            return
+
+        case .approve(let proposalId):
+            // Explicit owner approval of a pending proposal.
+            guard agent.state == .active else {
+                outcome.ignoredAgentIds.append(agent.agentId)
+                return
+            }
+            do {
+                _ = try AgentControlCrypto.verifySlotProof(
+                    agent.desiredSig,
+                    envelope: agent.desiredEnc,
+                    ownerNpub: ownerNpub,
+                    slot: .desired,
+                    subjectId: agent.agentId,
+                    epoch: epoch,
+                    rev: agent.desiredRev,
+                    deviceNpub: deviceNpub,
+                    desiredMode: proofMode,
+                    expectedSignerNpub: ownerNpub
+                )
+            } catch {
+                outcome.ignoredAgentIds.append(agent.agentId)
+                return
+            }
+            let desired = try openAndValidateDesired(agent: agent, ownerNpub: ownerNpub, epoch: epoch, key: key)
+
+            // Already applied this exact approval rev? Just republish if stale.
+            if let existingState, !existingState.hasPendingLatch, existingState.appliedDesiredRev == agent.desiredRev, let localRecord {
+                if reportedNeedsRepublish {
+                    let engine = try await registry.engine(id: localRecord.id)
+                    let reported = try await buildReportedPayload(
+                        agentId: agent.agentId,
+                        engine: engine,
+                        appliedDesiredRev: existingState.appliedDesiredRev,
+                        pendingDesiredRev: nil,
+                        pendingReason: nil
+                    )
+                    try await client.publishReported(
+                        agentId: agent.agentId,
+                        expectedReportedRev: agent.reportedRev,
+                        payload: reported,
+                        agentNpub: engine.identity.npub,
+                        state: .active,
+                        epoch: epoch,
+                        key: key
+                    )
+                    outcome.republishedReportedAgentIds.append(agent.agentId)
+                }
+                return
+            }
+
+            // Verify exact pending proposal binding when a pending latch is held locally.
+            // Reject stale or substituted proposal_id!
+            if let existingState, existingState.hasPendingLatch {
+                guard existingState.pendingProposalId == proposalId else {
+                    hostDB.log("warn", category: "control-plane", "Rejected stale or mismatched approve proposal_id \(proposalId) for \(agent.agentId).")
+                    outcome.ignoredAgentIds.append(agent.agentId)
+                    return
+                }
+            }
+
+            // Owner explicitly approved the exact pending proposal: provision or update locally and clear pending latch!
+            try await applyAuthorizedDesired(
+                agent: agent,
+                desired: desired,
+                localRecord: localRecord,
+                epoch: epoch,
+                key: key,
+                outcome: &outcome
+            )
+            return
+
+        case .standard(let tagState):
+            // Validate tag/state agreement (state=removed tag required iff agent.state == .removed).
+            if agent.state == .removed {
+                guard tagState == .removed else {
+                    outcome.ignoredAgentIds.append(agent.agentId)
+                    return
+                }
+            } else if tagState == .removed {
+                outcome.ignoredAgentIds.append(agent.agentId)
+                return
+            }
+            let verifiedSigner: String
+            do {
+                verifiedSigner = try AgentControlCrypto.verifySlotProof(
+                    agent.desiredSig,
+                    envelope: agent.desiredEnc,
+                    ownerNpub: ownerNpub,
+                    slot: .desired,
+                    subjectId: agent.agentId,
+                    epoch: epoch,
+                    rev: agent.desiredRev,
+                    deviceNpub: deviceNpub,
+                    desiredMode: proofMode,
+                    expectedSignerNpub: agent.desiredSignerNpub
+                )
+            } catch {
+                outcome.ignoredAgentIds.append(agent.agentId)
+                return
+            }
+
+            guard let authority = resolveAuthority(
+                signerNpub: verifiedSigner,
+                ownerNpub: ownerNpub,
+                deviceNpub: deviceNpub,
+                policy: policy,
+                now: now
+            ) else {
+                hostDB.log("warn", category: "control-plane", "Ignored desired update for \(agent.agentId) from unauthorized or expired signer \(verifiedSigner).")
+                outcome.ignoredAgentIds.append(agent.agentId)
+                return
+            }
+
+            let desired = try openAndValidateDesired(agent: agent, ownerNpub: ownerNpub, epoch: epoch, key: key)
+
+            // Explicit owner removal always permitted (delegates cannot remove).
+            if agent.state == .removed {
+                guard case .owner = authority else {
+                    hostDB.log("warn", category: "control-plane", "Rejected delegate removal attempt for \(agent.agentId).")
+                    outcome.ignoredAgentIds.append(agent.agentId)
+                    return
+                }
+                if let localRecord {
+                    if localRecord.id == "primary" {
+                        let engine = try await registry.engine(id: "primary")
+                        try await engine.stop()
+                    } else {
+                        try await registry.remove(id: localRecord.id)
+                    }
+                }
+                let reported = AgentControlReportedPayload(
+                    agentId: agent.agentId,
+                    agentNpub: agent.agentNpub,
+                    appliedDesiredRev: agent.desiredRev,
+                    pendingDesiredRev: nil,
+                    pendingReason: nil,
+                    connectionState: "stopped",
+                    activeProviderMode: nil,
+                    activeModelId: nil,
+                    enrolledWorkspaces: [],
+                    lastError: nil
+                )
+                if existingState?.appliedDesiredRev != agent.desiredRev || reportedNeedsRepublish {
+                    try await client.publishReported(
+                        agentId: agent.agentId,
+                        expectedReportedRev: agent.reportedRev,
+                        payload: reported,
+                        agentNpub: agent.agentNpub,
+                        state: .removed,
+                        epoch: epoch,
+                        key: key
+                    )
+                }
+                try clearAppliedState(agentId: agent.agentId)
+                outcome.removedAgentIds.append(agent.agentId)
+                return
+            }
+
+            // Ordinary writes CANNOT clear an active pending latch (only purpose=approve + exact proposal_id can!).
+            if let existingState, existingState.hasPendingLatch {
+                if existingState.pendingDesiredRev == agent.desiredRev && existingState.pendingProposalId == agent.desiredSig.id {
+                    // Same pending proposal still waiting for owner approval.
+                    if reportedNeedsRepublish || agent.state != .pendingOwnerApproval {
+                        let reason = existingState.pendingReason ?? "owner_approval_required"
+                        let reported = try await buildPendingReportedPayload(
+                            agentId: agent.agentId,
+                            localRecord: localRecord,
+                            appliedDesiredRev: existingState.appliedDesiredRev,
+                            pendingDesiredRev: agent.desiredRev,
+                            pendingReason: reason
+                        )
+                        try await client.publishReported(
+                            agentId: agent.agentId,
+                            expectedReportedRev: agent.reportedRev,
+                            payload: reported,
+                            agentNpub: reported.agentNpub,
+                            state: .pendingOwnerApproval,
+                            epoch: epoch,
+                            key: key
+                        )
+                    }
+                    outcome.pendingApprovalAgentIds.append(agent.agentId)
+                    return
+                }
+                hostDB.log("warn", category: "control-plane", "Refused ordinary desired write while pending approval latch is active for \(agent.agentId).")
+                outcome.ignoredAgentIds.append(agent.agentId)
+                return
+            }
+
+            // Already applied at this exact rev with no pending latch?
+            if let existingState, existingState.appliedDesiredRev == agent.desiredRev, let localRecord {
+                if reportedNeedsRepublish {
+                    let engine = try await registry.engine(id: localRecord.id)
+                    let reported = try await buildReportedPayload(
+                        agentId: agent.agentId,
+                        engine: engine,
+                        appliedDesiredRev: existingState.appliedDesiredRev,
+                        pendingDesiredRev: nil,
+                        pendingReason: nil
+                    )
+                    try await client.publishReported(
+                        agentId: agent.agentId,
+                        expectedReportedRev: agent.reportedRev,
+                        payload: reported,
+                        agentNpub: engine.identity.npub,
+                        state: .active,
+                        epoch: epoch,
+                        key: key
+                    )
+                    outcome.republishedReportedAgentIds.append(agent.agentId)
+                }
+                return
+            }
+
+            try await enforceAuthorityAndApply(
+                agent: agent,
+                desired: desired,
+                authority: authority,
+                originSigner: verifiedSigner,
+                originId: agent.desiredSig.id,
+                existingState: existingState,
+                localRecord: localRecord,
+                epoch: epoch,
+                key: key,
+                reportedNeedsRepublish: reportedNeedsRepublish,
+                outcome: &outcome
+            )
+        }
+    }
+
+    private func openAndValidateDesired(
+        agent: AgentControlAgentRecord,
+        ownerNpub: String,
+        epoch: Int,
+        key: Data
+    ) throws -> AgentControlDesiredPayload {
+        let aad = try AgentControlAAD(
+            ownerNpub: ownerNpub,
+            epoch: epoch,
+            slot: .desired,
+            subjectId: agent.agentId,
+            rev: agent.desiredRev
+        )
+        let plain = try AgentControlCrypto.open(agent.desiredEnc, key: key, aad: aad)
+        let desired = try JSONDecoder().decode(AgentControlDesiredPayload.self, from: plain)
+        try AgentControlValidation.validateDesired(desired, expectedAgentId: agent.agentId)
+        return desired
+    }
+
+    private func enforceAuthorityAndApply(
+        agent: AgentControlAgentRecord,
+        desired: AgentControlDesiredPayload,
+        authority: SignerAuthority,
+        originSigner: String,
+        originId: String,
+        existingState: AgentControlAppliedState?,
+        localRecord: LocalAgentRecord?,
+        epoch: Int,
+        key: Data,
+        reportedNeedsRepublish: Bool,
+        outcome: inout AgentControlReconcileOutcome
+    ) async throws {
+        // New agent (not provisioned locally yet).
+        if localRecord == nil {
+            switch authority {
+            case .owner:
+                if agent.state == .pendingOwnerApproval {
+                    try await latchPending(
+                        agent: agent,
+                        desired: desired,
+                        originSigner: originSigner,
+                        originId: originId,
+                        localRecord: nil,
+                        existingState: existingState,
+                        reason: "owner_approval_required_create",
+                        epoch: epoch,
+                        key: key,
+                        reportedNeedsRepublish: reportedNeedsRepublish,
+                        outcome: &outcome
+                    )
+                    return
+                }
+                try await applyAuthorizedDesired(agent: agent, desired: desired, localRecord: nil, epoch: epoch, key: key, outcome: &outcome)
+
+            case .delegate(let rule):
+                guard rule.hasScope(.createAgent) else {
+                    hostDB.log("warn", category: "control-plane", "Delegate \(rule.npub) lacks create_agent scope for \(agent.agentId).")
+                    outcome.ignoredAgentIds.append(agent.agentId)
+                    return
+                }
+                if !rule.allowHostEscalation || agent.state == .pendingOwnerApproval {
+                    try await latchPending(
+                        agent: agent,
+                        desired: desired,
+                        originSigner: originSigner,
+                        originId: originId,
+                        localRecord: nil,
+                        existingState: existingState,
+                        reason: "owner_approval_required_create",
+                        epoch: epoch,
+                        key: key,
+                        reportedNeedsRepublish: reportedNeedsRepublish,
+                        outcome: &outcome
+                    )
+                } else {
+                    try await applyAuthorizedDesired(agent: agent, desired: desired, localRecord: nil, epoch: epoch, key: key, outcome: &outcome)
+                }
+            }
+            return
+        }
+
+        // Existing local agent.
+        let record = localRecord!
+        let engine = try await registry.engine(id: record.id)
+        switch authority {
+        case .owner:
+            if agent.state == .pendingOwnerApproval {
+                try await latchPending(
+                    agent: agent,
+                    desired: desired,
+                    originSigner: originSigner,
+                    originId: originId,
+                    localRecord: record,
+                    existingState: existingState,
+                    reason: "owner_approval_required_escalation",
+                    epoch: epoch,
+                    key: key,
+                    reportedNeedsRepublish: reportedNeedsRepublish,
+                    outcome: &outcome
+                )
+                return
+            }
+            try await applyAuthorizedDesired(agent: agent, desired: desired, localRecord: record, epoch: epoch, key: key, outcome: &outcome)
+
+        case .delegate(let rule):
+            guard rule.hasScope(.configure) else {
+                hostDB.log("warn", category: "control-plane", "Delegate \(rule.npub) lacks configure scope for \(agent.agentId).")
+                outcome.ignoredAgentIds.append(agent.agentId)
+                return
+            }
+            let baseline = try await resolveBaseline(
+                agentId: agent.agentId,
+                existingState: existingState,
+                record: record,
+                engine: engine
+            )
+            let escalates = AgentControlValidation.expandsAccess(applied: baseline, next: desired)
+            if (escalates && !rule.allowHostEscalation) || agent.state == .pendingOwnerApproval {
+                try await latchPending(
+                    agent: agent,
+                    desired: desired,
+                    originSigner: originSigner,
+                    originId: originId,
+                    localRecord: record,
+                    existingState: existingState,
+                    reason: "owner_approval_required_escalation",
+                    epoch: epoch,
+                    key: key,
+                    reportedNeedsRepublish: reportedNeedsRepublish,
+                    outcome: &outcome
+                )
+            } else {
+                try await applyAuthorizedDesired(agent: agent, desired: desired, localRecord: record, epoch: epoch, key: key, outcome: &outcome)
+            }
+        }
+    }
+
+    private func latchPending(
+        agent: AgentControlAgentRecord,
+        desired: AgentControlDesiredPayload,
+        originSigner: String,
+        originId: String,
+        localRecord: LocalAgentRecord?,
+        existingState: AgentControlAppliedState?,
+        reason: String,
+        epoch: Int,
+        key: Data,
+        reportedNeedsRepublish: Bool,
+        outcome: inout AgentControlReconcileOutcome
+    ) async throws {
+        let alreadyReported = agent.state == .pendingOwnerApproval
+            && !reportedNeedsRepublish
+            && existingState?.pendingProposalId == agent.desiredSig.id
+            && existingState?.pendingDesiredRev == agent.desiredRev
+        if !alreadyReported {
+            let appliedRev = existingState?.appliedDesiredRev ?? 0
+            let reported = try await buildPendingReportedPayload(
+                agentId: agent.agentId,
+                localRecord: localRecord,
+                appliedDesiredRev: appliedRev,
+                pendingDesiredRev: agent.desiredRev,
+                pendingReason: reason
+            )
+            try await client.publishReported(
+                agentId: agent.agentId,
+                expectedReportedRev: agent.reportedRev,
+                payload: reported,
+                agentNpub: reported.agentNpub,
+                state: .pendingOwnerApproval,
+                epoch: epoch,
+                key: key
+            )
+        }
+        let pendingState = AgentControlAppliedState(
+            agentId: agent.agentId,
+            localRecordId: existingState?.localRecordId ?? localRecord?.id ?? "",
+            appliedDesiredRev: existingState?.appliedDesiredRev ?? 0,
+            appliedDesired: existingState?.appliedDesired,
+            pendingProposalId: agent.desiredSig.id,
+            pendingOriginId: originId,
+            pendingOriginSigner: originSigner,
+            pendingDesiredRev: agent.desiredRev,
+            pendingReason: reason,
+            pendingDesired: desired
+        )
+        try saveAppliedState(pendingState)
+        outcome.pendingApprovalAgentIds.append(agent.agentId)
+    }
+
+    private func applyAuthorizedDesired(
+        agent: AgentControlAgentRecord,
+        desired: AgentControlDesiredPayload,
+        localRecord: LocalAgentRecord?,
+        epoch: Int,
+        key: Data,
+        outcome: inout AgentControlReconcileOutcome
+    ) async throws {
+        let targetId: String
+        let baseFolder: String?
+        if let localRecord {
+            targetId = localRecord.id
+            baseFolder = localRecord.baseFolder
+        } else {
+            let summary = try await registry.create(
+                id: agent.agentId,
+                name: desired.name,
+                baseFolder: desired.workingFolder,
+                remote: nil
+            )
+            targetId = summary.id
+            baseFolder = summary.baseFolder
+        }
+        let engine = try await registry.engine(id: targetId)
+        try await applyDesired(desired, to: engine, baseFolder: baseFolder)
+        let nextApplied = AgentControlAppliedState(
+            agentId: agent.agentId,
+            localRecordId: targetId,
+            appliedDesiredRev: agent.desiredRev,
+            appliedDesired: desired
+        )
+        try saveAppliedState(nextApplied)
+        let reported = try await buildReportedPayload(
+            agentId: agent.agentId,
+            engine: engine,
+            appliedDesiredRev: agent.desiredRev,
+            pendingDesiredRev: nil,
+            pendingReason: nil
+        )
+        try await client.publishReported(
+            agentId: agent.agentId,
+            expectedReportedRev: agent.reportedRev,
+            payload: reported,
+            agentNpub: engine.identity.npub,
+            state: .active,
+            epoch: epoch,
+            key: key
+        )
+        outcome.appliedAgentIds.append(agent.agentId)
+    }
+
+    // MARK: - Applying Desired Config to LocalAgentHostEngine
+
+    private func applyDesired(
+        _ desired: AgentControlDesiredPayload,
+        to engine: LocalAgentHostEngine,
+        baseFolder: String?
+    ) async throws {
+        try engine.db.setSetting("control_plane_name", value: desired.name)
+        try engine.db.setSetting("control_plane_display_name", value: desired.displayName ?? desired.name)
+        try engine.db.setSetting("control_plane_about", value: desired.about ?? "")
+        try engine.db.setSetting("control_plane_avatar_url", value: desired.avatarURL ?? "")
+        try engine.db.setSetting("control_plane_instructions", value: desired.instructions)
+
+        var provider = try engine.db.providerConfig()
+        if let mode = ProviderMode(rawValue: desired.providerMode), provider.mode != mode {
+            provider = provider.switching(to: mode)
+        }
+        if let cliRaw = desired.cliKind, !cliRaw.isEmpty, let mapped = Self.mapCLIKind(cliRaw) {
+            provider.cliKind = mapped
+        }
+        if let modelId = desired.modelId, !modelId.isEmpty {
+            provider.modelId = modelId
+        }
+        try await engine.setProviderConfig(provider)
+
+        let existingGrants = try engine.db.folderGrants()
+        let existingByCanonical = Dictionary(existingGrants.map { ($0.canonicalPath, $0) }, uniquingKeysWith: { a, _ in a })
+        var nextGrants: [FolderGrant] = []
+        var seenCanonical = Set<String>()
+        for spec in desired.hostFolders {
+            guard let canonical = AgentControlValidation.canonicalFolderPath(spec.path),
+                  let mode = FolderAccessMode(rawValue: spec.mode) else { continue }
+            let resolvedCanonical = canonicalFilesystemPath(canonical)
+            if let prior = existingByCanonical[resolvedCanonical], prior.mode == mode {
+                nextGrants.append(prior)
+            } else {
+                nextGrants.append(FolderGrant(path: canonical, mode: mode))
+            }
+            seenCanonical.insert(resolvedCanonical)
+        }
+        if let baseFolder {
+            let baseCanonical = canonicalFilesystemPath(baseFolder)
+            if !seenCanonical.contains(baseCanonical), let prior = existingByCanonical[baseCanonical] {
+                nextGrants.insert(prior, at: 0)
+            }
+        }
+        try await engine.setFolderGrants(nextGrants)
+
+        let mappedInternet: InternetPermissionMode? = desired.internetMode == "on"
+            ? .always : InternetPermissionMode(rawValue: desired.internetMode)
+        if let mode = mappedInternet {
+            let current = try engine.db.internetGrant()
+            let currentEffective: InternetPermissionMode = current.isCurrentlyAllowed() ? current.mode : .off
+            if currentEffective != mode {
+                if mode == .off {
+                    _ = try await engine.revokeInternetPermission()
+                } else {
+                    _ = try await engine.setInternetPermission(mode)
+                }
+            }
+        }
+
+        let currentBindings = try engine.db.listBindings()
+        var currentByKey: [String: WorkspaceEnrollmentBinding] = [:]
+        for binding in currentBindings {
+            let normalized = AgentControlValidation.normalizedOrigin(binding.origin) ?? binding.origin
+            currentByKey["\(normalized)|\(binding.workspaceId)"] = binding
+        }
+        var desiredKeys = Set<String>()
+        for ws in desired.workspaces {
+            guard let normalized = AgentControlValidation.normalizedOrigin(ws.origin) else { continue }
+            let key = "\(normalized)|\(ws.workspaceId)"
+            desiredKeys.insert(key)
+            if var existing = currentByKey[key] {
+                existing.trustedAuthors = ws.trustedAuthors
+                existing.allowedApps = ws.allowedApps
+                existing.enabled = true
+                try engine.db.saveBinding(existing)
+            } else {
+                let newBinding = WorkspaceEnrollmentBinding(
+                    origin: normalized,
+                    workspaceId: ws.workspaceId,
+                    appNpub: "",
+                    agentNpub: engine.identity.npub,
+                    trustedAuthors: ws.trustedAuthors,
+                    allowedApps: ws.allowedApps,
+                    enabled: true
+                )
+                _ = try await enrollWorkspace(engine, newBinding)
+            }
+        }
+        for (key, existing) in currentByKey where !desiredKeys.contains(key) {
+            try await engine.revokeWorkspaceEnrollment(bindingId: existing.id)
+        }
+
+        let currentDesired = try engine.db.desiredState()
+        let wantsStopped = desired.desiredState == "stopped" || desired.desiredState == "disabled"
+        if wantsStopped && currentDesired != .stopped {
+            try await engine.stop()
+        } else if desired.desiredState == "enabled" && currentDesired != .enabled {
+            try await engine.start()
+        }
+    }
+
+    private func resolveBaseline(
+        agentId: String,
+        existingState: AgentControlAppliedState?,
+        record: LocalAgentRecord,
+        engine: LocalAgentHostEngine
+    ) async throws -> AgentControlDesiredPayload {
+        if let existingState, let applied = existingState.appliedDesired, existingState.appliedDesiredRev > 0 {
+            return applied
+        }
+        let provider = try engine.db.providerConfig()
+        let grants = try engine.db.folderGrants()
+        let internet = try engine.db.internetGrant()
+        let bindings = try engine.db.listBindings().filter(\.enabled)
+        let effectiveInternet: String = internet.isCurrentlyAllowed() ? internet.mode.rawValue : "off"
+        return AgentControlDesiredPayload(
+            agentId: agentId,
+            name: record.name,
+            displayName: try engine.db.getSetting("control_plane_display_name") ?? record.name,
+            about: try engine.db.getSetting("control_plane_about"),
+            avatarURL: try engine.db.getSetting("control_plane_avatar_url"),
+            instructions: try engine.db.getSetting("control_plane_instructions") ?? "",
+            desiredState: (try engine.db.desiredState()).rawValue,
+            providerMode: provider.mode.rawValue,
+            cliKind: provider.cliKind?.rawValue,
+            modelId: provider.modelId,
+            workingFolder: record.baseFolder,
+            hostFolders: grants.map { AgentControlFolderSpec(path: $0.path, mode: $0.mode.rawValue) },
+            internetMode: effectiveInternet,
+            workspaces: bindings.map {
+                AgentControlWorkspaceSpec(
+                    origin: $0.origin,
+                    workspaceId: $0.workspaceId,
+                    trustedAuthors: $0.trustedAuthors,
+                    allowUnmentionedDM: true,
+                    allowedApps: $0.allowedApps
+                )
+            }
+        )
+    }
+
+    private func buildPendingReportedPayload(
+        agentId: String,
+        localRecord: LocalAgentRecord?,
+        appliedDesiredRev: Int64,
+        pendingDesiredRev: Int64,
+        pendingReason: String
+    ) async throws -> AgentControlReportedPayload {
+        if let localRecord {
+            let engine = try await registry.engine(id: localRecord.id)
+            return try await buildReportedPayload(
+                agentId: agentId,
+                engine: engine,
+                appliedDesiredRev: appliedDesiredRev,
+                pendingDesiredRev: pendingDesiredRev,
+                pendingReason: pendingReason
+            )
+        }
+        return AgentControlReportedPayload(
+            agentId: agentId,
+            agentNpub: nil,
+            appliedDesiredRev: appliedDesiredRev,
+            pendingDesiredRev: pendingDesiredRev,
+            pendingReason: pendingReason,
+            connectionState: "stopped",
+            activeProviderMode: nil,
+            activeModelId: nil,
+            enrolledWorkspaces: [],
+            lastError: nil
+        )
+    }
+
+    private func buildReportedPayload(
+        agentId: String,
+        engine: LocalAgentHostEngine,
+        appliedDesiredRev: Int64,
+        pendingDesiredRev: Int64?,
+        pendingReason: String?
+    ) async throws -> AgentControlReportedPayload {
+        let health = try await engine.healthSnapshot()
+        let workspaces = try engine.db.listBindings().filter(\.enabled).map(\.workspaceId)
+        return AgentControlReportedPayload(
+            agentId: agentId,
+            agentNpub: engine.identity.npub,
+            appliedDesiredRev: appliedDesiredRev,
+            pendingDesiredRev: pendingDesiredRev,
+            pendingReason: pendingReason,
+            connectionState: health.connectionState.rawValue,
+            activeProviderMode: health.providerMode.rawValue,
+            activeModelId: health.modelId,
+            enrolledWorkspaces: workspaces,
+            lastError: health.lastError
+        )
+    }
+
+    private func buildDeviceMetadata() async -> AgentControlDeviceMetadata {
+        let device = await registry.deviceIdentity()
+        let installedCLIs = BYOCLIKind.allCases.filter { CLISDKAdapter.discoverExecutable(for: $0, overridePath: nil) != nil }.map(\.rawValue)
+        return AgentControlDeviceMetadata(
+            name: device.name,
+            platform: "macos",
+            hostVersion: LocalAgentHostEngine.hostVersion,
+            capabilities: .init(
+                clis: installedCLIs,
+                providers: ProviderMode.allCases.map(\.rawValue),
+                models: []
+            ),
+            online: true
+        )
+    }
+
+    private static func mapCLIKind(_ raw: String) -> BYOCLIKind? {
+        if let exact = BYOCLIKind(rawValue: raw) { return exact }
+        switch raw.lowercased() {
+        case "claude": return .claudeCode
+        case "agy": return .antigravity
+        default: return nil
+        }
+    }
+
+    // MARK: - Durable Applied State in Host SQLite
+
+    private func appliedStateKey(_ agentId: String) -> String {
+        "control_plane_applied:\(agentId)"
+    }
+
+    public func loadAppliedState(agentId: String) throws -> AgentControlAppliedState? {
+        guard let raw = try hostDB.getSetting(appliedStateKey(agentId)), !raw.isEmpty else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(AgentControlAppliedState.self, from: Data(raw.utf8))
+    }
+
+    private func saveAppliedState(_ state: AgentControlAppliedState) throws {
+        try hostDB.saveJSON(state, key: appliedStateKey(state.agentId))
+    }
+
+    private func clearAppliedState(agentId: String) throws {
+        try hostDB.setSetting(appliedStateKey(agentId), value: "")
+    }
+}
+
+private extension ProviderMode {
+    static var allCases: [ProviderMode] {
+        [.byoCLISDK, .byoOpenRouter, .byoNumes, .managedTinfoil]
+    }
+}

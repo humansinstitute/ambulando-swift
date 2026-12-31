@@ -149,10 +149,12 @@ public enum SecretRedactor {
 public struct AgentSigningPolicy: Sendable {
     public var allowedNStackOrigins: Set<String>
     public var allowedWorkspaces: Set<String>
-    static func jobBridge(origin: String, workspace: String, repairOnly: Bool = false) -> Self {
+    static func jobBridge(origin: String, workspace: String, allowedApps: [String] = ["*"], repairOnly: Bool = false) -> Self {
         var policy = Self(allowedNStackOrigins: [origin], allowedWorkspaces: [workspace])
         policy.allowsCLIReadRoutes = !repairOnly
         policy.allowsCLIRecordSync = !repairOnly
+        policy.allowsV5WorkspaceRoutes = !repairOnly
+        policy.allowedV5Apps = repairOnly ? [] : allowedApps
         policy.routineRepairOnly = repairOnly
         return policy
     }
@@ -163,6 +165,10 @@ public struct AgentSigningPolicy: Sendable {
     /// Read-only navigation routes used by the standalone CLI through the host bridge.
     /// Off for the helper's own requests.
     public var allowsCLIReadRoutes = false
+    /// Multi-app App Data v5 routes under `/api/v5/workspaces/{bound_workspace_id}/...` permitted for
+    /// bridge sessions according to `allowedV5Apps` (`["*"]` or explicit app npubs). Off by default.
+    public var allowsV5WorkspaceRoutes = false
+    public var allowedV5Apps: [String] = []
     // Only set on a request-local copy after an authenticated message read.
     var documentRequest: DocumentUpdate?
     var verifiedAttachment: VerifiedAttachment?
@@ -229,6 +235,35 @@ public struct AgentSigningPolicy: Sendable {
         if allowsCLIReadRoutes, method == "GET", payloadHash == nil,
            let attachment = verifiedAttachment, allowedWorkspaces == [attachment.workspace],
            url.absoluteString == attachment.contentURL { return }
+        let v5Prefix = "/api/v5/workspaces/"
+        if allowsV5WorkspaceRoutes, path.hasPrefix(v5Prefix) {
+            let rest = String(path.dropFirst(v5Prefix.count))
+            guard let slash = rest.firstIndex(of: "/") else {
+                throw LocalAgentError.message("Agent signer denied bare v5 workspace route.")
+            }
+            let workspaceId = String(rest[..<slash])
+            guard isLowercaseUUID(workspaceId), allowedWorkspaces.contains(workspaceId) else {
+                throw LocalAgentError.message("Agent signer denied unapproved workspace: \(workspaceId)")
+            }
+            let sub = String(rest[slash...])
+            if method == "GET", sub == "/installations" || sub == "/capabilities" { return }
+            if sub.hasPrefix("/apps/") {
+                let afterApps = String(sub.dropFirst("/apps/".count))
+                guard let appSlash = afterApps.firstIndex(of: "/") else {
+                    throw LocalAgentError.message("Agent signer denied bare v5 app route.")
+                }
+                let appNpub = String(afterApps[..<appSlash])
+                let appSub = String(afterApps[appSlash...])
+                guard NostrKeys.isValidNpub(appNpub), appNpub == appNpub.lowercased(), appSub.count > 1 else {
+                    throw LocalAgentError.message("Agent signer denied invalid v5 app path.")
+                }
+                guard allowedV5Apps.contains("*") || allowedV5Apps.contains(appNpub) else {
+                    throw LocalAgentError.message("Agent signer denied v5 app outside allowed_apps: \(appNpub)")
+                }
+                return
+            }
+            throw LocalAgentError.message("Agent signer denied unapproved v5 workspace subpath: \(sub)")
+        }
         let prefix = "/api/v4/flightdeck-pg/workspaces/"
         guard path.hasPrefix(prefix) else {
             throw LocalAgentError.message("Agent signer denied non-workspace NStack route: \(path)")
@@ -489,6 +524,98 @@ public final class LocalAgentIdentity: Sendable {
         return try withSecretScalar { scalar in
             try NostrSerialization.sign(template: NostrEventTemplate(kind: 33358, tags: tags, content: body, createdAt: createdAt),
                                         secretScalar: scalar)
+        }
+    }
+
+    public static let devicePrimaryAccount = "device-primary"
+
+    /// Loads or creates the hosting device's persistent Nostr secp256k1 identity (`device-primary`).
+    /// Never shares or touches the human owner's vault; fails closed if a pinned `existingNpub` key is missing.
+    public static func loadOrCreateDeviceIdentity(
+        existingNpub: String? = nil,
+        secretStore: LocalAgentSecretStore = KeychainLocalAgentSecretStore()
+    ) throws -> LocalAgentIdentity {
+        try loadOrCreate(
+            existingNpub: existingNpub,
+            secretStore: secretStore,
+            service: KeychainLocalAgentSecretStore.identityService,
+            account: devicePrimaryAccount
+        )
+    }
+
+    /// Strict direct NIP-98 authorization for `/api/v5/agent-control` (used by `device_npub`).
+    public func controlPlaneAuthorization(
+        url: URL,
+        method: String,
+        body: Data?,
+        allowedOrigins: Set<String>
+    ) throws -> String {
+        let origin = try AgentSigningPolicy.normalizedOrigin(url)
+        guard allowedOrigins.contains(origin) else {
+            throw LocalAgentError.message("Control plane signer denied unapproved origin: \(origin)")
+        }
+        let path = url.path
+        guard !path.contains(".."), !path.contains("//"),
+              path == "/api/v5/agent-control" || path.hasPrefix("/api/v5/agent-control/") else {
+            throw LocalAgentError.message("Control plane signer denied non-control-plane path: \(path)")
+        }
+        let upper = method.uppercased()
+        var tags: [[String]] = [
+            ["u", url.absoluteString],
+            ["method", upper],
+            ["nonce", try Self.randomNonceHex()],
+        ]
+        if let body {
+            tags.append(["payload", SHA256Hex.of(body)])
+        } else if ["POST", "PUT", "PATCH"].contains(upper) {
+            tags.append(["payload", SHA256Hex.of(Data())])
+        }
+        let event = try withSecretScalar { scalar in
+            try NostrSerialization.sign(template: NostrEventTemplate(kind: 27235, tags: tags, content: ""), secretScalar: scalar)
+        }
+        let encoded = try JSONEncoder().encode(event)
+        return "Nostr " + encoded.base64EncodedString()
+    }
+
+    /// Unwraps `K(epoch)` for `nstack-agent-cp-v1` using the device's own secret key (zeroed immediately after).
+    public func unwrapControlPlaneKey(
+        _ wrapped: String,
+        ownerNpub: String,
+        epoch: Int,
+        wrapperNpub: String
+    ) throws -> Data {
+        try withSecretScalar { scalar in
+            try AgentControlCrypto.unwrapKey(
+                wrapped,
+                ownerNpub: ownerNpub,
+                epoch: epoch,
+                wrapperNpub: wrapperNpub,
+                recipientSecret: scalar
+            )
+        }
+    }
+
+    /// Signs a kind `33362` proof event over an encrypted control-plane slot envelope.
+    public func signControlPlaneSlotProof(
+        envelope: AgentControlEnvelope,
+        ownerNpub: String,
+        slot: AgentControlSlot,
+        subjectId: String,
+        rev: Int64,
+        deviceNpub: String? = nil,
+        desiredMode: AgentControlDesiredProofMode? = nil
+    ) throws -> AgentControlProofEvent {
+        try withSecretScalar { scalar in
+            try AgentControlCrypto.signSlotProof(
+                envelope: envelope,
+                ownerNpub: ownerNpub,
+                slot: slot,
+                subjectId: subjectId,
+                rev: rev,
+                deviceNpub: deviceNpub,
+                desiredMode: desiredMode,
+                secretScalar: scalar
+            )
         }
     }
 

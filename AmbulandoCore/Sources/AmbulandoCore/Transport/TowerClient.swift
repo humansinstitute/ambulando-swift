@@ -137,9 +137,27 @@ public struct TowerOrigin: Sendable, Hashable, Codable, CustomStringConvertible 
         return result
     }
 
+    /// Exact NStack Encrypted Agent Control Plane v1 routes (`/api/v5/agent-control`).
+    static func agentControlPath(_ path: String) -> Bool {
+        let p = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard p.count >= 4, p[0].isEmpty, p[1] == "api", p[2] == "v5", p[3] == "agent-control" else { return false }
+        let rest = Array(p[4...])
+        if rest.isEmpty { return true }
+        if rest.count == 1 {
+            return ["init", "stream", "policy", "rotate", "agents"].contains(rest[0])
+        }
+        if rest.count == 2 && rest[0] == "devices" {
+            return AgentControlBech32.isValidLowercaseNpub(rest[1])
+        }
+        if rest.count == 3 && rest[0] == "agents" {
+            return AgentControlCrypto.isLowercaseUUID(rest[1]) && ["desired", "reported"].contains(rest[2])
+        }
+        return false
+    }
+
     /// Absolute URL for an exact API path plus optional query items.
     public func url(path: String, query: [URLQueryItem] = []) throws -> URL {
-        guard path.hasPrefix("/api/v4/") || Self.appDataPath(path) || path == "/.well-known/nstack.json" || Self.autopilotAdministrationPaths.contains(path) || Self.autopilotSetupReadPath(path) || Self.autopilotConsumerPath(path) || Self.autopilotPipelineRunPath(path), !path.contains(".."), !path.contains("?"), !path.contains("#") else {
+        guard path.hasPrefix("/api/v4/") || Self.appDataPath(path) || Self.agentControlPath(path) || path == "/.well-known/nstack.json" || Self.autopilotAdministrationPaths.contains(path) || Self.autopilotSetupReadPath(path) || Self.autopilotConsumerPath(path) || Self.autopilotPipelineRunPath(path), !path.contains(".."), !path.contains("?"), !path.contains("#") else {
             throw TowerError.unsafePath
         }
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!

@@ -1,3 +1,4 @@
+import AmbulandoSyncCrypto
 import Foundation
 
 /// Why a `window.nostr` request was not answered. `message` is what the page's promise is rejected with.
@@ -269,7 +270,8 @@ public final class NIP07Broker {
 
     private func sign(_ template: NostrEventTemplate, requested: String?, context: NIP07Context,
                       isCurrent: @escaping @MainActor () -> Bool) async -> Result<NIP07Reply, NIP07Error> {
-        guard template.kind != SignedAgentProfile.kind else { return .failure(.denied) }
+        guard template.kind != SignedAgentProfile.kind,
+              template.kind != AgentControlCrypto.proofKind else { return .failure(.denied) }
         if sites[context.origin] == .denied { return .failure(.denied) }
         let epoch = authorizationEpoch
         let originEpoch = originEpochs[context.origin, default: 0]

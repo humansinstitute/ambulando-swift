@@ -1,0 +1,771 @@
+import AmbulandoSyncCrypto
+import Darwin
+import Foundation
+import P256K
+import SQLite3
+import Testing
+@testable import AmbulandoLocalAgent
+
+/// Comprehensive regression suite for Phase 2 headless host:
+/// - Cryptographic `device-primary` identity & fail-closed persistence
+/// - Multi-app SQLite `bindings` migration & `(origin, workspace_id, agent_npub)` uniqueness
+/// - Multi-app `HostLaunchBridge` `/api/v5/workspaces/{ws}/...` allowlisting & isolation
+/// - Headless `AgentControlPlaneClient` + `AgentControlPlaneReconciler` Strengthened A approval gates,
+///   repeated rotation, server state stripping, tag tampering, stale approval, legitimate approval,
+///   active continuity, rollback protection, and IPC pairing.
+@Suite(.serialized)
+struct AgentControlHostTests {
+    static let origin = "https://nstack.example.test"
+    static let workspaceA = "2e5caefd-dd65-45d2-b747-ee874e8e5fc9"
+    static let workspaceB = "11111111-2222-4333-8444-555555555555"
+    static let appAmbulando = NostrKeys.npub(publicKeyHex: String(repeating: "aa", count: 32))!
+    static let appAlexandria = NostrKeys.npub(publicKeyHex: String(repeating: "bb", count: 32))!
+    static let appOther = NostrKeys.npub(publicKeyHex: String(repeating: "cc", count: 32))!
+
+    private static func makeTempDir(_ prefix: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private static func keyPair(_ fill: UInt8) throws -> (secret: Data, npub: String) {
+        let secret = Data(repeating: fill, count: 32)
+        let priv = try P256K.Schnorr.PrivateKey(dataRepresentation: secret)
+        let pub = Data(priv.xonly.bytes).hexString
+        return (secret, try #require(AgentControlBech32.npub(publicKeyHex: pub)))
+    }
+
+    // MARK: - 1. Cryptographic Device Identity (`device-primary`)
+
+    @Test func deviceIdentityPersistsAndFailsClosedWhenKeyMissing() async throws {
+        let root = try Self.makeTempDir("ac-dev")
+        let base = try Self.makeTempDir("ac-base")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: base)
+        }
+        let store = InMemorySecretStore()
+        let reg1 = try LocalAgentRegistry(hostRoot: root, baseParent: base, secretStore: store)
+        let devId1 = try await reg1.ensureDeviceIdentity()
+        let info1 = await reg1.deviceIdentity()
+        #expect(info1.deviceNpub == devId1.npub)
+        #expect(NostrKeys.isValidNpub(devId1.npub))
+
+        // Reloading registry recovers exact same device_npub.
+        let reg2 = try LocalAgentRegistry(hostRoot: root, baseParent: base, secretStore: store)
+        let devId2 = try await reg2.ensureDeviceIdentity()
+        #expect(devId2.npub == devId1.npub)
+
+        // Removing device-primary scalar while device.json pins deviceNpub MUST fail closed (never regenerate).
+        try store.delete(service: KeychainLocalAgentSecretStore.identityService, account: LocalAgentIdentity.devicePrimaryAccount)
+        let reg3 = try LocalAgentRegistry(hostRoot: root, baseParent: base, secretStore: store)
+        await #expect(throws: (any Error).self) {
+            _ = try await reg3.ensureDeviceIdentity()
+        }
+    }
+
+    // MARK: - 2. Multi-App SQLite Bindings Migration & Uniqueness
+
+    @Test func migratesLegacyBindingsToNullableAppNpubAndAllowedApps() throws {
+        let root = try Self.makeTempDir("ac-sql")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dbPath = root.appendingPathComponent("local-agent.sqlite").path
+        let agentNpub = try Self.keyPair(0x66).npub
+
+        // Create a pre-migration legacy `bindings` table (`app_npub TEXT NOT NULL`, no `allowed_apps_json`,
+        // two rows sharing `(origin, workspace_id, agent_npub)` with different `app_npub`s).
+        var rawDB: OpaquePointer?
+        try #require(sqlite3_open_v2(dbPath, &rawDB, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK)
+        let legacySQL = """
+            CREATE TABLE bindings(
+                id TEXT PRIMARY KEY,
+                origin TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                app_npub TEXT NOT NULL,
+                agent_npub TEXT NOT NULL,
+                consumer_id TEXT NOT NULL,
+                subscription_id TEXT NOT NULL DEFAULT '',
+                trusted_authors TEXT NOT NULL DEFAULT '[]',
+                cursor TEXT NOT NULL DEFAULT '',
+                cursor_gap TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            INSERT INTO bindings VALUES('old-row','\(Self.origin)','\(Self.workspaceA)','\(Self.appAmbulando)','\(agentNpub)','c1','s1','[]','10','',1,100,100);
+            INSERT INTO bindings VALUES('new-row','\(Self.origin)','\(Self.workspaceA)','\(Self.appAlexandria)','\(agentNpub)','c2','s2','[]','20','',1,200,200);
+            """
+        try #require(sqlite3_exec(rawDB, legacySQL, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(rawDB)
+
+        // Opening via LocalAgentDatabase migrates schema and deduplicates to the newest enabled row.
+        let db = try LocalAgentDatabase(path: dbPath)
+        let migrated = try db.listBindings()
+        #expect(migrated.count == 1)
+        #expect(migrated[0].id == "new-row")
+        #expect(migrated[0].allowedApps == ["*"])
+        #expect(migrated[0].cursor == "20")
+
+        // Saving a multi-app binding without `appNpub` and explicit `allowedApps` replaces by `(origin, workspace_id, agent_npub)`.
+        let multiApp = WorkspaceEnrollmentBinding(
+            id: "multi-app-row",
+            origin: Self.origin,
+            workspaceId: Self.workspaceA,
+            appNpub: "",
+            agentNpub: agentNpub,
+            allowedApps: [Self.appAmbulando, Self.appAlexandria]
+        )
+        try db.saveBinding(multiApp)
+        let afterSave = try db.listBindings()
+        #expect(afterSave.count == 1)
+        #expect(afterSave[0].id == "multi-app-row")
+        #expect(afterSave[0].appNpub.isEmpty)
+        #expect(afterSave[0].defaultAppNpub == nil)
+        #expect(afterSave[0].allowedApps == [Self.appAmbulando, Self.appAlexandria])
+    }
+
+    // MARK: - 3. Multi-App HostLaunchBridge v5 Rules
+
+    @Test func hostBridgeAllowsScopedV5MultiAppRoutesAndEnforcesAllowlist() throws {
+        let dir = URL(fileURLWithPath: "/private/tmp/hb-v5-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let bridge = HostLaunchBridge()
+        let store = InMemorySecretStore()
+        let identity = try LocalAgentIdentity.loadOrCreate(secretStore: store, account: "agent-v5")
+        try bridge.listen(directory: dir, store: store)
+        defer {
+            bridge.stop()
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        func openLease(allowedApps: [String], jobKind: String = "chat", repairOnly: Bool? = nil) throws -> HostLaunchBridge.Lease {
+            let ctx = HostBridgeContext(
+                origin: Self.origin,
+                workspace_id: Self.workspaceA,
+                app_npub: nil,
+                job_id: UUID().uuidString.lowercased(),
+                job_kind: jobKind,
+                repair_only: repairOnly
+            )
+            let policy = AgentSigningPolicy.jobBridge(
+                origin: Self.origin,
+                workspace: Self.workspaceA,
+                allowedApps: allowedApps,
+                repairOnly: repairOnly == true
+            )
+            let opened = bridge.open(
+                context: ctx,
+                agentId: "a1",
+                agentNpub: identity.npub,
+                sign: .init(identity: identity, policy: policy),
+                authorized: { true }
+            )
+            let lease = try #require(opened)
+            lease.attach(pid: getpid())
+            return lease
+        }
+
+        func sign(_ lease: HostLaunchBridge.Lease, method: String, url: String, body: String? = nil) -> [String: Any] {
+            var req: [String: Any] = [
+                "v": 1,
+                "session": lease.environment["AMBULANDO_HOST_SESSION"]!,
+                "op": "sign_nip98",
+                "method": method,
+                "url": url,
+                "created_at": Int64(Date().timeIntervalSince1970),
+            ]
+            if let body { req["body_sha256"] = SHA256Hex.of(body) }
+            return bridge.respond(to: req, peerUID: geteuid(), peerPID: getpid())
+        }
+
+        // Allowlist: only Alexandria (not appOther).
+        let scoped = try openLease(allowedApps: [Self.appAlexandria])
+        defer { scoped.close() }
+
+        let instRes = sign(scoped, method: "GET", url: "\(Self.origin)/api/v5/workspaces/\(Self.workspaceA)/installations")
+        #expect(instRes["ok"] as? Bool == true)
+        #expect(instRes["app_npub"] == nil)
+
+        let capRes = sign(scoped, method: "GET", url: "\(Self.origin)/api/v5/workspaces/\(Self.workspaceA)/capabilities")
+        #expect(capRes["ok"] as? Bool == true)
+
+        let alexQuery = sign(scoped, method: "POST", url: "\(Self.origin)/api/v5/workspaces/\(Self.workspaceA)/apps/\(Self.appAlexandria)/tables/notes/query", body: "{}")
+        #expect(alexQuery["ok"] as? Bool == true)
+
+        // Non-allowlisted app denied!
+        let otherDenied = sign(scoped, method: "POST", url: "\(Self.origin)/api/v5/workspaces/\(Self.workspaceA)/apps/\(Self.appOther)/tables/notes/query", body: "{}")
+        #expect(otherDenied["ok"] as? Bool == false)
+        #expect(otherDenied["code"] as? String == "operation_denied")
+
+        // Other workspace denied!
+        let otherWs = sign(scoped, method: "GET", url: "\(Self.origin)/api/v5/workspaces/\(Self.workspaceB)/installations")
+        #expect(otherWs["code"] as? String == "workspace_denied")
+
+        // Other origin denied!
+        let otherOrigin = sign(scoped, method: "GET", url: "https://evil.example.test/api/v5/workspaces/\(Self.workspaceA)/installations")
+        #expect(otherOrigin["code"] as? String == "origin_denied")
+
+        // Wildcard ["*"] permits both Ambulando and Alexandria.
+        let wildcard = try openLease(allowedApps: ["*"])
+        defer { wildcard.close() }
+        #expect(sign(wildcard, method: "POST", url: "\(Self.origin)/api/v5/workspaces/\(Self.workspaceA)/apps/\(Self.appAmbulando)/tables/foo/query", body: "{}")["ok"] as? Bool == true)
+        #expect(sign(wildcard, method: "POST", url: "\(Self.origin)/api/v5/workspaces/\(Self.workspaceA)/apps/\(Self.appAlexandria)/tables/notes/query", body: "{}")["ok"] as? Bool == true)
+
+        // repair_only and routine jobs keep v5 direct signing denied!
+        let repairLease = try openLease(allowedApps: ["*"], jobKind: "routine", repairOnly: true)
+        defer { repairLease.close() }
+        #expect(sign(repairLease, method: "GET", url: "\(Self.origin)/api/v5/workspaces/\(Self.workspaceA)/installations")["code"] as? String == "operation_denied")
+
+        let routineLease = try openLease(allowedApps: ["*"], jobKind: "routine", repairOnly: nil)
+        defer { routineLease.close() }
+        #expect(sign(routineLease, method: "POST", url: "\(Self.origin)/api/v5/workspaces/\(Self.workspaceA)/apps/\(Self.appAlexandria)/batch", body: "{}")["code"] as? String == "operation_denied")
+    }
+
+    // MARK: - 4. Headless Reconciler, Strengthened A Provenance & Approval Gates
+
+    private final class MockHostControlTransport: AgentControlHostTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        var currentSnapshot: AgentControlSnapshot?
+        var forcedError: (status: Int, code: String)?
+        var publishedDeviceMetas: [(rev: Int64, epoch: Int, metadata: AgentControlDeviceMetadata)] = []
+        var publishedReports: [(agentId: String, state: AgentControlAgentState?, agentNpub: String?, epoch: Int, rev: Int64, payload: AgentControlReportedPayload)] = []
+        var decryptKey: Data
+        var ownerNpub: String
+        var deviceNpub: String
+
+        init(ownerNpub: String, deviceNpub: String, key: Data) {
+            self.ownerNpub = ownerNpub
+            self.deviceNpub = deviceNpub
+            self.decryptKey = key
+        }
+
+        func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+            let url = try #require(request.url)
+            let method = (request.httpMethod ?? "GET").uppercased()
+            // Verify direct NIP-98 header signed by device_npub.
+            let auth = try #require(request.value(forHTTPHeaderField: "Authorization"))
+            #expect(auth.hasPrefix("Nostr "))
+            let authEvent = try JSONDecoder().decode(NostrEvent.self, from: try #require(Data(base64Encoded: String(auth.dropFirst(6)))))
+            #expect(NostrSerialization.verify(authEvent))
+            #expect(NostrKeys.npub(publicKeyHex: authEvent.pubkey) == deviceNpub)
+
+            return try lock.withLock {
+                if let forcedError {
+                    return (
+                        Data(#"{"code":"\#(forcedError.code)"}"#.utf8),
+                        HTTPURLResponse(url: url, statusCode: forcedError.status, httpVersion: "HTTP/1.1", headerFields: nil)!
+                    )
+                }
+                if method == "GET", url.path == "/api/v5/agent-control" {
+                    let snap = try #require(currentSnapshot)
+                    return (try JSONEncoder().encode(snap), HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
+                }
+                if method == "PUT", url.path.hasPrefix("/api/v5/agent-control/devices/") {
+                    let req = try JSONDecoder().decode(AgentControlUpsertDeviceRequest.self, from: try #require(request.httpBody))
+                    let rev = req.expectedRev + 1
+                    _ = try AgentControlCrypto.verifySlotProof(
+                        req.metaSig, envelope: req.metaEnc, ownerNpub: ownerNpub,
+                        slot: .device, subjectId: deviceNpub, epoch: req.metaEnc.epoch, rev: rev, expectedSignerNpub: deviceNpub
+                    )
+                    let aad = try AgentControlAAD(ownerNpub: ownerNpub, epoch: req.metaEnc.epoch, slot: .device, subjectId: deviceNpub, rev: rev)
+                    let plain = try AgentControlCrypto.open(req.metaEnc, key: decryptKey, aad: aad)
+                    let meta = try JSONDecoder().decode(AgentControlDeviceMetadata.self, from: plain)
+                    publishedDeviceMetas.append((rev, req.metaEnc.epoch, meta))
+                    return (Data(#"{"ok":true}"#.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
+                }
+                if method == "PUT", url.path.hasPrefix("/api/v5/agent-control/agents/"), url.path.hasSuffix("/reported") {
+                    let agentId = String(url.path.dropFirst("/api/v5/agent-control/agents/".count).dropLast("/reported".count))
+                    let req = try JSONDecoder().decode(AgentControlPutReportedRequest.self, from: try #require(request.httpBody))
+                    let rev = req.expectedReportedRev + 1
+                    _ = try AgentControlCrypto.verifySlotProof(
+                        req.reportedSig, envelope: req.reportedEnc, ownerNpub: ownerNpub,
+                        slot: .reported, subjectId: agentId, epoch: req.reportedEnc.epoch, rev: rev,
+                        deviceNpub: deviceNpub, expectedSignerNpub: deviceNpub
+                    )
+                    let aad = try AgentControlAAD(ownerNpub: ownerNpub, epoch: req.reportedEnc.epoch, slot: .reported, subjectId: agentId, rev: rev)
+                    let plain = try AgentControlCrypto.open(req.reportedEnc, key: decryptKey, aad: aad)
+                    let payload = try JSONDecoder().decode(AgentControlReportedPayload.self, from: plain)
+                    publishedReports.append((agentId, req.state, req.agentNpub, req.reportedEnc.epoch, rev, payload))
+                    return (Data(#"{"ok":true}"#.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
+                }
+                return (Data(#"{"code":"not_found"}"#.utf8), HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!)
+            }
+        }
+
+        func stream(_ request: URLRequest) async throws -> (HTTPURLResponse, AsyncThrowingStream<String, Error>) {
+            let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (http, AsyncThrowingStream { $0.finish() })
+        }
+    }
+
+    private static func makeSnapshot(
+        owner: (secret: Data, npub: String),
+        deviceNpub: String,
+        epoch: Int,
+        policyRev: Int64,
+        key: Data,
+        delegates: [AgentControlDelegateRule],
+        deviceStale: Bool = false,
+        agents: [AgentControlAgentRecord]
+    ) throws -> AgentControlSnapshot {
+        let policy = try AgentControlDelegationPolicy(ownerNpub: owner.npub, policyRev: policyRev, delegates: delegates).normalized()
+        let policySig = try AgentControlCrypto.signPolicyProof(policy: policy, secretScalar: owner.secret)
+        let wrap = try AgentControlCrypto.wrapKey(key: key, ownerNpub: owner.npub, epoch: epoch, recipientNpub: deviceNpub, wrapperSecret: owner.secret)
+        let deviceRow: AgentControlDeviceRecord
+        if deviceStale {
+            deviceRow = AgentControlDeviceRecord(deviceNpub: deviceNpub, metaEnc: nil, metaSig: nil, metaRev: 1, stale: true, revokedAt: nil)
+        } else {
+            let metaData = try JSONEncoder().encode(AgentControlDeviceMetadata(name: "Test Mac", hostVersion: "2.0.0"))
+            let metaAAD = try AgentControlAAD(ownerNpub: owner.npub, epoch: epoch, slot: .device, subjectId: deviceNpub, rev: 1)
+            let metaEnc = try AgentControlCrypto.seal(metaData, key: key, aad: metaAAD)
+            let metaSig = try AgentControlCrypto.signSlotProof(envelope: metaEnc, ownerNpub: owner.npub, slot: .device, subjectId: deviceNpub, rev: 1, secretScalar: owner.secret)
+            deviceRow = AgentControlDeviceRecord(deviceNpub: deviceNpub, metaEnc: metaEnc, metaSig: metaSig, metaRev: 1, stale: false, revokedAt: nil)
+        }
+        return AgentControlSnapshot(
+            ownerNpub: owner.npub,
+            currentEpoch: epoch,
+            policyRev: policyRev,
+            delegationPolicy: policy,
+            delegationPolicySig: policySig,
+            myKeyWrap: AgentControlKeyWrap(recipientNpub: deviceNpub, epoch: epoch, wrapperNpub: owner.npub, wrappedKey: wrap),
+            devices: [deviceRow],
+            agents: agents,
+            cursor: "1"
+        )
+    }
+
+    private static func sealDesiredRow(
+        ownerNpub: String,
+        deviceNpub: String,
+        agentId: String,
+        epoch: Int,
+        rev: Int64,
+        key: Data,
+        desired: AgentControlDesiredPayload,
+        signer: (secret: Data, npub: String),
+        wireState: AgentControlAgentState,
+        desiredMode: AgentControlDesiredProofMode? = nil,
+        desiredSignerNpubOverride: String? = nil,
+        desiredOriginSig: AgentControlProofEvent? = nil,
+        reportedRev: Int64 = 0,
+        reportedStale: Bool? = nil
+    ) throws -> AgentControlAgentRecord {
+        let aad = try AgentControlAAD(ownerNpub: ownerNpub, epoch: epoch, slot: .desired, subjectId: agentId, rev: rev)
+        let enc = try AgentControlCrypto.seal(try JSONEncoder().encode(desired), key: key, aad: aad)
+        let sig = try AgentControlCrypto.signSlotProof(
+            envelope: enc,
+            ownerNpub: ownerNpub,
+            slot: .desired,
+            subjectId: agentId,
+            rev: rev,
+            deviceNpub: deviceNpub,
+            desiredMode: desiredMode,
+            secretScalar: signer.secret
+        )
+        return AgentControlAgentRecord(
+            agentId: agentId,
+            deviceNpub: deviceNpub,
+            agentNpub: nil,
+            state: wireState,
+            desiredEnc: enc,
+            desiredSig: sig,
+            desiredSignerNpub: desiredSignerNpubOverride ?? signer.npub,
+            desiredResealedByNpub: desiredOriginSig == nil ? nil : signer.npub,
+            desiredOriginSig: desiredOriginSig,
+            desiredRev: rev,
+            reportedEnc: nil,
+            reportedSig: nil,
+            reportedRev: reportedRev,
+            reportedStale: reportedStale
+        )
+    }
+
+    @Test func headlessReconcilerEnforcesStrengthenedAProvenanceAndApprovalGates() async throws {
+        let root = try Self.makeTempDir("ac-host")
+        let base = try Self.makeTempDir("ac-homes")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: base)
+        }
+        let store = InMemorySecretStore()
+        let registry = try LocalAgentRegistry(hostRoot: root, baseParent: base, secretStore: store)
+        try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
+        defer { Task { await registry.shutdownAll() } }
+
+        let owner = try Self.keyPair(0x11)
+        let cos = try Self.keyPair(0x44)
+        let deviceIdentity = try await registry.ensureDeviceIdentity()
+        let hostDB = try await registry.engine(id: "primary").db
+
+        let key1 = SyncCipher.randomKey()
+        let transport = MockHostControlTransport(ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub, key: key1)
+        let pairing = try AgentControlPairing(origin: Self.origin, ownerNpub: owner.npub)
+        let client = AgentControlPlaneClient(deviceIdentity: deviceIdentity, pairing: pairing, database: hostDB, transport: transport)
+        let reconciler = AgentControlPlaneReconciler(registry: registry, client: client, hostDB: hostDB) { engine, binding in
+            try engine.db.saveBinding(binding)
+            return binding
+        }
+
+        let cosRule = AgentControlDelegateRule(npub: cos.npub, scopes: [.read, .configure, .createAgent], allowedDevices: ["*"], allowHostEscalation: false)
+
+        // --- Case A: Owner creates an active agent headlessly (with multi-app workspace binding) ---
+        let activeId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        let activeDesired = AgentControlDesiredPayload(
+            agentId: activeId,
+            name: "Grug",
+            instructions: "Keep it simple",
+            desiredState: "enabled",
+            providerMode: "byo_cli_sdk",
+            cliKind: "antigravity",
+            modelId: "gemini-4-neon-high",
+            internetMode: "off",
+            workspaces: [
+                .init(origin: Self.origin, workspaceId: Self.workspaceA, trustedAuthors: [owner.npub], allowedApps: [Self.appAmbulando, Self.appAlexandria]),
+            ]
+        )
+        let activeRow1 = try Self.sealDesiredRow(
+            ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub, agentId: activeId,
+            epoch: 1, rev: 1, key: key1, desired: activeDesired, signer: owner, wireState: .active
+        )
+
+        // --- Case B: Delegate proposes a NEW agent with allow_host_escalation=false, AND server strips state to "active"! ---
+        let pendingId = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+        let pendingDesired = AgentControlDesiredPayload(
+            agentId: pendingId,
+            name: "Scout",
+            instructions: "Watch news",
+            internetMode: "always"
+        )
+        // Server lies and sets wireState = .active before rotation — host MUST STILL hold pending!
+        let pendingRow1 = try Self.sealDesiredRow(
+            ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub, agentId: pendingId,
+            epoch: 1, rev: 1, key: key1, desired: pendingDesired, signer: cos, wireState: .active
+        )
+
+        transport.currentSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: deviceIdentity.npub, epoch: 1, policyRev: 1, key: key1,
+            delegates: [cosRule], agents: [activeRow1, pendingRow1]
+        )
+        let verified1 = try await client.fetchSnapshot()
+        let out1 = try await reconciler.reconcileSnapshot(verified1)
+
+        #expect(out1.appliedAgentIds == [activeId])
+        #expect(out1.pendingApprovalAgentIds == [pendingId])
+        // Pending agent MUST NOT be provisioned locally!
+        #expect(await registry.record(controlPlaneAgentId: pendingId) == nil)
+        // Active agent provisioned with multi-app binding!
+        let grugEngine = try await registry.engine(id: activeId)
+        let grugBindings = try grugEngine.db.listBindings()
+        #expect(grugBindings.count == 1)
+        #expect(grugBindings[0].appNpub.isEmpty)
+        #expect(grugBindings[0].allowedApps == [Self.appAmbulando, Self.appAlexandria])
+        #expect(transport.publishedReports.contains { $0.agentId == pendingId && $0.state == .pendingOwnerApproval && $0.payload.pendingReason == "owner_approval_required_create" })
+
+        // --- Case C: Delegate non-escalating edit on Grug applies immediately; escalating edit held pending! ---
+        var nonEscalating = activeDesired
+        nonEscalating.instructions = "Even simpler instructions"
+        let grugRev2 = try Self.sealDesiredRow(
+            ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub, agentId: activeId,
+            epoch: 1, rev: 2, key: key1, desired: nonEscalating, signer: cos, wireState: .active, reportedRev: 1
+        )
+        transport.currentSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: deviceIdentity.npub, epoch: 1, policyRev: 1, key: key1,
+            delegates: [cosRule], agents: [grugRev2, pendingRow1]
+        )
+        let out2 = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot())
+        #expect(out2.appliedAgentIds == [activeId])
+        #expect(try grugEngine.db.getSetting("control_plane_instructions") == "Even simpler instructions")
+
+        var escalating = nonEscalating
+        escalating.internetMode = "always"
+        let grugRev3 = try Self.sealDesiredRow(
+            ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub, agentId: activeId,
+            epoch: 1, rev: 3, key: key1, desired: escalating, signer: cos, wireState: .active, reportedRev: 2
+        )
+        transport.currentSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: deviceIdentity.npub, epoch: 1, policyRev: 1, key: key1,
+            delegates: [cosRule], agents: [grugRev3, pendingRow1]
+        )
+        let out3 = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot())
+        #expect(out3.pendingApprovalAgentIds.contains(activeId))
+        // Local internet permission MUST remain off!
+        #expect(try !grugEngine.db.internetGrant().isCurrentlyAllowed())
+
+        // --- Case D: Rotation epoch 1 -> 2 -> 3 with server stripping state to "active" on reseal! ---
+        // Host MUST preserve pending latch on pendingId, NEVER treat reseal as approval, and republish stale device metadata & reports!
+        let key2 = SyncCipher.randomKey()
+        transport.decryptKey = key2
+        let pendingReseal2 = try Self.sealDesiredRow(
+            ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub, agentId: pendingId,
+            epoch: 2, rev: 2, key: key2, desired: pendingDesired, signer: owner,
+            wireState: .active, // <-- server strips state to active!
+            desiredMode: .reseal(state: .pendingOwnerApproval, originSignerNpub: cos.npub, originId: pendingRow1.desiredSig.id),
+            desiredSignerNpubOverride: cos.npub,
+            desiredOriginSig: pendingRow1.desiredSig,
+            reportedRev: 1, reportedStale: true
+        )
+        transport.currentSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: deviceIdentity.npub, epoch: 2, policyRev: 2, key: key2,
+            delegates: [cosRule], deviceStale: true, agents: [pendingReseal2]
+        )
+        let outRot2 = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot(), forceRepublishForEpoch: true)
+        #expect(outRot2.republishedDeviceMetadata == true)
+        #expect(outRot2.pendingApprovalAgentIds == [pendingId])
+        #expect(await registry.record(controlPlaneAgentId: pendingId) == nil)
+        #expect(transport.publishedDeviceMetas.last?.epoch == 2)
+
+        // Repeated rotation epoch 2 -> 3 preserving original origin_id!
+        let key3 = SyncCipher.randomKey()
+        transport.decryptKey = key3
+        let pendingReseal3 = try Self.sealDesiredRow(
+            ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub, agentId: pendingId,
+            epoch: 3, rev: 3, key: key3, desired: pendingDesired, signer: owner,
+            wireState: .pendingOwnerApproval,
+            desiredMode: .reseal(state: .pendingOwnerApproval, originSignerNpub: cos.npub, originId: pendingRow1.desiredSig.id),
+            desiredSignerNpubOverride: cos.npub,
+            desiredOriginSig: pendingRow1.desiredSig,
+            reportedRev: 2, reportedStale: true
+        )
+        transport.currentSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: deviceIdentity.npub, epoch: 3, policyRev: 3, key: key3,
+            delegates: [cosRule], deviceStale: true, agents: [pendingReseal3]
+        )
+        let outRot3 = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot(), forceRepublishForEpoch: true)
+        #expect(outRot3.pendingApprovalAgentIds == [pendingId])
+        #expect(await registry.record(controlPlaneAgentId: pendingId) == nil)
+
+        // --- Case E: Ordinary owner write (NO purpose=approve) & STALE approval (epoch 1 proposal_id) MUST BE REJECTED! ---
+        let ordinaryOwnerWrite = try Self.sealDesiredRow(
+            ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub, agentId: pendingId,
+            epoch: 3, rev: 4, key: key3, desired: pendingDesired, signer: owner,
+            wireState: .active, desiredMode: .standard(state: .active), reportedRev: 3
+        )
+        transport.currentSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: deviceIdentity.npub, epoch: 3, policyRev: 3, key: key3,
+            delegates: [cosRule], agents: [ordinaryOwnerWrite]
+        )
+        let outOrdinary = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot())
+        #expect(outOrdinary.ignoredAgentIds == [pendingId])
+        #expect(await registry.record(controlPlaneAgentId: pendingId) == nil)
+
+        let staleApprove = try Self.sealDesiredRow(
+            ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub, agentId: pendingId,
+            epoch: 3, rev: 4, key: key3, desired: pendingDesired, signer: owner,
+            wireState: .active, desiredMode: .approve(proposalId: pendingRow1.desiredSig.id), // stale epoch 1 ID!
+            reportedRev: 3
+        )
+        transport.currentSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: deviceIdentity.npub, epoch: 3, policyRev: 3, key: key3,
+            delegates: [cosRule], agents: [staleApprove]
+        )
+        let outStale = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot())
+        #expect(outStale.ignoredAgentIds == [pendingId])
+        #expect(await registry.record(controlPlaneAgentId: pendingId) == nil)
+
+        // --- Case F: Legitimate explicit owner approval with EXACT epoch 3 proposal_id provisions Scout! ---
+        let validApprove = try Self.sealDesiredRow(
+            ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub, agentId: pendingId,
+            epoch: 3, rev: 4, key: key3, desired: pendingDesired, signer: owner,
+            wireState: .active, desiredMode: .approve(proposalId: pendingReseal3.desiredSig.id),
+            reportedRev: 3
+        )
+        transport.currentSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: deviceIdentity.npub, epoch: 3, policyRev: 3, key: key3,
+            delegates: [cosRule], agents: [validApprove]
+        )
+        let outApprove = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot())
+        #expect(outApprove.appliedAgentIds == [pendingId])
+        let scoutRecord = try #require(await registry.record(controlPlaneAgentId: pendingId))
+        #expect(scoutRecord.name == "Scout")
+        let scoutEngine = try await registry.engine(id: pendingId)
+        #expect(try scoutEngine.db.internetGrant().mode == .always)
+
+        // --- Case G: Active continuity across rotation epoch 3 -> 4 (Scout stays active and republishes reported!) ---
+        let key4 = SyncCipher.randomKey()
+        transport.decryptKey = key4
+        let scoutReseal4 = try Self.sealDesiredRow(
+            ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub, agentId: pendingId,
+            epoch: 4, rev: 5, key: key4, desired: pendingDesired, signer: owner,
+            wireState: .active,
+            desiredMode: .reseal(state: .active, originSignerNpub: owner.npub, originId: validApprove.desiredSig.id),
+            desiredSignerNpubOverride: owner.npub,
+            desiredOriginSig: validApprove.desiredSig,
+            reportedRev: 4, reportedStale: true
+        )
+        transport.currentSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: deviceIdentity.npub, epoch: 4, policyRev: 4, key: key4,
+            delegates: [cosRule], agents: [scoutReseal4]
+        )
+        let outContinuity = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot(), forceRepublishForEpoch: true)
+        #expect(outContinuity.republishedReportedAgentIds == [pendingId])
+        #expect(transport.publishedReports.last?.epoch == 4)
+        #expect(transport.publishedReports.last?.state == .active)
+
+        // --- Case H: Rollback of epoch 4 -> 3 fails closed! ---
+        transport.currentSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: deviceIdentity.npub, epoch: 3, policyRev: 4, key: key3,
+            delegates: [cosRule], agents: [validApprove]
+        )
+        await #expect(throws: AgentControlCryptoError.rollbackDetected(field: "current_epoch", incoming: 3, floor: 4)) {
+            _ = try await client.fetchSnapshot()
+        }
+    }
+
+    @Test func ipcControlPlanePairingPersistsOnlyOriginAndOwner() async throws {
+        let root = try Self.makeTempDir("ac-ipc")
+        let base = try Self.makeTempDir("ac-ipc-base")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: base)
+        }
+        let store = InMemorySecretStore()
+        let registry = try LocalAgentRegistry(hostRoot: root, baseParent: base, secretStore: store)
+        try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
+        defer { Task { await registry.shutdownAll() } }
+
+        let ownerNpub = try Self.keyPair(0x11).npub
+        let pairing = try await registry.pairControlPlane(origin: Self.origin, ownerNpub: ownerNpub, startLoop: false)
+        #expect(pairing.origin == Self.origin)
+        #expect(pairing.ownerNpub == ownerNpub)
+        #expect(try await registry.controlPlanePairing()?.ownerNpub == ownerNpub)
+
+        try await registry.unpairControlPlane()
+        #expect(try await registry.controlPlanePairing() == nil)
+    }
+
+    @Test func headlessReconcilerFailsClosedOnTamperedResealExpiredDelegateAndRevokedDevice() async throws {
+        let root = try Self.makeTempDir("ac-neg")
+        let base = try Self.makeTempDir("ac-neg-base")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: base)
+        }
+        let store = InMemorySecretStore()
+        let registry = try LocalAgentRegistry(hostRoot: root, baseParent: base, secretStore: store)
+        try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
+        defer { Task { await registry.shutdownAll() } }
+
+        let deviceIdentity = try await registry.ensureDeviceIdentity()
+        let owner = try Self.keyPair(0x31)
+        let cos = try Self.keyPair(0x32)
+        let key1 = SyncCipher.randomKey()
+
+        let transport = MockHostControlTransport(ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub, key: key1)
+        let stateDB = try LocalAgentDatabase(path: root.appendingPathComponent("cp-neg-state.sqlite").path)
+        let pairing = try AgentControlPairing(origin: Self.origin, ownerNpub: owner.npub)
+        let client = AgentControlPlaneClient(
+            deviceIdentity: deviceIdentity,
+            pairing: pairing,
+            database: stateDB,
+            transport: transport
+        )
+        let reconciler = AgentControlPlaneReconciler(registry: registry, client: client, hostDB: stateDB)
+
+        // 1. Expired delegate (`expires_at` in the past) MUST be rejected fail-closed.
+        let expiredRule = AgentControlDelegateRule(
+            npub: cos.npub,
+            scopes: [.read, .configure, .createAgent],
+            allowedDevices: ["*"],
+            allowHostEscalation: true,
+            expiresAt: "2020-01-01T00:00:00Z"
+        )
+        let expiredAgentId = "cccccccc-1111-4222-8333-444444444444"
+        let desired = AgentControlDesiredPayload(agentId: expiredAgentId, name: "ExpiredCos", instructions: "Hello")
+        let expiredRow = try Self.sealDesiredRow(
+            ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub, agentId: expiredAgentId,
+            epoch: 1, rev: 1, key: key1, desired: desired, signer: cos, wireState: .active
+        )
+        transport.currentSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: deviceIdentity.npub, epoch: 1, policyRev: 1, key: key1,
+            delegates: [expiredRule], agents: [expiredRow]
+        )
+        let outExpired = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot())
+        #expect(outExpired.ignoredAgentIds == [expiredAgentId])
+        #expect(await registry.record(controlPlaneAgentId: expiredAgentId) == nil)
+
+        // 2. Resealed agent missing `desired_origin_sig` MUST fail closed.
+        let activeRule = AgentControlDelegateRule(
+            npub: cos.npub,
+            scopes: [.read, .configure, .createAgent],
+            allowedDevices: ["*"],
+            allowHostEscalation: false,
+            expiresAt: nil
+        )
+        let missingOriginId = "dddddddd-1111-4222-8333-444444444444"
+        let originRow = try Self.sealDesiredRow(
+            ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub, agentId: missingOriginId,
+            epoch: 1, rev: 1, key: key1, desired: AgentControlDesiredPayload(agentId: missingOriginId, name: "Originless"),
+            signer: cos, wireState: .pendingOwnerApproval
+        )
+        let missingOriginReseal = try Self.sealDesiredRow(
+            ownerNpub: owner.npub, deviceNpub: deviceIdentity.npub, agentId: missingOriginId,
+            epoch: 2, rev: 2, key: key1, desired: AgentControlDesiredPayload(agentId: missingOriginId, name: "Originless"),
+            signer: owner, wireState: .active,
+            desiredMode: .reseal(state: .pendingOwnerApproval, originSignerNpub: cos.npub, originId: originRow.desiredSig.id),
+            desiredSignerNpubOverride: cos.npub,
+            desiredOriginSig: nil // <-- stripped!
+        )
+        transport.currentSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: deviceIdentity.npub, epoch: 2, policyRev: 2, key: key1,
+            delegates: [activeRule], agents: [missingOriginReseal]
+        )
+        let outMissingOrigin = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot())
+        #expect(outMissingOrigin.ignoredAgentIds == [missingOriginId])
+        #expect(await registry.record(controlPlaneAgentId: missingOriginId) == nil)
+
+        // 3. Tampered extra tag on a kind 33362 proof MUST fail closed.
+        let tamperedId = "eeeeeeee-1111-4222-8333-444444444444"
+        let tamperedPayload = AgentControlDesiredPayload(agentId: tamperedId, name: "Tampered")
+        let tamperedAAD = try AgentControlAAD(ownerNpub: owner.npub, epoch: 2, slot: .desired, subjectId: tamperedId, rev: 1)
+        let tamperedEnc = try AgentControlCrypto.seal(try JSONEncoder().encode(tamperedPayload), key: key1, aad: tamperedAAD)
+        let validSig = try AgentControlCrypto.signSlotProof(
+            envelope: tamperedEnc, ownerNpub: owner.npub, slot: .desired, subjectId: tamperedId,
+            rev: 1, deviceNpub: deviceIdentity.npub, desiredMode: .standard(state: .active), secretScalar: owner.secret
+        )
+        let extraTagTemplate = NostrEventTemplate(
+            kind: AgentControlCrypto.proofKind,
+            tags: validSig.tags + [["extra", "tamper"]],
+            content: validSig.content,
+            createdAt: validSig.created_at
+        )
+        let extraTagSigned = try NostrSerialization.sign(template: extraTagTemplate, secretScalar: owner.secret)
+        let tamperedSig = AgentControlProofEvent(
+            id: extraTagSigned.id, pubkey: extraTagSigned.pubkey, created_at: extraTagSigned.created_at,
+            kind: extraTagSigned.kind, tags: extraTagSigned.tags, content: extraTagSigned.content, sig: extraTagSigned.sig
+        )
+        let tamperedRow = AgentControlAgentRecord(
+            agentId: tamperedId, deviceNpub: deviceIdentity.npub, agentNpub: nil,
+            state: .active, desiredEnc: tamperedEnc, desiredSig: tamperedSig,
+            desiredSignerNpub: owner.npub, desiredResealedByNpub: nil, desiredOriginSig: nil,
+            desiredRev: 1, reportedEnc: nil, reportedSig: nil, reportedRev: 0, reportedStale: false
+        )
+        transport.currentSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: deviceIdentity.npub, epoch: 2, policyRev: 2, key: key1,
+            delegates: [activeRule], agents: [tamperedRow]
+        )
+        let outTampered = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot())
+        #expect(outTampered.ignoredAgentIds == [tamperedId])
+        #expect(await registry.record(controlPlaneAgentId: tamperedId) == nil)
+
+        // 4. Revoked device (`403 device_revoked` AND snapshot `revoked_at != nil`) fails closed cleanly.
+        transport.forcedError = (403, "device_revoked")
+        await #expect(throws: AgentControlHostError.accessRevoked(code: "device_revoked")) {
+            _ = try await client.fetchSnapshot()
+        }
+        transport.forcedError = nil
+        let revokedSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: deviceIdentity.npub, epoch: 2, policyRev: 2, key: key1,
+            delegates: [activeRule], agents: []
+        )
+        let revokedDevice = AgentControlDeviceRecord(
+            deviceNpub: deviceIdentity.npub, metaEnc: nil, metaSig: nil, metaRev: 1, stale: false, revokedAt: "2026-12-31T00:00:00Z"
+        )
+        transport.currentSnapshot = AgentControlSnapshot(
+            ownerNpub: revokedSnapshot.ownerNpub, currentEpoch: revokedSnapshot.currentEpoch,
+            policyRev: revokedSnapshot.policyRev,
+            delegationPolicy: revokedSnapshot.delegationPolicy, delegationPolicySig: revokedSnapshot.delegationPolicySig,
+            myKeyWrap: revokedSnapshot.myKeyWrap, devices: [revokedDevice], agents: [], cursor: revokedSnapshot.cursor
+        )
+        let outcomeRevoked = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot())
+        #expect(outcomeRevoked.deviceRevoked == true)
+    }
+}

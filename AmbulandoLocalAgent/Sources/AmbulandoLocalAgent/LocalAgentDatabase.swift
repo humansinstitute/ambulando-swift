@@ -35,11 +35,12 @@ public final class LocalAgentDatabase: @unchecked Sendable {
                     id TEXT PRIMARY KEY,
                     origin TEXT NOT NULL,
                     workspace_id TEXT NOT NULL,
-                    app_npub TEXT NOT NULL,
+                    app_npub TEXT,
                     agent_npub TEXT NOT NULL,
                     consumer_id TEXT NOT NULL,
                     subscription_id TEXT NOT NULL DEFAULT '',
                     trusted_authors TEXT NOT NULL DEFAULT '[]',
+                    allowed_apps_json TEXT NOT NULL DEFAULT '["*"]',
                     cursor TEXT NOT NULL DEFAULT '',
                     cursor_gap TEXT NOT NULL DEFAULT '',
                     enabled INTEGER NOT NULL DEFAULT 1,
@@ -47,6 +48,8 @@ public final class LocalAgentDatabase: @unchecked Sendable {
                     updated_at REAL NOT NULL
                 )
                 """)
+            try migrateBindingsSchemaUnlocked()
+            try executeUnlocked("CREATE UNIQUE INDEX IF NOT EXISTS idx_bindings_origin_workspace_agent ON bindings(origin, workspace_id, agent_npub)")
             try executeUnlocked("""
                 CREATE TABLE IF NOT EXISTS jobs(
                     id TEXT PRIMARY KEY,
@@ -157,6 +160,49 @@ public final class LocalAgentDatabase: @unchecked Sendable {
                 [AgentActivityState.hostRestartSummary, now]
             )
         }
+    }
+
+    /// Migrates legacy `bindings` tables where `app_npub` was `NOT NULL` or `allowed_apps_json` was absent,
+    /// deduplicating by `(origin, workspace_id, agent_npub)` (keeping the enabled / newest row).
+    private func migrateBindingsSchemaUnlocked() throws {
+        let info = try rowsUnlocked("PRAGMA table_info(bindings)")
+        let hasAllowedApps = info.contains { $0["name"] == "allowed_apps_json" }
+        let appNpubNotNull = info.first(where: { $0["name"] == "app_npub" })?["notnull"] == "1"
+        guard !hasAllowedApps || appNpubNotNull else { return }
+
+        let allowedExpr = hasAllowedApps ? "COALESCE(NULLIF(allowed_apps_json, ''), '[\"*\"]')" : "'[\"*\"]'"
+        try executeUnlocked("DROP TABLE IF EXISTS bindings_v2")
+        try executeUnlocked("""
+            CREATE TABLE bindings_v2(
+                id TEXT PRIMARY KEY,
+                origin TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                app_npub TEXT,
+                agent_npub TEXT NOT NULL,
+                consumer_id TEXT NOT NULL,
+                subscription_id TEXT NOT NULL DEFAULT '',
+                trusted_authors TEXT NOT NULL DEFAULT '[]',
+                allowed_apps_json TEXT NOT NULL DEFAULT '["*"]',
+                cursor TEXT NOT NULL DEFAULT '',
+                cursor_gap TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """)
+        try executeUnlocked("""
+            INSERT INTO bindings_v2(id, origin, workspace_id, app_npub, agent_npub, consumer_id, subscription_id, trusted_authors, allowed_apps_json, cursor, cursor_gap, enabled, created_at, updated_at)
+            SELECT b.id, b.origin, b.workspace_id, NULLIF(b.app_npub, ''), b.agent_npub, b.consumer_id, b.subscription_id, b.trusted_authors, \(allowedExpr), b.cursor, b.cursor_gap, b.enabled, b.created_at, b.updated_at
+            FROM bindings b
+            WHERE b.rowid = (
+                SELECT b2.rowid FROM bindings b2
+                WHERE b2.origin = b.origin AND b2.workspace_id = b.workspace_id AND b2.agent_npub = b.agent_npub
+                ORDER BY b2.enabled DESC, b2.updated_at DESC, b2.rowid DESC
+                LIMIT 1
+            )
+            """)
+        try executeUnlocked("DROP TABLE bindings")
+        try executeUnlocked("ALTER TABLE bindings_v2 RENAME TO bindings")
     }
 
     private func withLock<T>(_ body: () throws -> T) throws -> T {
@@ -303,10 +349,18 @@ public final class LocalAgentDatabase: @unchecked Sendable {
         let now = String(Date().timeIntervalSince1970)
         let authorsData = try JSONEncoder().encode(binding.trustedAuthors)
         let authorsJSON = String(decoding: authorsData, as: UTF8.self)
+        let allowedAppsData = try JSONEncoder().encode(binding.allowedApps)
+        let allowedAppsJSON = String(decoding: allowedAppsData, as: UTF8.self)
         try withLock {
-            try executeUnlocked("""
-                INSERT INTO bindings(id, origin, workspace_id, app_npub, agent_npub, consumer_id, subscription_id, trusted_authors, cursor, cursor_gap, enabled, created_at, updated_at)
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            // Uniqueness key is (origin, workspace_id, agent_npub). If an older row exists for the same
+            // triple under a different id, remove it first inside the lock so upsert is idempotent.
+            try executeUnlocked(
+                "DELETE FROM bindings WHERE origin=? AND workspace_id=? AND agent_npub=? AND id != ?",
+                [binding.origin, binding.workspaceId, binding.agentNpub, binding.id]
+            )
+            let sql = """
+                INSERT INTO bindings(id, origin, workspace_id, app_npub, agent_npub, consumer_id, subscription_id, trusted_authors, allowed_apps_json, cursor, cursor_gap, enabled, created_at, updated_at)
+                VALUES(?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     origin=excluded.origin,
                     workspace_id=excluded.workspace_id,
@@ -315,13 +369,15 @@ public final class LocalAgentDatabase: @unchecked Sendable {
                     consumer_id=excluded.consumer_id,
                     subscription_id=excluded.subscription_id,
                     trusted_authors=excluded.trusted_authors,
+                    allowed_apps_json=excluded.allowed_apps_json,
                     cursor=excluded.cursor,
                     cursor_gap=excluded.cursor_gap,
                     enabled=excluded.enabled,
                     updated_at=excluded.updated_at
-                """, [
+                """
+            try executeUnlocked(sql, [
                 binding.id, binding.origin, binding.workspaceId, binding.appNpub, binding.agentNpub,
-                binding.consumerId, binding.subscriptionId ?? "", authorsJSON,
+                binding.consumerId, binding.subscriptionId ?? "", authorsJSON, allowedAppsJSON,
                 binding.cursor ?? "", binding.cursorGap ?? "", binding.enabled ? "1" : "0", now, now,
             ])
         }
@@ -332,6 +388,7 @@ public final class LocalAgentDatabase: @unchecked Sendable {
             let rawRows = try rowsUnlocked("SELECT * FROM bindings ORDER BY created_at ASC")
             return rawRows.map { row in
                 let authors = (row["trusted_authors"].flatMap { Data($0.utf8) }.flatMap { try? JSONDecoder().decode([String].self, from: $0) }) ?? []
+                let allowedApps = (row["allowed_apps_json"].flatMap { Data($0.utf8) }.flatMap { try? JSONDecoder().decode([String].self, from: $0) }) ?? ["*"]
                 let sub = row["subscription_id"] ?? ""
                 let cursor = row["cursor"] ?? ""
                 let gap = row["cursor_gap"] ?? ""
@@ -344,6 +401,7 @@ public final class LocalAgentDatabase: @unchecked Sendable {
                     consumerId: row["consumer_id"] ?? "",
                     subscriptionId: sub.isEmpty ? nil : sub,
                     trustedAuthors: authors,
+                    allowedApps: allowedApps,
                     cursor: cursor.isEmpty ? nil : cursor,
                     cursorGap: gap.isEmpty ? nil : gap,
                     enabled: (row["enabled"] ?? "1") == "1"

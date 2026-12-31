@@ -236,12 +236,16 @@ public struct WorkspaceEnrollmentBinding: Codable, Sendable, Equatable, Identifi
     public var id: String
     public var origin: String
     public var workspaceId: String
+    /// Legacy optional default Ambulando app npub (empty when unbound for multi-app enrolments).
     public var appNpub: String
     public var agentNpub: String
     public var consumerId: String
     public var subscriptionId: String?
     public var trustedAuthors: [String]
+    public var allowedApps: [String]
     public var authorNonce: String?
+    public var defaultAppNpub: String? { appNpub.isEmpty ? nil : appNpub }
+
     public func sameAuthority(as other: Self) -> Bool {
         var copy = self
         copy.cursor = other.cursor
@@ -252,15 +256,21 @@ public struct WorkspaceEnrollmentBinding: Codable, Sendable, Equatable, Identifi
     public var cursorGap: String?
     public var enabled: Bool
 
+    enum CodingKeys: String, CodingKey {
+        case id, origin, workspaceId, appNpub, agentNpub, consumerId, subscriptionId
+        case trustedAuthors, allowedApps, authorNonce, cursor, cursorGap, enabled
+    }
+
     public init(
         id: String = UUID().uuidString.lowercased(),
         origin: String,
         workspaceId: String,
-        appNpub: String,
+        appNpub: String = "",
         agentNpub: String,
         consumerId: String = "ambulando-mac-\(UUID().uuidString.lowercased())",
         subscriptionId: String? = nil,
         trustedAuthors: [String] = [],
+        allowedApps: [String] = ["*"],
         cursor: String? = nil,
         cursorGap: String? = nil,
         enabled: Bool = true
@@ -273,9 +283,27 @@ public struct WorkspaceEnrollmentBinding: Codable, Sendable, Equatable, Identifi
         self.consumerId = consumerId
         self.subscriptionId = subscriptionId
         self.trustedAuthors = trustedAuthors
+        self.allowedApps = allowedApps
         self.cursor = cursor
         self.cursorGap = cursorGap
         self.enabled = enabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        origin = try c.decode(String.self, forKey: .origin)
+        workspaceId = try c.decode(String.self, forKey: .workspaceId)
+        appNpub = try c.decodeIfPresent(String.self, forKey: .appNpub) ?? ""
+        agentNpub = try c.decode(String.self, forKey: .agentNpub)
+        consumerId = try c.decode(String.self, forKey: .consumerId)
+        subscriptionId = try c.decodeIfPresent(String.self, forKey: .subscriptionId)
+        trustedAuthors = try c.decodeIfPresent([String].self, forKey: .trustedAuthors) ?? []
+        allowedApps = try c.decodeIfPresent([String].self, forKey: .allowedApps) ?? ["*"]
+        authorNonce = try c.decodeIfPresent(String.self, forKey: .authorNonce)
+        cursor = try c.decodeIfPresent(String.self, forKey: .cursor)
+        cursorGap = try c.decodeIfPresent(String.self, forKey: .cursorGap)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
     }
 }
 
