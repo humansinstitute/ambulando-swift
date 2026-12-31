@@ -7,7 +7,7 @@ import Testing
 /// Tests `AmbulandoCore.AgentControlPlane` (owner & delegate client, pairing, policy validation,
 /// atomic Strengthened A rotation across repeated epochs, explicit approval, rollback defense, and SSE).
 @Suite struct AgentControlPlaneTests {
-    private static func makeIdentity(secretByte: UInt8) async throws -> (service: IdentityService, npub: String, secret: Data) {
+    private static func makeIdentity(secretByte: UInt8) async throws -> (service: IdentityService, npub: String, secret: Data, dir: URL) {
         let secret = Data(repeating: secretByte, count: 32)
         let nsec = Bech32.encode(hrp: "nsec", data: secret)
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ac-id-\(UUID().uuidString)")
@@ -22,12 +22,13 @@ import Testing
         _ = try await service.importIdentity(nsec: nsec, pin: "1234")
         let pubHex = try await service.publicKeyHex()
         let npub = try #require(AgentControlBech32.npub(publicKeyHex: pubHex))
-        return (service, npub, secret)
+        return (service, npub, secret, dir)
     }
 
     /// Minimal stateful in-memory NStack `/api/v5/agent-control` server double for Core client tests.
     private final class MockAgentControlServer: HTTPTransport, @unchecked Sendable {
         private let lock = NSLock()
+        var missingCode = "account_not_initialized"
         var ownerNpub: String?
         var epoch: Int = 1
         var policyRev: Int64 = 0
@@ -80,7 +81,7 @@ import Testing
                 }
 
                 guard let owner = ownerNpub, let policy, let policySig else {
-                    return try json(404, ["code": "account_not_initialized", "message": "not initialized"])
+                    return try json(404, ["code": missingCode, "message": "not initialized"])
                 }
 
                 if method == "GET", path == "/api/v5/agent-control" {
@@ -253,6 +254,11 @@ import Testing
         let cos = try await Self.makeIdentity(secretByte: 0x44)
         let reader = try await Self.makeIdentity(secretByte: 0x55)
 
+        defer {
+            for identity in [owner, deviceA, deviceB, cos, reader] {
+                try? FileManager.default.removeItem(at: identity.dir)
+            }
+        }
         let server = MockAgentControlServer()
         let origin = try TowerOrigin("https://nstack.example.test")
         let ownerClient = TowerClient(origin: origin, transport: server, signer: owner.service)
@@ -260,11 +266,21 @@ import Testing
         let ownerCP = AgentControlPlane(client: ownerClient, identity: owner.service, signerNpub: owner.npub)
         let cosCP = AgentControlPlane(client: cosClient, identity: cos.service, signerNpub: cos.npub)
 
+        server.missingCode = "not_found"
+        await #expect(throws: AgentControlClientError.self) {
+            _ = try await ownerCP.pairDevice(deviceNpub: deviceA.npub, metadata: .init(name: "Mac", hostVersion: "2"))
+        }
+        #expect(server.recordedRequests.map(\.method) == ["GET"])
+        server.missingCode = "account_not_initialized"
+
         // 1. Pair two devices (auto-initializes account at epoch 1).
         let snap1 = try await ownerCP.pairDevice(
             deviceNpub: deviceA.npub,
             metadata: AgentControlDeviceMetadata(name: "Mac Mini", hostVersion: "2.0.0")
         )
+        let retry = try await ownerCP.pairDevice(deviceNpub: deviceA.npub,
+            metadata: .init(name: "Retry", hostVersion: "2.0.1"))
+        #expect(retry.devices == snap1.devices)
         #expect(snap1.currentEpoch == 1)
         #expect(snap1.devices.count == 1)
         #expect(snap1.devices[0].metadata?.name == "Mac Mini")
@@ -314,6 +330,11 @@ import Testing
 
         // 4. Rotate epoch 1 -> 2 (revoke reader & deviceB, omit devices array so surviving deviceA goes stale).
         let snapEpoch2 = try await ownerCP.rotate(revokeDevices: [deviceB.npub], nextDelegates: [cosRule], resealDevices: false)
+        for key in [deviceA.npub, deviceB.npub] {
+            await #expect(throws: AgentControlClientError.accessRevoked) {
+                _ = try await ownerCP.pairDevice(deviceNpub: key, metadata: .init(name: "Retry", hostVersion: "2"))
+            }
+        }
         #expect(snapEpoch2.currentEpoch == 2)
         #expect(snapEpoch2.policyRev == 3)
         #expect(snapEpoch2.devices.first(where: { $0.record.deviceNpub == deviceA.npub })?.record.isStale == true)

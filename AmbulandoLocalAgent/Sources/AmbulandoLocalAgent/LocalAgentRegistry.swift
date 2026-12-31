@@ -497,11 +497,19 @@ public actor LocalAgentRegistry {
     public func pairControlPlane(
         origin: String,
         ownerNpub: String,
+        deviceNpub: String,
         transport: AgentControlHostTransport? = nil,
         startLoop: Bool = true
     ) async throws -> AgentControlPairing {
         let pairing = try AgentControlPairing(origin: origin, ownerNpub: ownerNpub)
-        _ = try ensureDeviceIdentity()
+        guard try ensureDeviceIdentity().npub == deviceNpub else {
+            throw LocalAgentError.message("Device key changed.")
+        }
+        if let existing = try controlPlanePairing() {
+            guard existing.origin == pairing.origin, existing.ownerNpub == ownerNpub else {
+                throw LocalAgentError.message("Already paired to another account.")
+            }
+        }
         let hostDB = try hostSettingsDatabase()
         try hostDB.saveJSON(pairing, key: AgentControlPlaneClient.pairingSettingKey)
         if startLoop {

@@ -1285,7 +1285,7 @@ struct AgentControlHostTests {
                                          key: key, delegates: [], agents: [row])
         }
         transport.currentSnapshot = try snapshot(1, "Initial instructions")
-        let pairing = try await first.pairControlPlane(origin: Self.origin, ownerNpub: owner.npub, startLoop: false)
+        let pairing = try await first.pairControlPlane(origin: Self.origin, ownerNpub: owner.npub, deviceNpub: try await first.deviceNpub(), startLoop: false)
         let db = try await first.engine(id: "primary").db
         let client = AgentControlPlaneClient(deviceIdentity: device, pairing: pairing, database: db, transport: transport)
         let reconciler = AgentControlPlaneReconciler(registry: first, client: client, hostDB: db)
@@ -1424,12 +1424,41 @@ struct AgentControlHostTests {
         defer { Task { await registry.shutdownAll() } }
 
         let ownerNpub = try Self.keyPair(0x11).npub
-        let pairing = try await registry.pairControlPlane(origin: Self.origin, ownerNpub: ownerNpub, startLoop: false)
+        await #expect(throws: LocalAgentError.self) {
+            try await registry.pairControlPlane(origin: Self.origin, ownerNpub: ownerNpub,
+                deviceNpub: ownerNpub, startLoop: false)
+        }
+        #expect(try await registry.controlPlanePairing() == nil)
+        let pairing = try await registry.pairControlPlane(origin: Self.origin, ownerNpub: ownerNpub, deviceNpub: try await registry.deviceNpub(), startLoop: false)
         #expect(pairing.origin == Self.origin)
         #expect(pairing.ownerNpub == ownerNpub)
         #expect(try await registry.controlPlanePairing()?.ownerNpub == ownerNpub)
 
+        let key = try await registry.deviceNpub()
+        await #expect(throws: LocalAgentError.self) {
+            try await registry.pairControlPlane(origin: "https://other.test", ownerNpub: ownerNpub,
+                deviceNpub: key, startLoop: false)
+        }
+        #expect(try await registry.controlPlanePairing()?.origin == Self.origin)
         try await registry.unpairControlPlane()
+        let server = try HostControlServer(registry: registry, descriptorURL: root.appendingPathComponent("control.json"))
+        let client = LocalAgentHostClient(descriptor: try await server.start())
+        defer { server.stop() }
+        let origin = "http://127.0.0.1:1"
+        #expect(try await client.controlPlanePairing() == nil)
+        #expect(try await client.device().deviceNpub == key)
+        await #expect(throws: LocalAgentError.self) {
+            try await client.pairControlPlane(origin: origin, ownerNpub: ownerNpub, deviceNpub: ownerNpub)
+        }
+        #expect(try await client.controlPlanePairing() == nil)
+        let before = await registry.records.map(\.id)
+        for _ in 0..<2 {
+            let saved = try await client.pairControlPlane(origin: origin, ownerNpub: ownerNpub, deviceNpub: key)
+            #expect(saved.origin == origin && saved.ownerNpub == ownerNpub)
+            #expect(try await client.controlPlanePairing()?.ownerNpub == ownerNpub)
+        }
+        #expect(await registry.records.map(\.id) == before)
+        try await client.unpairControlPlane()
         #expect(try await registry.controlPlanePairing() == nil)
     }
 

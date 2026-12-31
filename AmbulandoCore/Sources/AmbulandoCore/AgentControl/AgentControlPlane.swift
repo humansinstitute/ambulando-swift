@@ -428,9 +428,21 @@ public actor AgentControlPlane {
             snapshot = try await fetchSnapshot(ownerNpub: signerNpub)
         } catch AgentControlClientError.accountNotInitialized where initializeIfMissing {
             snapshot = try await initializeAccount()
-        } catch AgentControlClientError.http(404, _, _) where initializeIfMissing {
-            snapshot = try await initializeAccount()
         }
+        func registered(_ value: AgentControlDecryptedSnapshot) throws -> Bool {
+            guard value.ownerNpub == signerNpub, value.verificationFailures.isEmpty else {
+                throw AgentControlClientError.accessRevoked
+            }
+            let matches = value.devices.filter { $0.record.deviceNpub == deviceNpub }
+            guard let device = matches.first else { return false }
+            guard matches.count == 1, !device.record.isRevoked, !device.record.isStale,
+                  device.verifiedSignerNpub == signerNpub, device.metadata != nil else {
+                throw AgentControlClientError.accessRevoked
+            }
+            return true
+        }
+        // A previous registration may have succeeded before local IPC failed.
+        if try registered(snapshot) { return snapshot }
         guard let keyEntry = cachedKeys[signerNpub], keyEntry.epoch == snapshot.currentEpoch else {
             throw AgentControlClientError.keyUnavailable(epoch: snapshot.currentEpoch)
         }
@@ -445,7 +457,9 @@ public actor AgentControlPlane {
             query: [],
             body: try Self.encodeJSON(req)
         )
-        return try await fetchSnapshot(ownerNpub: signerNpub)
+        let result = try await fetchSnapshot(ownerNpub: signerNpub)
+        guard try registered(result) else { throw AgentControlClientError.accessRevoked }
+        return result
     }
 
     public func updateDeviceMetadata(

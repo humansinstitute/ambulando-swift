@@ -214,10 +214,10 @@ public final class HostControlServer: @unchecked Sendable {
                     return (200, encodeJSON(await registry.deviceIdentity()))
                 case ("GET", "/v1/control-plane/pairing"):
                     return (200, encodeJSON(try await registry.controlPlanePairing()))
-                case ("POST", "/v1/control-plane/pair"):
-                    struct Req: Decodable { let origin: String; let ownerNpub: String }
+                case ("POST", "/v1/control-plane/pair-bound"):
+                    struct Req: Decodable { let origin: String; let ownerNpub: String; let deviceNpub: String }
                     let req = try decoder.decode(Req.self, from: body)
-                    return (200, encodeJSON(try await registry.pairControlPlane(origin: req.origin, ownerNpub: req.ownerNpub)))
+                    return (200, encodeJSON(try await registry.pairControlPlane(origin: req.origin, ownerNpub: req.ownerNpub, deviceNpub: req.deviceNpub)))
                 case ("POST", "/v1/control-plane/unpair"):
                     try await registry.unpairControlPlane()
                     return (200, Data("{\"ok\":true}".utf8))
@@ -515,10 +515,10 @@ public actor LocalAgentHostClient {
         try await send("GET", path: "/v1/control-plane/pairing", as: AgentControlPairing?.self)
     }
 
-    public func pairControlPlane(origin: String, ownerNpub: String) async throws -> AgentControlPairing {
-        struct Req: Encodable { let origin: String; let ownerNpub: String }
-        let body = try JSONEncoder().encode(Req(origin: origin, ownerNpub: ownerNpub))
-        return try await send("POST", path: "/v1/control-plane/pair", body: body, as: AgentControlPairing.self)
+    public func pairControlPlane(origin: String, ownerNpub: String, deviceNpub: String) async throws -> AgentControlPairing {
+        struct Req: Encodable { let origin: String; let ownerNpub: String; let deviceNpub: String }
+        let body = try JSONEncoder().encode(Req(origin: origin, ownerNpub: ownerNpub, deviceNpub: deviceNpub))
+        return try await send("POST", path: "/v1/control-plane/pair-bound", body: body, as: AgentControlPairing.self)
     }
 
     public func unpairControlPlane() async throws {

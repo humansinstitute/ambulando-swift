@@ -67,6 +67,7 @@ struct MacLocalAgentsSection: View {
                 Text(agent.device.map { "On this Mac · \($0.name)" } ?? "On this Mac")
                     .font(.amb(.footnote).weight(.semibold)).foregroundStyle(Amb.mutedForeground)
             }
+            if let account = model.agentAccount { MacPairButton(account: account).id(account) }
             MacAgentDefinitionApprovals()
             MacAgentDefinitionOffer()
             if agent.reachability != .connected { helperCard }
@@ -631,5 +632,56 @@ private struct MacExecutionSettings: View {
         } catch {
             message = "Could not verify settings. Check workspace access and reload before editing."
         }
+    }
+}
+
+private struct MacPairButton: View {
+    @Environment(AppModel.self) private var model
+    @Environment(MacUI.self) private var ui
+    let account: String
+    @State private var busy = false
+    @State private var status = ""
+
+    var body: some View {
+        Button(busy ? "Pairing…" : "Pair this Mac") {
+            busy = true
+            status = ""
+            Task {
+                defer { busy = false }
+                do {
+                    try await pair()
+                    status = "Pairing saved. Device sync runs in the background."
+                } catch {
+                    status = "Pairing couldn’t be confirmed. Check the account, helper and connection, then retry."
+                }
+            }
+        }
+        .disabled(busy || ui.localAgent.rootClient == nil)
+        if !status.isEmpty { Text(status).font(.caption) }
+    }
+
+    private func pair() async throws {
+        guard let connection = model.connection, let sync = model.sync,
+              let host = ui.localAgent.rootClient else { throw IdentityError.locked }
+        func check() throws {
+            guard model.agentAccount == account, ui.localAgent.rootClient === host,
+                  model.sync?.engine === sync.engine else { throw IdentityError.locked }
+        }
+        try check()
+        let owner = connection.signerNpub
+        let target = try AgentControlPairing(origin: connection.origin, ownerNpub: owner)
+        if let saved = try await host.controlPlanePairing() {
+            guard saved.origin == target.origin, saved.ownerNpub == owner else { throw IdentityError.locked }
+        }
+        let device = try await host.device()
+        guard let key = device.deviceNpub, key != owner else { throw IdentityError.locked }
+        try check()
+        let client = TowerClient(origin: try TowerOrigin(connection.origin), transport: sync.transport, signer: sync.identity)
+        let plane = AgentControlPlane(client: client, identity: sync.identity, signerNpub: owner)
+        let version = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"
+        _ = try await plane.pairDevice(deviceNpub: key, metadata: .init(name: device.name, hostVersion: version))
+        try check()
+        let saved = try await host.pairControlPlane(origin: target.origin, ownerNpub: owner, deviceNpub: key)
+        guard saved.origin == target.origin, saved.ownerNpub == owner else { throw IdentityError.locked }
     }
 }
