@@ -662,12 +662,12 @@ private struct MacPairButton: View {
     private func pair() async throws {
         guard let connection = model.connection, let sync = model.sync,
               let host = ui.localAgent.rootClient else { throw IdentityError.locked }
-        @MainActor @Sendable func checkScope() throws {
+        let checkScope: @MainActor @Sendable () throws -> Void = {
             try Task.checkCancellation()
             guard model.agentAccount == account, ui.localAgent.rootClient === host,
                   model.sync?.engine === sync.engine else { throw IdentityError.locked }
         }
-        @MainActor @Sendable func check() throws {
+        let check: @MainActor @Sendable () throws -> Void = {
             try checkScope()
             guard ui.localAgent.readyForPairing else { throw IdentityError.locked }
         }
