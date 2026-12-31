@@ -99,6 +99,11 @@ final class MacLocalAgentBridge {
     private var expectedHelperBundlePath: String { Self.helperAppURL.resolvingSymlinksInPath().path }
 
     /// True when a connected helper came from a different/replaced app bundle (or lost its runtime) while this bundle is complete.
+    var readyForPairing: Bool {
+        bundleProblem == nil && reachability == .connected && connectedHelperBundlePath == expectedHelperBundlePath
+            && state?.health.version == LocalAgentHostEngine.hostVersion && !needsStaleHelperReplacement
+    }
+
     private var needsStaleHelperReplacement: Bool {
         guard bundleProblem == nil, reachability == .connected else { return false }
         if let runningPath = connectedHelperBundlePath, runningPath != expectedHelperBundlePath { return true }

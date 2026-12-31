@@ -8,9 +8,27 @@ public struct HostPairingStatus: Codable, Sendable {
     public let running: Bool
 
     public func requireBoundPairing() throws {
-        guard supportsBoundPairing, !hostVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard supportsBoundPairing, hostVersion == LocalAgentHostEngine.hostVersion else {
             throw LocalAgentError.message("Update the Agent Host to pair this Mac.")
         }
+    }
+
+    /// Device lookup can suspend while the user switches accounts or reconnects.
+    @MainActor
+    public func registerIfCurrent<Account: Equatable, Engine: AnyObject, Device, Result>(
+        account: Account, engine: Engine,
+        current: () -> (Account?, Engine?, Bool),
+        device: () async throws -> Device,
+        register: (Device) async throws -> Result
+    ) async throws -> Result {
+        try requireBoundPairing()
+        let value = try await device()
+        try Task.checkCancellation()
+        let (activeAccount, activeEngine, helperReady) = current()
+        guard activeAccount == account, activeEngine === engine, helperReady else {
+            throw LocalAgentError.message("Account, sync engine or Agent Host changed. Retry pairing.")
+        }
+        return try await register(value)
     }
 }
 

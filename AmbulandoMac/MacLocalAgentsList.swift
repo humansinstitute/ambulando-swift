@@ -680,12 +680,15 @@ private struct MacPairButton: View {
         if let saved = helper.saved {
             guard saved.origin == target.origin, saved.ownerNpub == owner else { throw IdentityError.locked }
         }
-        let device = try await host.device()
-        guard let key = device.deviceNpub, key != owner else { throw IdentityError.locked }
-        try check()
-        let client = TowerClient(origin: try TowerOrigin(connection.origin), transport: sync.transport, signer: sync.identity)
-        let plane = AgentControlPlane(client: client, identity: sync.identity, signerNpub: owner)
-        _ = try await plane.pairDevice(deviceNpub: key, metadata: .init(name: device.name, hostVersion: helper.hostVersion))
+        let key = try await helper.registerIfCurrent(account: account, engine: sync.engine, current: {
+            (model.agentAccount, model.sync?.engine, ui.localAgent.rootClient === host && ui.localAgent.readyForPairing)
+        }, device: { try await host.device() }) { device in
+            guard let key = device.deviceNpub, key != owner else { throw IdentityError.locked }
+            let client = TowerClient(origin: try TowerOrigin(connection.origin), transport: sync.transport, signer: sync.identity)
+            let plane = AgentControlPlane(client: client, identity: sync.identity, signerNpub: owner)
+            _ = try await plane.pairDevice(deviceNpub: key, metadata: .init(name: device.name, hostVersion: helper.hostVersion))
+            return key
+        }
         status = "Device registered. Local pairing unconfirmed. Retry to finish."
         try check()
         // A lost response can follow a successful save, even if startup failed.

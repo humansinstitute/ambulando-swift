@@ -1411,6 +1411,35 @@ struct AgentControlHostTests {
         await second.shutdownAll()
     }
 
+    @MainActor
+    @Test(arguments: ["old", "new", "unsupported", "account", "engine", "stale", "match"])
+    func pairingRegistrationBoundary(_ scenario: String) async throws {
+        let version = LocalAgentHostEngine.hostVersion
+        let status = HostPairingStatus(hostVersion: scenario == "old" ? "1" : scenario == "new" ? "99" : version,
+            supportsBoundPairing: scenario != "unsupported", saved: nil, running: false)
+        let original = NSObject()
+        var engine = original
+        var account = "owner"
+        var writes = 0
+        do {
+            try await status.registerIfCurrent(account: account, engine: original, current: {
+                (account, engine, scenario != "stale")
+            }, device: {
+                await Task.yield()
+                if scenario == "account" { account = "other" }
+                if scenario == "engine" { engine = NSObject() }
+                return "device"
+            }) { key in
+                #expect(key == "device")
+                writes += 1
+            }
+            #expect(scenario == "match")
+        } catch is LocalAgentError {
+            #expect(scenario != "match")
+        }
+        #expect(writes == (scenario == "match" ? 1 : 0))
+    }
+
     @Test func ipcControlPlanePairingPersistsOnlyOriginAndOwner() async throws {
         let root = try Self.makeTempDir("ac-ipc")
         let base = try Self.makeTempDir("ac-ipc-base")
