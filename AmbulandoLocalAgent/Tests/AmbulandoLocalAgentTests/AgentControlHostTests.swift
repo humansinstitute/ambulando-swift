@@ -537,8 +537,8 @@ struct AgentControlHostTests {
         let db = try await first.engine(id: "primary").db
         let client = AgentControlPlaneClient(deviceIdentity: device, pairing: pairing, database: db, transport: transport)
         let id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-        func snapshot(_ rev: Int64, _ text: String, state: AgentControlAgentState = .active) throws -> AgentControlSnapshot {
-            let desired = AgentControlDesiredPayload(agentId: id, name: "Recover", instructions: text,
+        func snapshot(_ rev: Int64, _ text: String, state: AgentControlAgentState = .active, folder: String = "") throws -> AgentControlSnapshot {
+            let desired = AgentControlDesiredPayload(agentId: id, name: "Recover", instructions: text, workingFolder: folder,
                 workspaces: [.init(origin: Self.origin, workspaceId: Self.workspaceA, trustedAuthors: [owner.npub])])
             let row = try Self.sealDesiredRow(ownerNpub: owner.npub, deviceNpub: device.npub, agentId: id,
                 epoch: 1, rev: rev, key: key, desired: desired, signer: owner, wireState: state,
@@ -547,12 +547,18 @@ struct AgentControlHostTests {
                                          key: key, delegates: [], agents: [row])
         }
         let initial = try snapshot(1, "Initial")
-        transport.currentSnapshot = initial
         let interrupted = AgentControlPlaneReconciler(registry: first, client: client, hostDB: db) { _, _ in
             throw URLError(.notConnectedToInternet)
         }
+        transport.currentSnapshot = try snapshot(1, "Unsafe", folder: "../escape")
+        let unsafe = try await interrupted.reconcileSnapshot(try await client.fetchSnapshot())
+        #expect(unsafe.ignoredAgentIds == [id])
+        #expect(await first.record(controlPlaneAgentId: id) == nil)
+        transport.currentSnapshot = initial
         _ = try await interrupted.reconcileSnapshot(try await client.fetchSnapshot())
         let original = try await first.engine(id: id)
+        let home = try #require(await first.record(controlPlaneAgentId: id)?.baseFolder)
+        #expect(!home.isEmpty)
         #expect(try await interrupted.loadAppliedState(agentId: id) == nil)
         await #expect(throws: (any Error).self) { try await original.start() }
         await first.shutdownAll()
@@ -597,6 +603,7 @@ struct AgentControlHostTests {
         }
         #expect(transport.publishedReports.last?.payload.pendingDesiredRev == 3)
         #expect(try recovered.db.getSetting("control_plane_instructions") == "Edit 2")
+        #expect(await second.record(controlPlaneAgentId: id)?.baseFolder == home)
         await second.shutdownAll()
     }
 

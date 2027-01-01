@@ -1022,7 +1022,7 @@ public actor AgentControlPlaneReconciler {
             let summary = try await registry.create(
                 id: agent.agentId,
                 name: desired.name,
-                baseFolder: desired.workingFolder,
+                baseFolder: desired.workingFolder.flatMap { $0.isEmpty ? nil : $0 },
                 remote: nil,
                 provisioning: .init(scope: SHA256Hex.of(appliedStateKey(agent.agentId)),
                                     event: agent.desiredSig.id, revision: agent.desiredRev)
