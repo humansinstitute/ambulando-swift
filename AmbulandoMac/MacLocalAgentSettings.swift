@@ -268,6 +268,22 @@ struct MacLocalAgentSettingsSection: View {
 
     @ViewBuilder private func foldersSection(_ state: LocalAgentStateSnapshot) -> some View {
         Section {
+            if state.health.version != LocalAgentHostEngine.hostVersion {
+                Text("Update the local helper before relying on folder restrictions.").foregroundStyle(.orange)
+            } else if state.remoteProvisioned != true {
+                Toggle("Allow unrestricted local folder access", isOn: Binding(
+                    get: { state.provider.unrestrictedLocalExecution },
+                    set: { enabled in Task { await agent.setUnrestrictedAccess(enabled, for: state.health.agentNpub) } }
+                )).tint(.orange)
+            }
+            if state.provider.mode == .byoCLISDK {
+                let cli = state.provider.cliKind ?? .claudeCode
+                if cli == .claudeCode && state.claudeTokenStored == true {
+                    Text("Claude Code uses an isolated configuration with the saved subscription token.")
+                } else {
+                    Text(cli.folderNotice)
+                }
+            }
             ForEach(state.folders) { folder in
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -280,8 +296,12 @@ struct MacLocalAgentSettingsSection: View {
             }
             Button("Add folder…") { Task { await agent.chooseFolder() } }.accessibilityIdentifier("localAgent.addFolder")
         } header: { Text("Folders") } footer: {
-            Text("The agent reads and edits files only inside these folders.")
-                .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+            if state.health.version == LocalAgentHostEngine.hostVersion {
+                Text(state.provider.unrestrictedLocalExecution
+                 ? "The agent can read and edit files across your Mac home folder. Keychains, the Identity vault and host database stay protected. Read-only folders still block writes."
+                 : "The agent can only read and edit files inside these folders. Read-only folders block writes. Keychains, the Identity vault and host database stay protected even with unrestricted access.")
+                    .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
     }
 
@@ -945,11 +965,16 @@ struct MacTrustedAuthors: View {
 }
 
 extension BYOCLIKind {
+    var folderNotice: String {
+        let paths = localStatePaths.map { "~/" + $0 }.joined(separator: ", ")
+        return "\(title) can use and update local settings and sign-in data in \(paths), even with folder restrictions. Its executable, npm package (if used) and paired Node runtime remain readable."
+    }
+
     var accessNotice: String {
         if self == .claudeCode {
-            return "Claude has network access and requires a saved subscription token. It runs with an isolated configuration and built-in file tools."
+            return "Claude needs direct internet and requires a saved subscription token. It runs with an isolated configuration and built-in file tools."
         }
-        return "Uses the CLI’s own sign-in and network access. The Mac helper blocks Keychain access."
+        return folderNotice + " Allow direct internet for online models. The Mac helper blocks Keychain access."
     }
 }
 

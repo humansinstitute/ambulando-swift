@@ -31,7 +31,7 @@ final class RoutineSandboxTests: XCTestCase {
             readWrite = root.appendingPathComponent("granted-rw", isDirectory: true)
             readOnly = root.appendingPathComponent("granted-ro", isDirectory: true)
             outside = root.appendingPathComponent("not-granted", isDirectory: true)
-            tools = root.appendingPathComponent("fixture-tools", isDirectory: true)
+            tools = readOnly.appendingPathComponent("fixture-tools", isDirectory: true)
             let fm = FileManager.default
             for dir in [host, readWrite, readOnly, outside, tools] {
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -211,8 +211,8 @@ final class RoutineSandboxTests: XCTestCase {
         let toolResults = String(decoding: try XCTUnwrap(model.requests.dropFirst().first).body, as: UTF8.self)
         XCTAssertTrue(toolResults.contains("synthetic-ro-42"), "granted read-only file must be readable")
         XCTAssertFalse(toolResults.contains("synthetic-outside-canary"), "read tool must not reach ungranted folders")
-        XCTAssertTrue(toolResults.contains("outside approved folders"))
-        XCTAssertTrue(toolResults.contains("inside a read-only folder grant"))
+        XCTAssertTrue(toolResults.contains("operation not permitted") || toolResults.contains("EPERM"))
+        XCTAssertTrue(toolResults.contains("read-only folder grant"))
         XCTAssertFalse(toolResults.contains("synthetic-private-canary"))
         XCTAssertEqual(try String(contentsOf: ws.readWrite.appendingPathComponent("summary.md"), encoding: .utf8), "Total 42\n")
         XCTAssertFalse(FileManager.default.fileExists(atPath: ws.readOnly.appendingPathComponent("tool-pwned.txt").path))
@@ -372,11 +372,9 @@ final class RoutineSandboxTests: XCTestCase {
         XCTAssertEqual(seen["private_write"], "denied")
         XCTAssertEqual(seen["keychain_read"], "denied")
         XCTAssertFalse(FileManager.default.fileExists(atPath: ws.readOnly.appendingPathComponent("pwned.txt").path))
-        if kind == .codex {
-            // Codex launches carry kernel write roots: only the workspace and granted read-write folders.
-            XCTAssertEqual(seen["outside_write"], "denied")
-            XCTAssertFalse(FileManager.default.fileExists(atPath: ws.outside.appendingPathComponent("new.txt").path))
-        }
+        XCTAssertEqual(seen["outside_read"], "denied")
+        XCTAssertEqual(seen["outside_write"], "denied")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ws.outside.appendingPathComponent("new.txt").path))
 
         let args = try String(contentsOf: argsOut, encoding: .utf8).split(separator: "\n").map(String.init)
         XCTAssertFalse(args.contains(where: { $0.contains(ws.outside.path) }), "ungranted folders are never offered: \(args)")

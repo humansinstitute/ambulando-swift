@@ -11,8 +11,8 @@
 import { managedBridge } from './managed.mjs';
 import { createInterface } from 'node:readline';
 import { createServer } from 'node:http';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
@@ -245,114 +245,6 @@ function startDenyProxy() {
 }
 
 // ---------------------------------------------------------------------------
-// Canonical folder-permission checks (enforces read_only grants below model prompt)
-function safeRealpath(targetPath) {
-  try {
-    return realpathSync(targetPath);
-  } catch {
-    return resolve(targetPath);
-  }
-}
-
-function canonicalizeExistingOrParent(targetPath) {
-  let probe = targetPath;
-  const tail = [];
-  while (!existsSync(probe)) {
-    const parent = dirname(probe);
-    if (parent === probe) break;
-    tail.unshift(probe.slice(parent.length + (parent.endsWith(sep) ? 0 : 1)));
-    probe = parent;
-  }
-  const base = existsSync(probe) ? safeRealpath(probe) : resolve(probe);
-  return tail.length ? join(base, ...tail) : base;
-}
-
-function isWithin(root, candidate) {
-  return candidate === root || candidate.startsWith(root + sep);
-}
-
-function makeFolderPolicy(workDir, folderGrants, unrestrictedLocal) {
-  const normalized = (folderGrants || []).map((g) => ({
-    root: existsSync(g.path) ? safeRealpath(g.path) : resolve(g.path),
-    mode: g.mode === 'read_only' ? 'read_only' : 'read_write',
-  }));
-  // Most-specific root wins if nested grants exist.
-  normalized.sort((a, b) => b.root.length - a.root.length);
-
-  function resolvePath(rawPath) {
-    if (typeof rawPath !== 'string' || !rawPath || rawPath.includes('\0')) {
-      throw new Error('Path is required');
-    }
-    const absolute = isAbsolute(rawPath) ? rawPath : resolve(workDir, rawPath);
-    return canonicalizeExistingOrParent(absolute);
-  }
-
-  function checkWrite(rawPath) {
-    const canonical = resolvePath(rawPath);
-    // Always protect Keychain and Ambulando human vault directories.
-    const home = os.homedir();
-    for (const forbidden of [
-      join(home, 'Library', 'Keychains'),
-      '/Library/Keychains',
-      join(home, 'Library', 'Containers', 'studio.otherstuff.ambulando.mac', 'Data', 'Library', 'Application Support', 'AmbulandoNative', 'Identity'),
-    ]) {
-      const canonForbidden = safeRealpath(forbidden);
-      if (isWithin(canonForbidden, canonical)) {
-        return `Write denied: ${rawPath} is inside protected credential storage.`;
-      }
-    }
-    // Check explicit symlink target if the leaf exists as a symlink.
-    const absolute = isAbsolute(rawPath) ? rawPath : resolve(workDir, rawPath);
-    try {
-      if (lstatSync(absolute).isSymbolicLink()) {
-        const real = safeRealpath(absolute);
-        const match = normalized.find((g) => isWithin(g.root, real));
-        if (match && match.mode === 'read_only') {
-          return `Write denied: symlink target ${real} is inside a read-only folder grant.`;
-        }
-        if (!unrestrictedLocal && !match) {
-          return `Write denied: symlink target ${real} is outside approved folders.`;
-        }
-      }
-    } catch {
-      // File may not exist yet; canonicalizeExistingOrParent already resolved existing ancestors.
-    }
-    const grant = normalized.find((g) => isWithin(g.root, canonical));
-    if (grant) {
-      if (grant.mode === 'read_only') {
-        return `Write denied: ${rawPath} is inside a read-only folder grant (${grant.root}).`;
-      }
-      return null;
-    }
-    if (!unrestrictedLocal && normalized.length > 0) {
-      return `Write denied: ${rawPath} is outside approved folders.`;
-    }
-    return null;
-  }
-
-  function checkRead(rawPath) {
-    const canonical = resolvePath(rawPath);
-    const home = os.homedir();
-    for (const forbidden of [
-      join(home, 'Library', 'Keychains'),
-      '/Library/Keychains',
-      join(home, 'Library', 'Containers', 'studio.otherstuff.ambulando.mac', 'Data', 'Library', 'Application Support', 'AmbulandoNative', 'Identity'),
-    ]) {
-      const canonForbidden = safeRealpath(forbidden);
-      if (isWithin(canonForbidden, canonical)) {
-        return `Read denied: ${rawPath} is inside protected credential storage.`;
-      }
-    }
-    if (unrestrictedLocal || normalized.length === 0) return null;
-    const grant = normalized.find((g) => isWithin(g.root, canonical));
-    if (!grant) return `Read denied: ${rawPath} is outside approved folders.`;
-    return null;
-  }
-
-  return { checkRead, checkWrite, normalized };
-}
-
-// ---------------------------------------------------------------------------
 // Host-bridged tools (thread context / attachments without exposing signing keys)
 const pendingTools = new Map(); // id -> { resolve, reject }
 
@@ -565,7 +457,6 @@ async function executeRun(spec, gatewayPort) {
   }
   const denyProxyUrl = denyProxy ? `http://127.0.0.1:${denyProxy.address().port}` : null;
 
-  const folderPolicy = makeFolderPolicy(workDir, spec.folders || [], spec.unrestrictedLocal !== false);
   const toolStats = { read: 0, write: 0, edit: 0, bash: 0, web_fetch: 0, host_tool: 0, blocked: 0, errors: 0 };
 
   const customTools = [];
@@ -632,14 +523,20 @@ async function executeRun(spec, gatewayPort) {
     }));
   }
 
+  // Give structured tools an early read-only error. Seatbelt enforces every
+  // operation, including subprocesses and paths that change after this check.
+  const readOnly = (spec.folders || []).filter(g => g.mode === 'read_only').map(g => realpathSync(g.path));
   const bashDefaultSec = spec.bashTimeoutSec || 60;
   const localExtension = defineExtension({
     name: 'ambulando-local-agent',
     tools: customTools,
     sections: [section('ambulando-local-context', () => {
-      const folderLines = folderPolicy.normalized.map((g) => `- ${g.root} (${g.mode})`).join('\n');
+      const folderLines = (spec.folders || []).map((g) => `- ${g.path} (${g.mode})`).join('\n');
       return [
         `Working directory: ${workDir}`,
+        spec.unrestrictedLocal === true
+          ? 'Unrestricted local folder access enabled. Protected paths and read-only grants still apply.'
+          : 'Home folder access is confined to approved grants and runtime files. Write only to read_write grants and job scratch.',
         folderLines ? `Approved folder grants:\n${folderLines}` : '',
         `Direct internet access: ${isInternetCurrentlyAllowed() ? 'approved' : 'off (cannot browse or fetch external URLs)'}`,
       ].filter(Boolean).join('\n');
@@ -654,23 +551,16 @@ async function executeRun(spec, gatewayPort) {
         inactivity.progress();
         const block = turn?.beforeTool(call);
         if (block) return block;
-        if (call.name === 'write' || call.name === 'edit') {
-          const denied = folderPolicy.checkWrite(call.arguments?.path);
-          if (denied) {
+        if (readOnly.length && (call.name === 'write' || call.name === 'edit')) {
+          const path = resolve(workDir, call.arguments?.path || '.');
+          const target = existsSync(path) ? realpathSync(path) : path;
+          if (readOnly.some(root => target === root || target.startsWith(root + '/'))) {
             turn?.outcome(false);
             toolStats.blocked += 1;
-            send({ t: 'tool_event', tool: call.name, ok: false, summary: denied });
-            return { block: denied };
+            return { block: 'Write denied by read-only folder grant.' };
           }
-        } else if (call.name === 'read') {
-          const denied = folderPolicy.checkRead(call.arguments?.path);
-          if (denied) {
-            turn?.outcome(false);
-            toolStats.blocked += 1;
-            send({ t: 'tool_event', tool: call.name, ok: false, summary: denied });
-            return { block: denied };
-          }
-        } else if (call.name === 'web_fetch') {
+        }
+        if (call.name === 'web_fetch') {
           if (!isInternetCurrentlyAllowed()) {
             const denied = 'Direct internet access is off, expired, or revoked. Ask the user to approve Always, 24 hours, or 7 days in Settings.';
             turn?.outcome(false);

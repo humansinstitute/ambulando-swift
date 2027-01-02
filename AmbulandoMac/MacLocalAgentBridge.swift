@@ -433,7 +433,7 @@ final class MacLocalAgentBridge {
                                "uncertainOutboxCount": 0, "interruptedJobCount": 0, "updatedAt": "2026-12-11T00:00:00Z"],
                     "folders": [], "internet": ["mode": "off", "revision": 1],
                     "provider": ["mode": "managed_tinfoil", "modelId": Self.managedModel,
-                                 "openRouterBaseURL": "https://openrouter.ai/api/v1", "unrestrictedLocalExecution": true],
+                                 "openRouterBaseURL": "https://openrouter.ai/api/v1"],
                     "openRouterKeyStored": false, "bindings": [], "recentJobs": [], "piRuntimeAvailable": true, "installedCLIs": []
                 ]
                 let decoder = JSONDecoder()
@@ -672,6 +672,12 @@ final class MacLocalAgentBridge {
         defer { busy = false }
         lastError = nil
         do { try await client.setDefaultDirectory(path) } catch { lastError = Self.describe(error) }
+        await refresh()
+    }
+
+    func setUnrestrictedAccess(_ enabled: Bool, for npub: String) async {
+        guard let client, state?.health.agentNpub == npub else { return }
+        do { try await client.setUnrestrictedAccess(enabled) } catch { lastError = Self.describe(error) }
         await refresh()
     }
 

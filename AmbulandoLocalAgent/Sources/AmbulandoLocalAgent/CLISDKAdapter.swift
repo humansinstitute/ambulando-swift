@@ -70,6 +70,23 @@ public actor CLISDKAdapter {
         return versions.lazy.map { "\(root)/\($0)/bin/\(binary)" }.first(where: isExecutable)
     }
 
+    // An npm launcher needs its own package metadata and bundled binary.
+    // Never grant its bin directory, an entire Node installation or unrelated packages.
+    static func runtimePaths(kind: BYOCLIKind, executable: String) -> [String] {
+        let target = canonicalFilesystemPath(executable)
+        let entry: String
+        switch kind {
+        case .codex: entry = "/node_modules/@openai/codex/bin/codex.js"
+        case .claudeCode: entry = "/node_modules/@anthropic-ai/claude-code/cli.js"
+        case .openCode: entry = "/node_modules/opencode-ai/bin/opencode"
+        case .antigravity: return [target]
+        }
+        guard target.hasSuffix(entry) else { return [target] }
+        let parent = URL(fileURLWithPath: target).deletingLastPathComponent()
+        let package = kind == .claudeCode ? parent : parent.deletingLastPathComponent()
+        return [package.path]
+    }
+
     // Only allow fixed categories into durable replies. Errors may contain tokens or private paths.
     private static func failureCategory(_ diagnostic: String) -> String? {
         let text = diagnostic.lowercased()
@@ -126,6 +143,8 @@ public actor CLISDKAdapter {
         jobId: String,
         kind: BYOCLIKind,
         remoteInternet: Bool? = nil,
+        unrestricted: Bool = false,
+        internetAllowed: Bool = true,
         approveAll: Bool = false,
         autoApproveOnce: Bool = false,
         executableOverride: String?,
@@ -153,8 +172,7 @@ public actor CLISDKAdapter {
         }
         // Every child must be launched through the host sandbox below. Disable only
         // the CLI's extra Seatbelt profile. Approval never changes the host policy.
-        var writeRoots: [String]?
-        var protected = readOnlyFolders
+        var protected: [String] = []
         var isolated: URL?
         defer { if let isolated { try? FileManager.default.removeItem(at: isolated) } }
         var subscription: String?
@@ -174,7 +192,6 @@ public actor CLISDKAdapter {
             executable = binary.path
             protected.append(binary.path)
             subscription = token
-            writeRoots = [root.path, canonicalFilesystemPath(workDir)] + readWriteFolders
         }
         let skipPermissions = approveAll ? ["--dangerously-skip-permissions"] : []
         let args: [String]
@@ -202,7 +219,6 @@ public actor CLISDKAdapter {
         case .codex:
             args = (approveAll ? ["--ask-for-approval", "never"] : []) + ["exec", "--json", "--skip-git-repo-check", "--sandbox", "danger-full-access", "--", prompt]
             let workspaces = [canonicalFilesystemPath(workDir)] + readWriteFolders
-            writeRoots = workspaces + [home + "/.codex", FileManager.default.temporaryDirectory.path, "/private/tmp"]
             for root in workspaces {
                 protected += [".git", ".agents", ".codex", ".aws"].map { root + "/" + $0 }
             }
@@ -216,7 +232,6 @@ public actor CLISDKAdapter {
             }
             arguments.removeLast(2)
             if kind == .codex { arguments.append("-") }
-            writeRoots = (writeRoots ?? []) + readWriteFolders
         }
 
         let cliHome = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
@@ -224,65 +239,42 @@ public actor CLISDKAdapter {
         try FileManager.default.createDirectory(at: cliHome, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: cliHome) }
-        writeRoots?.append(cliHome.path)
 
-        // Preserve broad CLI execution & CLI's own auth, while protecting Keychain files/human vault and read-only folders.
-        func policy(trustedClaude: Bool) -> String {
-            MinimalKernelPolicy.seatbeltProfile(
-                internetAllowed: remoteInternet ?? true,
-                remoteReadRoots: privateInput ? readOnlyFolders + readWriteFolders + [home + "/." + (kind == .codex ? "codex" : "claude"), canonicalFilesystemPath(executable)] : nil,
-                readOnlyFolders: protected,
-                hostPrivateRoot: hostPrivateRoot.path,
-                writeRoots: writeRoots,
-                cliHome: cliHome.path,
-                trustedClaude: trustedClaude,
-                realHome: home
-            )
-        }
         var env: [String: String] = [
             "HOME": home,
             "PATH": "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             "TERM": "dumb",
             "LANG": "en_US.UTF-8",
         ]
-        var loginLoaded: Bool?
+        var installedClaude = false
         if let isolated, let subscription {
             env = ClaudeSubscription.environment(home: isolated.path, token: subscription)
         } else if kind == .claudeCode, let login, login.installed(executable) {
             env["USER"] = login.user
             env["LOGNAME"] = login.user
             env["SHELL"] = login.shell
-            env["TMPDIR"] = FileManager.default.temporaryDirectory.path
-            for key in ["CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME"] {
-                if let value = ProcessInfo.processInfo.environment[key], value.hasPrefix("/") { env[key] = value }
-            }
-            loginLoaded = false
-            if let probe = try? login.probe(profile: policy(trustedClaude: false), base: env) {
-                activeProcess = probe
-                let values = await login.read(probe)
-                activeProcess = nil
-                guard !cancelled, !Task.isCancelled else { throw CancellationError() }
-                if let values {
-                    env.merge(values) { _, new in new }
-                    loginLoaded = true
-                    if (executableOverride ?? "").isEmpty, executable.hasPrefix(home + "/.nvm/versions/node/"),
-                       let path = values["PATH"], let active = login.activeNVM(on: path) {
-                        executable = active
-                    }
-                }
-            }
+            installedClaude = true
         }
         // Keep the launcher symlink's directory so npm shebangs use the same Node installation.
         let bin = (executable as NSString).deletingLastPathComponent
-        // Revalidate after startup files and active NVM selection. Launch the checked target.
+        // Avoid running shell startup files or inheriting custom config paths.
         let target = kind == .claudeCode ? login?.trustedTarget(executable) : nil
-        var profile = policy(trustedClaude: target != nil)
+        env["TMPDIR"] = cliHome.path
+        var runtime = Self.runtimePaths(kind: kind, executable: target ?? executable)
+        let pairedNode = !bin.contains(":") && FileManager.default.isExecutableFile(atPath: bin + "/node")
+        if pairedNode {
+            runtime.append(canonicalFilesystemPath(bin + "/node"))
+        }
+        var profile = try MinimalKernelPolicy.runnerProfile(
+            internetAllowed: remoteInternet ?? internetAllowed, unrestricted: unrestricted,
+            remote: privateInput, readOnly: readOnlyFolders, readWrite: readWriteFolders,
+            runtime: runtime, cli: kind, isolatedHome: isolated?.path,
+            protected: protected, hostPrivateRoot: hostPrivateRoot.path, cliHome: cliHome.path, realHome: home)
         if isolated != nil {
             profile += ClaudeSubscription.processPolicy(executable: executable)
         }
-        let pairedNode = !bin.contains(":") && FileManager.default.isExecutableFile(atPath: bin + "/node")
         if kind == .claudeCode {
-            let source: RuntimeEvent.Reason = loginLoaded.map { $0 ? .login_shell : .login_fallback } ?? .limited_environment
+            let source: RuntimeEvent.Reason = installedClaude ? .login_fallback : .limited_environment
             db.recordRuntime(.init(stage: .setup, reason: source, cli: kind,
                                    pairedNode: pairedNode, customConfig: env["CLAUDE_CONFIG_DIR"] != nil))
         }

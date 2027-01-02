@@ -61,7 +61,10 @@ public struct PiDurablePaths: Sendable {
     public let workerScript: URL
     public let hostPrivateRoot: URL
 
-    public init(nodeExecutable: URL, workerScript: URL, hostPrivateRoot: URL) {
+    let runtimeDirectory: URL
+
+    public init(nodeExecutable: URL, workerScript: URL, hostPrivateRoot: URL, runtimeDirectory: URL? = nil) {
+        self.runtimeDirectory = runtimeDirectory ?? workerScript.deletingLastPathComponent()
         self.nodeExecutable = nodeExecutable
         self.workerScript = workerScript
         self.hostPrivateRoot = hostPrivateRoot
@@ -230,14 +233,18 @@ public actor PiDurableRunner {
         ]
     }
 
+    private var runtimePaths: [String] {
+        [paths.nodeExecutable, paths.runtimeDirectory].map { canonicalFilesystemPath($0.path) }
+    }
+
     public func probe() async throws -> PiDurableProbeResult {
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("ambulando-cli-\(UUID().uuidString)")
+        let scratch = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("ambulando-cli-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: scratch) }
 
-        let profile = MinimalKernelPolicy.seatbeltProfile(
+        let profile = try MinimalKernelPolicy.runnerProfile(
             internetAllowed: false,
-            readOnlyFolders: [],
+            readOnly: [], readWrite: [], runtime: runtimePaths,
             hostPrivateRoot: paths.hostPrivateRoot.path, cliHome: scratch.path
         )
         try Task.checkCancellation()
@@ -300,6 +307,7 @@ public actor PiDurableRunner {
         provider: ProviderConfiguration,
         routineOnly: Bool = false,
         routineSave: String? = nil,
+        remote: Bool = false,
         confineWritesToGrants: Bool = false,
         instructions: String? = nil,
         history: [[String: String]] = [],
@@ -313,7 +321,7 @@ public actor PiDurableRunner {
             throw LocalAgentError.message("Another Pi Durable job is already running.")
         }
 
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("ambulando-cli-\(UUID().uuidString)")
+        let scratch = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("ambulando-cli-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: scratch) }
 
@@ -329,16 +337,11 @@ public actor PiDurableRunner {
         }
         let internetAllowedNow = internetGrant.isCurrentlyAllowed()
         let readOnlyPaths = folders.filter { $0.mode == .readOnly }.map(\.canonicalPath)
-        // Unattended sessions may write only to this run's scratch and read-write grants,
-        // including through bash and its subprocesses.
-        let writeRoots = confineWritesToGrants
-            ? [scratch.path] + folders.filter { $0.mode == .readWrite }.map(\.canonicalPath)
-            : nil
-        let profile = MinimalKernelPolicy.seatbeltProfile(
-            internetAllowed: internetAllowedNow,
-            readOnlyFolders: readOnlyPaths,
-            hostPrivateRoot: paths.hostPrivateRoot.path,
-            writeRoots: writeRoots, cliHome: scratch.path
+        let unrestricted = provider.unrestrictedLocalExecution && !confineWritesToGrants && !remote
+        let profile = try MinimalKernelPolicy.runnerProfile(
+            internetAllowed: internetAllowedNow, unrestricted: unrestricted,
+            readOnly: readOnlyPaths, readWrite: folders.filter { $0.mode == .readWrite }.map(\.canonicalPath),
+            runtime: runtimePaths, hostPrivateRoot: paths.hostPrivateRoot.path, cliHome: scratch.path
         )
 
         let environment = cleanChildEnvironment(scratchDir: scratch)
@@ -398,7 +401,7 @@ public actor PiDurableRunner {
             "workDir": routineSave == nil ? canonicalFilesystemPath(workDir) : scratch.path,
             "sessionDb": sessionDb,
             "folders": folders.map { ["path": $0.canonicalPath, "mode": $0.mode.rawValue] },
-            "unrestrictedLocal": provider.unrestrictedLocalExecution,
+            "unrestrictedLocal": unrestricted,
             "internet": [
                 "allowed": internetAllowedNow,
                 "mode": internetGrant.mode.rawValue,

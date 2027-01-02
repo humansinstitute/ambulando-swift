@@ -427,6 +427,13 @@ public actor LocalAgentHostEngine {
         try setProviderConfig(update.next)
     }
 
+    public func setUnrestrictedAccess(_ enabled: Bool) throws {
+        guard remoteClaim == nil else { throw LocalAgentError.message("Remote agents require folder grants.") }
+        var config = try db.providerConfig()
+        config.unrestrictedLocalExecution = enabled
+        try setProviderConfig(config)
+    }
+
     public func setProviderConfig(_ config: ProviderConfiguration) throws {
         var config = config
         if remoteClaim != nil { config.unrestrictedLocalExecution = false }
@@ -1375,6 +1382,7 @@ public actor LocalAgentHostEngine {
                     folders: folders,
                     internetGrant: internet,
                     provider: provider,
+                    remote: remoteClaim != nil,
                     onHostTool: tools,
                     progress: progress?.continuation
                 )
@@ -1391,6 +1399,7 @@ public actor LocalAgentHostEngine {
                     jobId: job.id,
                     kind: cliKind,
                     remoteInternet: remoteClaim == nil ? nil : internet.isCurrentlyAllowed(),
+                    unrestricted: provider.unrestrictedLocalExecution, internetAllowed: internet.isCurrentlyAllowed(),
                     approveAll: provider.defaultApproveAll,
                     autoApproveOnce: provider.implicitAntigravityApproval(
                         jobKind: job.kind,
@@ -1583,6 +1592,7 @@ public actor LocalAgentHostEngine {
         let configured = try db.getSetting("default_directory")
         let launch = try? remoteLaunch(grants)
         return LocalAgentStateSnapshot(
+            remoteProvisioned: remoteClaim != nil,
             defaultDirectory: configured ?? launch?.workingFolder ?? home?.path
                 ?? grants.first(where: { $0.mode == .readWrite })?.canonicalPath ?? grants.first?.canonicalPath,
             health: try healthSnapshot(),
@@ -2161,7 +2171,7 @@ extension LocalAgentHostEngine {
                 return (.init(status: "completed", text: answer, exitCode: 0), saved)
             }
 
-            func runCLITurn(promptText: String, writeFolders: [String], lease: HostLaunchBridge.Lease?) async throws -> CLISDKRunOutput {
+            func runCLITurn(promptText: String, writeFolders: [String], lease: HostLaunchBridge.Lease?, repair: Bool = false) async throws -> CLISDKRunOutput {
                 if let cliStepRunner {
                     return try await cliStepRunner(promptText, writeFolders, lease)
                 }
@@ -2170,6 +2180,7 @@ extension LocalAgentHostEngine {
                         jobId: jobId,
                         kind: cliKind,
                         remoteInternet: remoteClaim == nil ? nil : internet.isCurrentlyAllowed(),
+                        unrestricted: !repair && original.unrestrictedLocalExecution, internetAllowed: internet.isCurrentlyAllowed(),
                         approveAll: original.defaultApproveAll,
                         executableOverride: original.cliExecutablePath,
                         prompt: promptText,
@@ -2343,7 +2354,7 @@ extension LocalAgentHostEngine {
                             (output2, verifiedSave) = try await runPiSave(repairPrompt, attempt: repairAttempt,
                                 failedRevision: savedRecord?.revision)
                         } else {
-                            output2 = try await runCLITurn(promptText: repairPrompt, writeFolders: [], lease: repairLease)
+                            output2 = try await runCLITurn(promptText: repairPrompt, writeFolders: [], lease: repairLease, repair: true)
                         }
                     } catch {
                         repairLease?.close()
@@ -2438,7 +2449,7 @@ extension LocalAgentHostEngine {
                     folders: folders,
                     internetGrant: internet,
                     provider: original,
-                    confineWritesToGrants: !original.unrestrictedLocalExecution,
+                    remote: remoteClaim != nil,
                     onHostTool: tools,
                     routineActivity: { record($0) }
                 )

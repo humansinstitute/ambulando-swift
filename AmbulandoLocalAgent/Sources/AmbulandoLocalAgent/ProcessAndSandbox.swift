@@ -402,11 +402,7 @@ public final class ManagedProcess: @unchecked Sendable {
     }
 }
 
-/// Minimal kernel enforcement policy for broad local Pi Durable execution.
-/// Preserves `(allow default)` for local work (not over-sandboxed) while genuinely enforcing:
-/// 1. File isolation (Keychains + Ambulando human identity vault + host private DB)
-/// 2. Kernel-level outbound network denial when direct internet permission is OFF/expired/revoked (loopback gateway stays open)
-/// 3. Kernel-level write denial for folders granted as `read_only`
+/// Shared Seatbelt boundary for runner processes and their descendants.
 public enum MinimalKernelPolicy {
     private static func quote(_ path: String) -> String { literal(canonicalFilesystemPath(path)) }
 
@@ -416,9 +412,35 @@ public enum MinimalKernelPolicy {
             .replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
+    static func runnerProfile(
+        internetAllowed: Bool, unrestricted: Bool = false, remote: Bool = false,
+        readOnly: [String], readWrite: [String], runtime: [String],
+        cli: BYOCLIKind? = nil, isolatedHome: String? = nil,
+        protected: [String] = [], hostPrivateRoot: String, cliHome: String,
+        realHome: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) throws -> String {
+        let confined = remote || !unrestricted
+        let state = isolatedHome.map { [$0] } ?? cli?.localStatePaths.map { realHome + "/" + $0 } ?? []
+        let writable = readWrite + state + [canonicalFilesystemPath(cliHome)]
+        let readable = readOnly + writable + runtime
+        // Never expand a saved grant or CLI state path through a replacement symlink.
+        let home = canonicalFilesystemPath(realHome)
+        for path in confined ? readable : readOnly {
+            guard path.hasPrefix("/"), canonicalFilesystemPath(path) == path,
+                  path != "/", path != home, !home.hasPrefix(path + "/"),
+                  path != home + "/.ambulando" else {
+                throw LocalAgentError.message("Unsafe folder access. Check the agent’s grants and runtime paths.")
+            }
+        }
+        return seatbeltProfile(internetAllowed: internetAllowed,
+                               readRoots: confined ? readable : nil,
+                               readOnlyFolders: readOnly + protected, hostPrivateRoot: hostPrivateRoot,
+                               writeRoots: confined ? writable : nil, cliHome: cliHome, realHome: realHome)
+    }
+
     public static func seatbeltProfile(
         internetAllowed: Bool,
-        remoteReadRoots: [String]? = nil,
+        readRoots: [String]? = nil,
         readOnlyFolders: [String],
         hostPrivateRoot: String,
         writeRoots: [String]? = nil,
@@ -431,10 +453,10 @@ public enum MinimalKernelPolicy {
             "(allow default)",
         ]
 
-        if let remoteReadRoots {
+        if let readRoots {
             lines.append("(deny file-read-data (subpath \(quote(realHome))))")
-            for path in remoteReadRoots {
-                lines.append("(allow file-read-data (subpath \(quote(path))))")
+            for path in readRoots {
+                lines.append("(allow file-read-data (subpath \(literal(path))))")
             }
         }
 
@@ -443,7 +465,7 @@ public enum MinimalKernelPolicy {
         if let writeRoots {
             lines.append("(deny file-write*)")
             for path in writeRoots {
-                lines.append("(allow file-write* (subpath \(quote(path))))")
+                lines.append("(allow file-write* (subpath \(literal(path))))")
             }
             lines.append(##"(allow file-write* (literal "/dev/null") (literal "/dev/tty") (regex #"^/dev/fd/[0-9]+$"))"##)
         }

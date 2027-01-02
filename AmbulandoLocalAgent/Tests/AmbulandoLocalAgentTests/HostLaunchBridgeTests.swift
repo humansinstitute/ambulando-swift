@@ -562,7 +562,8 @@ struct HostLaunchBridgeTests {
         let db = try LocalAgentDatabase(path: privateRoot.appendingPathComponent("test.sqlite").path)
         let adapter = CLISDKAdapter(db: db, hostPrivateRoot: privateRoot, startupTimeout: .seconds(20))
         let output = try await adapter.run(jobId: UUID().uuidString, kind: .codex, executableOverride: cli.path,
-                                           prompt: "bridge", workDir: work.path, readOnlyFolders: [], bridge: lease)
+                                           prompt: "bridge", workDir: work.path, readOnlyFolders: [],
+                                           readWriteFolders: [canonicalFilesystemPath(work.path)], bridge: lease)
         #expect(output.exitCode == 0 && output.text == "done")
         let object = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: result)) as? [String: [String: Any]])
         #expect(object["hello"]?["ok"] as? Bool == true)
@@ -639,7 +640,8 @@ struct HostLaunchBridgeTests {
         let db = try LocalAgentDatabase(path: privateRoot.appendingPathComponent("test.sqlite").path)
         let adapter = CLISDKAdapter(db: db, hostPrivateRoot: privateRoot, startupTimeout: .seconds(30))
         let output = try await adapter.run(jobId: UUID().uuidString, kind: .codex, executableOverride: cli.path,
-                                           prompt: "interop", workDir: work.path, readOnlyFolders: [], bridge: lease)
+                                           prompt: "interop", workDir: work.path, readOnlyFolders: [],
+                                           readWriteFolders: [canonicalFilesystemPath(work.path)], bridge: lease)
         #expect(output.exitCode == 0)
         let object = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: result)) as? [String: Any])
         #expect(object["nip98"] as? String == fixture.identity.publicKeyHex)
@@ -790,7 +792,8 @@ struct HostLaunchBridgeTests {
         for (index, tag) in ["first", "second"].enumerated() {
             let lease = try fixture.lease(origin: origin)
             let output = try await adapter.run(jobId: UUID().uuidString, kind: .codex, executableOverride: try job(tag, probe: index == 0).path,
-                                               prompt: "sync", workDir: work.path, readOnlyFolders: [], bridge: lease)
+                                               prompt: "sync", workDir: work.path, readOnlyFolders: [],
+                                               readWriteFolders: [canonicalFilesystemPath(work.path)], bridge: lease)
             #expect(output.exitCode == 0, "\(tag): \(errors(tag))")
             lease.close()
             devices.append(try #require(try json("host-\(tag).json")["device"] as? [String: String]))

@@ -125,6 +125,15 @@ public enum BYOCLIKind: String, CaseIterable, Codable, Sendable, Equatable {
         }
     }
 
+    public var localStatePaths: [String] {
+        switch self {
+        case .codex: [".codex"]
+        case .claudeCode: [".claude", ".claude.json"]
+        case .openCode: [".config/opencode", ".local/share/opencode", ".local/state/opencode", ".cache/opencode"]
+        case .antigravity: [".gemini/antigravity-cli"]
+        }
+    }
+
     var binary: String {
         switch self {
         case .claudeCode: "claude"
@@ -191,7 +200,12 @@ public struct ProviderConfiguration: Codable, Sendable, Equatable {
         cliKind == .antigravity && approveAll == nil && jobKind == "chat"
             && !remote && unrestrictedLocalExecution && trustedTrigger
     }
-    public var unrestrictedLocalExecution: Bool
+    // Legacy unrestrictedLocalExecution was an implicit default, never consent.
+    private var explicitUnrestrictedLocalAccess: Bool?
+    public var unrestrictedLocalExecution: Bool {
+        get { explicitUnrestrictedLocalAccess == true }
+        set { explicitUnrestrictedLocalAccess = newValue ? true : nil }
+    }
     // Optional storage keeps older local configurations decodable.
     private var configuredManagedCallLimit: Int?
     public static let defaultManagedCalls = 256
@@ -218,7 +232,7 @@ public struct ProviderConfiguration: Codable, Sendable, Equatable {
         tinfoilRelayOrigin: String? = nil,
         tinfoilGrantId: String? = nil,
         tinfoilPayerAccountId: String? = nil,
-        unrestrictedLocalExecution: Bool = true
+        unrestrictedLocalExecution: Bool = false
     ) {
         self.mode = mode
         self.modelId = modelId
@@ -387,6 +401,7 @@ public struct AgentHealthSnapshot: Codable, Sendable, Equatable {
 /// Everything the Mac app's Local agent settings show, in one read (`GET /v1/state`). Secrets are never included: the
 /// provider key is reported only as whether one is stored, with a masked hint.
 public struct LocalAgentStateSnapshot: Codable, Sendable, Equatable {
+    public var remoteProvisioned: Bool? = nil
     public var defaultDirectory: String? = nil
     public var health: AgentHealthSnapshot
     public var folders: [FolderGrant]

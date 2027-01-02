@@ -44,7 +44,7 @@ struct CLISDKAdapterTests {
         let result = try await adapter.run(jobId: UUID().uuidString, kind: kind,
             remoteInternet: remoteInternet, approveAll: approveAll, executableOverride: executable ?? cli.path, prompt: prompt, workDir: work.path,
             readOnlyFolders: readOnly ?? [canonicalFilesystemPath(work.appendingPathComponent("readonly").path)],
-            readWriteFolders: readWrite, routineActivity: observe, progress: pair.continuation)
+            readWriteFolders: [canonicalFilesystemPath(work.path)] + readWrite, routineActivity: observe, progress: pair.continuation)
         pair.continuation.finish()
         return (result, await consumer.value)
     }
@@ -140,7 +140,7 @@ struct CLISDKAdapterTests {
         let adapter = CLISDKAdapter(db: db, hostPrivateRoot: vault, login: login)
         let output = try await adapter.run(jobId: "swap", kind: .claudeCode, executableOverride: cli.path,
                                            prompt: "fixture", workDir: home.path, readOnlyFolders: [])
-        #expect(!login.installed(cli.path))
+        #expect(login.installed(cli.path))
         #expect(output.text == "restricted")
     }
 
@@ -378,7 +378,7 @@ struct CLISDKAdapterTests {
         #expect(result.exitCode == 127)
     }
 
-    @Test func interactiveClaudeLoginFromGUI() async throws {
+    @Test func confinedClaudeSkipsShellStartup() async throws {
         let fm = FileManager.default
         let home = fm.temporaryDirectory.appendingPathComponent("Synthetic user " + UUID().uuidString)
         defer { try? fm.removeItem(at: home) }
@@ -401,10 +401,10 @@ struct CLISDKAdapterTests {
         try """
         #!/bin/sh
         [ "$USER/$LOGNAME/$SHELL" = "fixture/fixture//bin/zsh" ] || exit 50
-        [ "$CLAUDE_CONFIG_DIR" = "$HOME/custom config" ] || exit 51
+        [ -z "$CLAUDE_CONFIG_DIR" ] || exit 51
         [ "$(command -v node)" = "$HOME/.nvm/versions/node/v22.1.0/bin/node" ] || exit 52
         [ -z "$ANTHROPIC_API_KEY$CLAUDE_CODE_OAUTH_TOKEN$OTHER_SECRET$FIXTURE_LOGIN" ] || exit 53
-        case "$PATH" in *profile-bin*) ;; *) exit 54;; esac
+        case "$PATH" in *profile-bin*) exit 54;; esac
         echo '{"type":"error","error":{"type":"authentication_error","message":"synthetic"}}'
         sleep 0.2
         echo '{"type":"result","is_error":true,"result":"synthetic"}'
@@ -439,8 +439,8 @@ struct CLISDKAdapterTests {
         #expect(entries.first?.event.frame == .error)
         #expect(entries.last?.event.pairedNode == true)
         #expect(entries.first?.event.reason == .authentication)
-        #expect(entries.last?.event.reason == .login_shell)
-        #expect(entries.last?.event.customConfig == true)
+        #expect(entries.last?.event.reason == .login_fallback)
+        #expect(entries.last?.event.customConfig == false)
         let logs = String(describing: try db.recentLogs())
         #expect(!logs.contains("synthetic") && !logs.contains(home.path))
     }
@@ -546,6 +546,9 @@ struct CLISDKAdapterTests {
         }
         let alias = root.appendingPathComponent("redirected")
         try fm.createSymbolicLink(at: alias, withDestinationURL: root)
+        await #expect(throws: LocalAgentError.self) {
+            _ = try await run(kind: .claudeCode, script: "exit 0", readWrite: [alias.path])
+        }
         let rw = canonicalFilesystemPath(writable.path)
         let ro = canonicalFilesystemPath(protected.path)
         let (result, _) = try await run(kind: .claudeCode, script: """
@@ -557,7 +560,7 @@ struct CLISDKAdapterTests {
         if (echo bad > "$2/repo/Package.swift"); then exit 44; fi
         if (echo bad > "$2/repo/new"); then exit 45; fi
         echo '{"type":"result","is_error":false,"result":"ok"}'
-        """, readOnly: [ro], readWrite: [rw, rw, rw + "/missing", alias.path])
+        """, readOnly: [ro], readWrite: [rw, rw, rw + "/missing"])
         #expect(result.text == "ok")
     }
 

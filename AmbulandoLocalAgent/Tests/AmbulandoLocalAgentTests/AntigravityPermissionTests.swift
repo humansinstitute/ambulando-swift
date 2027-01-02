@@ -6,6 +6,8 @@ struct AntigravityPermissionTests {
     @Test func trustedDefault() throws {
         var config = ProviderConfiguration(mode: .byoCLISDK)
         config.cliKind = .antigravity
+        #expect(!config.implicitAntigravityApproval(jobKind: "chat", remote: false, trustedTrigger: true))
+        config.unrestrictedLocalExecution = true
         #expect(config.implicitAntigravityApproval(jobKind: "chat", remote: false, trustedTrigger: true))
         #expect(!config.implicitAntigravityApproval(jobKind: "chat", remote: true, trustedTrigger: true))
         #expect(!config.implicitAntigravityApproval(jobKind: "chat", remote: false, trustedTrigger: false))

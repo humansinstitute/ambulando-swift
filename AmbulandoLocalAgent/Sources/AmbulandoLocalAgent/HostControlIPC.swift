@@ -448,6 +448,10 @@ public final class HostControlServer: @unchecked Sendable {
                 try await engine.replaceProvider(update)
                 return (200, encodeJSON(update.next))
 
+            case ("POST", "/v1/folder-access"):
+                try await engine.setUnrestrictedAccess(decoder.decode(Bool.self, from: body))
+                return (200, encodeJSON(true))
+
             case ("POST", "/v1/provider"):
                 let cfg = try decoder.decode(ProviderConfiguration.self, from: body)
                 try await engine.setProviderConfig(cfg)
@@ -744,6 +748,10 @@ public actor LocalAgentHostClient {
 
     public func setDefaultDirectory(_ path: String) async throws {
         _ = try await send("POST", path: "/v1/default-directory", body: try JSONEncoder().encode([path]), as: [String].self)
+    }
+
+    public func setUnrestrictedAccess(_ enabled: Bool) async throws {
+        _ = try await send("POST", path: "/v1/folder-access", body: JSONEncoder().encode(enabled), as: Bool.self)
     }
 
     public func setFolders(_ grants: [FolderGrant]) async throws {

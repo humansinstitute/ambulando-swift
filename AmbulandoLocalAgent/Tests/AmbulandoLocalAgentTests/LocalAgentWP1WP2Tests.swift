@@ -628,7 +628,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
                 return .json(500, [:])
             }
         }
-        let paths = PiDurablePaths(nodeExecutable: node, workerScript: fixture, hostPrivateRoot: host)
+        let paths = PiDurablePaths(nodeExecutable: node, workerScript: fixture, hostPrivateRoot: host, runtimeDirectory: runtime.runtimeDirectory)
         let engine = try LocalAgentHostEngine(privateRoot: host, secretStore: InMemorySecretStore(), piPaths: paths)
         var config = ProviderConfiguration(
             mode: .managedTinfoil, modelId: "fixture-alternate-model", tinfoilRelayOrigin: relay.baseURL,
@@ -687,7 +687,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
             process.stdin.destroy();
         });
         """.write(to: fixture, atomically: true, encoding: .utf8)
-        let paths = PiDurablePaths(nodeExecutable: runtime.nodeExecutable, workerScript: fixture, hostPrivateRoot: host)
+        let paths = PiDurablePaths(nodeExecutable: runtime.nodeExecutable, workerScript: fixture, hostPrivateRoot: host, runtimeDirectory: runtime.runtimeDirectory)
         let engine = try LocalAgentHostEngine(privateRoot: host, secretStore: InMemorySecretStore(), piPaths: paths)
         var authorized = ProviderConfiguration(
             mode: .managedTinfoil, modelId: "fixture", tinfoilRelayOrigin: "http://127.0.0.1:1",
@@ -717,7 +717,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
             }
             return .json(402, ["error": "insufficient_credit", "message": "FAKE-SECRET /Users/private"])
         }
-        let paths = PiDurablePaths(nodeExecutable: runtime.nodeExecutable, workerScript: fixture, hostPrivateRoot: host)
+        let paths = PiDurablePaths(nodeExecutable: runtime.nodeExecutable, workerScript: fixture, hostPrivateRoot: host, runtimeDirectory: runtime.runtimeDirectory)
         let engine = try LocalAgentHostEngine(privateRoot: host, secretStore: InMemorySecretStore(), piPaths: paths)
         var authorized = ProviderConfiguration(
             mode: .managedTinfoil, modelId: "fixture-alternate-model", tinfoilRelayOrigin: relay.baseURL,
@@ -968,6 +968,13 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         XCTAssertEqual(state.folders.first?.canonicalPath, canonicalFilesystemPath(folder.path))
         XCTAssertEqual(state.internet.mode, .days7)
         XCTAssertTrue(state.health.internetAllowed)
+        XCTAssertFalse(state.provider.unrestrictedLocalExecution)
+        try await client.setUnrestrictedAccess(true)
+        state = try await client.state()
+        XCTAssertTrue(state.provider.unrestrictedLocalExecution)
+        try await client.setUnrestrictedAccess(false)
+        state = try await client.state()
+        XCTAssertFalse(state.provider.unrestrictedLocalExecution)
         XCTAssertEqual(state.provider.modelId, "example/model")
         XCTAssertTrue(state.openRouterKeyStored)
         XCTAssertTrue(state.bindings.isEmpty)
