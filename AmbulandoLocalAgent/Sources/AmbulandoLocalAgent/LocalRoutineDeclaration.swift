@@ -305,7 +305,8 @@ extension LocalAgentRegistry {
                 targetChannel = scope.channel
                 targetThread = replyToThreadId
                 let mentionType = initiatorNpub == scope.owner ? "person" : "agent"
-                let label = initiatorNpub == scope.owner ? "Owner" : "Initiator"
+                let fallbackLabel = initiatorNpub == scope.owner ? "Owner" : "Initiator"
+                let label = await engine.nstackClient.memberDisplayName(binding: binding, npub: initiatorNpub) ?? fallbackLabel
                 mentions = [["type": mentionType, "npub": initiatorNpub, "label": label]]
                 let tag = "@[\(label)](mention:\(mentionType):\(initiatorNpub))"
                 outboundBody = body.contains(initiatorNpub) ? body : "\(tag)\n\n\(body)"

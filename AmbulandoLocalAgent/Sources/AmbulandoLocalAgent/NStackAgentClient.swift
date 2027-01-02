@@ -875,6 +875,36 @@ public actor NStackAgentClient {
                    meta?["ambulando_local_agent_delivery_id"] as? String == deliveryId
         }
     }
+
+    /// Best-effort display label lookup for a workspace member npub (used for human-readable @mentions).
+    public func memberDisplayName(binding: WorkspaceEnrollmentBinding, npub: String) async -> String? {
+        guard NostrKeys.isValidNpub(npub),
+              let data = try? await executeJSON(
+                  binding: binding,
+                  method: "GET",
+                  pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/members"
+              ),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let members = obj["members"] as? [[String: Any]] else {
+            return nil
+        }
+        for row in members {
+            let actor = (row["actor"] as? [String: Any]) ?? row
+            guard actor["npub"] as? String == npub else { continue }
+            let raw = (actor["display_name"] as? String)
+                ?? (actor["label"] as? String)
+                ?? (actor["name"] as? String)
+                ?? ""
+            let cleaned = raw
+                .replacingOccurrences(of: "[", with: "")
+                .replacingOccurrences(of: "]", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty {
+                return String(cleaned.prefix(64))
+            }
+        }
+        return nil
+    }
 }
 
 extension NStackAgentClient {

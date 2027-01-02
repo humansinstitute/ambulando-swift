@@ -268,5 +268,67 @@ extension RoutineDefinitionTests {
     schedule.weekdays = []
     XCTAssertTrue(schedule.upcoming(after: monday).isEmpty)
   }
+
+  func testAllowedStartersAndFlatRoutineInputsRoundTrip() throws {
+    let all = try fixture()
+    let channel = try XCTUnwrap(all["channel_id"]?.text)
+    let rick = try XCTUnwrap(all["agents"]?["rick"]?.text)
+    let brick = try XCTUnwrap(all["agents"]?["brick"]?.text)
+    var draft = try RoutineDefinition.fromEditionPayload(
+      XCTUnwrap(all["simple_daily_v1"]?["payload"]), channelId: channel)
+    draft.scheduleEnabled = false
+
+    // Empty allowedStarters omits the key cleanly.
+    XCTAssertTrue(draft.allowedStarters.isEmpty)
+    XCTAssertNil(draft.manualTriggerConfig["allowed_starters"])
+
+    // Adding duplicate / unsorted npubs normalizes to unique sorted array.
+    draft.allowedStarters = [rick, brick, rick]
+    XCTAssertEqual(draft.allowedStarters, [brick, rick].sorted())
+    XCTAssertTrue(draft.validate().filter { $0.severity == .error }.isEmpty)
+
+    // Invalid or > 32 allowed_starters fail validation.
+    draft.manualTriggerConfig["allowed_starters"] = .array([.string("not-an-npub")])
+    XCTAssertTrue(draft.validate().contains { $0.id == "starters.invalid" })
+    draft.manualTriggerConfig["allowed_starters"] = .array(Array(repeating: .string(rick), count: 33))
+    XCTAssertTrue(draft.validate().contains { $0.id == "starters.limit" })
+
+    // Restore valid starters and add flat Routine inputs.
+    draft.allowedStarters = [rick]
+    XCTAssertNil(draft.addRoutineInput("Invalid Key"))
+    XCTAssertEqual(draft.addRoutineInput("brief"), "brief")
+    XCTAssertNil(draft.addRoutineInput("brief"))
+    XCTAssertEqual(draft.addRoutineInput("branch"), "branch")
+    XCTAssertEqual(draft.inputs, ["brief", "branch"])
+    // Entry step automatically receives new Routine inputs.
+    XCTAssertTrue(draft.steps[0].isReceivingRoutineInput("brief"))
+    XCTAssertTrue(draft.steps[0].isReceivingRoutineInput("branch"))
+
+    // Follow-up step can toggle a Routine input independently.
+    draft.addAgentStep(agentNpub: brick, after: [draft.steps[0].stepKey])
+    draft.steps[1].prompt = "Review the branch."
+    XCTAssertFalse(draft.steps[1].isReceivingRoutineInput("branch"))
+    draft.steps[1].setRoutineInput("branch", enabled: true)
+    XCTAssertTrue(draft.steps[1].isReceivingRoutineInput("branch"))
+
+    let compiled = try draft.compile(propose: true)
+    let reloaded = try RoutineDefinition.fromEditionPayload(compiled.payload, channelId: channel)
+    XCTAssertEqual(reloaded.allowedStarters, [rick])
+    XCTAssertEqual(reloaded.inputs, ["brief", "branch"])
+    XCTAssertTrue(reloaded.steps[0].isReceivingRoutineInput("brief"))
+    XCTAssertTrue(reloaded.steps[1].isReceivingRoutineInput("branch"))
+
+    // Removing a Routine input cleans step references cleanly without leaving errors.
+    var edited = reloaded
+    edited.removeRoutineInput("branch")
+    XCTAssertEqual(edited.inputs, ["brief"])
+    XCTAssertFalse(edited.steps[0].isReceivingRoutineInput("branch"))
+    XCTAssertFalse(edited.steps[1].isReceivingRoutineInput("branch"))
+    XCTAssertTrue(edited.validate().filter { $0.severity == .error }.isEmpty)
+
+    // Clearing allowedStarters removes the key from manualTriggerConfig.
+    edited.allowedStarters = []
+    XCTAssertNil(edited.manualTriggerConfig["allowed_starters"])
+  }
 }
 #endif

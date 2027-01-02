@@ -670,4 +670,29 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(server.action, "claim")
         do { try await set(true); XCTFail("resurrected archive") } catch {}
     }
+
+    func testPublishRoutineEditionDeclarationSignsV1AndIsIdempotent() async throws {
+        let server = Server()
+        let runtime = try await runtime(server)
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/routine-v6-canonical.json")
+        var fields = try XCTUnwrap(CoreJSON.parse(Data(contentsOf: url))["simple_daily_v1"]?["payload"]?.fields)
+        fields["routine_id"] = .string(server.routine)
+        server.edition = .object(fields)
+        let validate: RoutineLibrary.Validator = { bytes, _, _, channel, _, _ in
+            _ = try RoutineDefinition.fromEditionPayload(CoreJSON.parse(bytes), channelId: channel)
+        }
+        let library = try await runtime.routineLibrary(validate: validate)
+        let proposal = try XCTUnwrap(library.proposals.values.first)
+
+        try await runtime.publishRoutineEditionDeclaration(proposal)
+        let published = try XCTUnwrap(server.declaration)
+        let parsed = try CoreJSON.parse(Data(published.utf8))
+        XCTAssertEqual(parsed["routine_id"]?.text, server.routine)
+        XCTAssertEqual(parsed["version_id"]?.text, proposal.version)
+        XCTAssertEqual(parsed["owner_proof"]?["kind"]?.number, 27187)
+
+        // Calling again for the same edition is idempotent and does not re-insert.
+        try await runtime.publishRoutineEditionDeclaration(proposal)
+        XCTAssertEqual(server.declaration, published)
+    }
 }

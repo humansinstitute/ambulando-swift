@@ -226,6 +226,32 @@ public struct RoutineStepDraft: Equatable, Sendable, Identifiable {
     }
   }
 
+  public func isReceivingRoutineInput(_ key: String) -> Bool {
+    inputs.values.contains("input.\(key)")
+  }
+
+  public mutating func setRoutineInput(_ key: String, enabled: Bool) {
+    let token = "input.\(key)"
+    if enabled {
+      if !inputs.values.contains(token) {
+        let baseKey = RoutineDefinition.isValidIdentifier(key)
+          ? key
+          : RoutineDefinition.sanitizeIdentifier("input_\(key)", fallback: "input_val")
+        var candidate = baseKey
+        var suffix = 2
+        while inputs[candidate] != nil {
+          candidate = RoutineDefinition.sanitizeIdentifier("\(baseKey)_\(suffix)", fallback: "input_\(suffix)")
+          suffix += 1
+        }
+        inputs[candidate] = token
+      }
+    } else {
+      for (inputKey, value) in inputs where value == token {
+        inputs.removeValue(forKey: inputKey)
+      }
+    }
+  }
+
   public var listSources: [String] {
     let schema = expectedData?.effectiveSchema?.fields
     if schema?["type"]?.text == "array" { return [stepKey] }
@@ -484,6 +510,27 @@ public struct RoutineDefinition: Equatable, Sendable {
     let target = index + direction
     guard steps.indices.contains(target) else { return }
     steps.swapAt(index, target)
+  }
+
+  @discardableResult
+  public mutating func addRoutineInput(_ raw: String) -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard Self.isValidIdentifier(trimmed), !inputs.contains(trimmed) else { return nil }
+    inputs.append(trimmed)
+    for i in steps.indices where steps[i].kind == "agent" && steps[i].dependsOn.isEmpty {
+      steps[i].setRoutineInput(trimmed, enabled: true)
+    }
+    return trimmed
+  }
+
+  public mutating func removeRoutineInput(_ key: String) {
+    inputs.removeAll { $0 == key }
+    for i in steps.indices {
+      steps[i].setRoutineInput(key, enabled: false)
+    }
+    if hasExplicitOutputs {
+      outputs = outputs.filter { $0.value != "input.\(key)" }
+    }
   }
 
   public mutating func cleanBrokenReferences() {
@@ -756,6 +803,20 @@ public struct RoutineDefinition: Equatable, Sendable {
       err("inputs.invalid", "Routine inputs must be unique lowercase identifiers.")
     }
 
+    if let rawStarters = manualTriggerConfig["allowed_starters"] {
+      if case .array(let items) = rawStarters, items.count <= 32 {
+        var seenStarters = Set<String>()
+        for item in items {
+          guard let npub = item.text, NostrKeys.isValidNpub(npub), seenStarters.insert(npub).inserted else {
+            err("starters.invalid", "Allowed starters must be unique valid agent npubs.")
+            break
+          }
+        }
+      } else {
+        err("starters.limit", "Allowed starters can list at most 32 valid agent npubs.")
+      }
+    }
+
     var seenKeys = Set<String>()
     if postScheduledResults && !steps.contains(where: {
       $0.stepKey == finalAnswerStep && $0.kind == "agent" && $0.extraConfig["provider"] == nil
@@ -931,6 +992,17 @@ public struct RoutineDefinition: Equatable, Sendable {
   public var postScheduledResults: Bool {
     get { manualTriggerConfig["post_to_chat"] == .bool(true) }
     set { manualTriggerConfig["post_to_chat"] = .bool(newValue) }
+  }
+
+  public var allowedStarters: [String] {
+    get {
+      manualTriggerConfig["allowed_starters"]?.values?.compactMap(\.text) ?? []
+    }
+    set {
+      var seen = Set<String>()
+      let cleaned = newValue.filter { NostrKeys.isValidNpub($0) && seen.insert($0).inserted }.sorted()
+      manualTriggerConfig["allowed_starters"] = cleaned.isEmpty ? nil : .array(cleaned.map(CoreJSON.string))
+    }
   }
 
   public var outputStepID: String {

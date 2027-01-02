@@ -13,6 +13,7 @@ struct MacRoutineBuilder: View {
 
   @State private var draft: RoutineDefinition
   @State private var inventory: [MemberRecord] = []
+  @State private var workspaceAgents: [MemberRecord] = []
   @State private var inventoryDevice = ""
   private var agents: [MemberRecord] {
     inventoryDevice == draft.assignedDeviceId && activeDevices.contains(where: { $0.id == inventoryDevice })
@@ -22,6 +23,8 @@ struct MacRoutineBuilder: View {
   @State private var ready = false
   @State private var saving = false
   @State private var saveError = ""
+  @State private var newInputKey = ""
+  @State private var inputKeyError = ""
   @State private var cancellationRequired = false
   @State private var confirmCancellation = false
   @State private var assignmentHead: CoreJSON?
@@ -71,7 +74,18 @@ struct MacRoutineBuilder: View {
   }
 
   private var agentNames: [String: String] {
-    Dictionary(agents.map { ($0.npub, $0.label) }, uniquingKeysWith: { first, _ in first })
+    var names = Dictionary(workspaceAgents.map { ($0.npub, $0.label) }, uniquingKeysWith: { first, _ in first })
+    for member in agents { names[member.npub] = member.label }
+    return names
+  }
+
+  private var starterOptions: [(npub: String, label: String)] {
+    var list = workspaceAgents.map { (npub: $0.npub, label: $0.label) }
+    let known = Set(list.map(\.npub))
+    for npub in draft.allowedStarters where !known.contains(npub) {
+      list.append((npub: npub, label: String(npub.prefix(16)) + "…"))
+    }
+    return list
   }
 
   private var validationIssues: [RoutineValidationIssue] {
@@ -203,6 +217,11 @@ struct MacRoutineBuilder: View {
     .task {
       selectedScope = allChannels.first { $0.id == draft.channelId }?.scopeId ?? ""
       if !channels.contains(where: { $0.id == draft.channelId }) { draft.channelId = "" }
+      if let store = model.store {
+        workspaceAgents = ((try? await store.reader.members(workspaceId: scope.workspaceId)) ?? [])
+          .filter { $0.kind == "agent" }
+          .sorted { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
+      }
     }
   }
 
@@ -422,14 +441,80 @@ struct MacRoutineBuilder: View {
             .font(.caption)
             .foregroundStyle(.orange)
         }
-        if !draft.inputs.isEmpty || draft.hasExplicitOutputs {
-          Text("Preserves declared routine inputs (\(draft.inputs.count)) and outputs (\(draft.outputs.count)).")
+        Divider()
+        routineInputsSection
+        if draft.hasExplicitOutputs {
+          Text("Preserves explicit routine outputs (\(draft.outputs.count)).")
             .font(.caption)
             .foregroundStyle(.secondary)
         }
       }
       .padding(6)
     }
+  }
+
+  private var routineInputsSection: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text("Routine inputs (optional)")
+        .font(.caption.bold())
+        .foregroundStyle(.secondary)
+      Text("Plain input keys passed when starting this Routine (e.g. brief, branch, task_id).")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+      if !draft.inputs.isEmpty {
+        FlowLayout(spacing: 6) {
+          ForEach(draft.inputs, id: \.self) { key in
+            HStack(spacing: 4) {
+              Text(key).font(.caption.monospaced())
+              Button {
+                draft.removeRoutineInput(key)
+                inputKeyError = ""
+              } label: {
+                Image(systemName: "xmark.circle.fill")
+                  .font(.caption)
+              }
+              .buttonStyle(.plain)
+              .help("Remove input \(key)")
+              .accessibilityIdentifier("routine.builder.input.remove." + key)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.accentColor.opacity(0.12), in: Capsule())
+          }
+        }
+      }
+      HStack(spacing: 8) {
+        TextField("Add input key (e.g. brief)", text: $newInputKey)
+          .textFieldStyle(.roundedBorder)
+          .onSubmit { addRoutineInputKey() }
+          .accessibilityIdentifier("routine.builder.inputField")
+        Button("Add") { addRoutineInputKey() }
+          .disabled(newInputKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+          .accessibilityIdentifier("routine.builder.addInput")
+      }
+      if !inputKeyError.isEmpty {
+        Text(inputKeyError)
+          .font(.caption)
+          .foregroundStyle(.red)
+      }
+    }
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("routine.builder.inputs")
+  }
+
+  private func addRoutineInputKey() {
+    let trimmed = newInputKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    if draft.inputs.contains(trimmed) {
+      inputKeyError = "Input '\(trimmed)' is already listed."
+      return
+    }
+    guard draft.addRoutineInput(trimmed) != nil else {
+      inputKeyError = "Use lowercase letters, numbers, and underscores starting with a letter (e.g. brief, task_id)."
+      return
+    }
+    newInputKey = ""
+    inputKeyError = ""
   }
 
   @State private var customInterval = false
@@ -597,6 +682,9 @@ struct MacRoutineBuilder: View {
             .foregroundStyle(.secondary)
         }
 
+        Divider()
+        allowedStartersSection
+
         if !draft.extraTriggers.isEmpty {
           HStack(spacing: 6) {
             Image(systemName: "lock.shield").foregroundStyle(.secondary)
@@ -611,6 +699,46 @@ struct MacRoutineBuilder: View {
       }
       .padding(6)
     }
+  }
+
+  private var allowedStartersSection: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Label("Allowed starters", systemImage: "person.badge.key")
+        .font(.subheadline.bold())
+      Text("Owner is always allowed. Select workspace agents authorised to start this Routine remotely.")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+      if starterOptions.isEmpty {
+        Text("No workspace agents available yet.")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      } else {
+        FlowLayout(spacing: 10) {
+          ForEach(starterOptions, id: \.npub) { option in
+            let selected = draft.allowedStarters.contains(option.npub)
+            Toggle(option.label, isOn: Binding(
+              get: { selected },
+              set: { enabled in
+                var current = draft.allowedStarters
+                if enabled {
+                  if !current.contains(option.npub), current.count < 32 {
+                    current.append(option.npub)
+                  }
+                } else {
+                  current.removeAll { $0 == option.npub }
+                }
+                draft.allowedStarters = current
+              }
+            ))
+            .toggleStyle(.checkbox)
+            .disabled(!selected && draft.allowedStarters.count >= 32)
+            .accessibilityIdentifier("routine.builder.allowedStarter." + option.npub)
+          }
+        }
+      }
+    }
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("routine.builder.allowedStarters")
   }
 
   @ViewBuilder
@@ -723,6 +851,37 @@ struct MacRoutineBuilder: View {
 
           if ready && agents.isEmpty {
             Text(localDevice.isEmpty || localDevice != draft.assignedDeviceId ? "Open this Routine on its enrolled Mac to verify agents." : "Enable an agent for this workspace in Agent Host, then reopen the Routine.").font(.caption).foregroundStyle(.orange)
+          }
+
+          if !draft.inputs.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+              Text("Routine inputs passed to this step")
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+              FlowLayout(spacing: 6) {
+                ForEach(draft.inputs, id: \.self) { inputKey in
+                  let active = current.isReceivingRoutineInput(inputKey)
+                  Button {
+                    var updated = step.wrappedValue
+                    updated.setRoutineInput(inputKey, enabled: !active)
+                    step.wrappedValue = updated
+                  } label: {
+                    HStack(spacing: 4) {
+                      Image(systemName: active ? "checkmark.circle.fill" : "circle")
+                      Text("input.\(inputKey)")
+                    }
+                    .font(.caption.monospaced())
+                  }
+                  .buttonStyle(.bordered)
+                  .tint(active ? .accentColor : .secondary)
+                  .controlSize(.small)
+                  .accessibilityIdentifier("routine.builder.step.routineInput.\(current.stepKey).\(inputKey)")
+                }
+              }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
           }
 
           if !otherSteps.isEmpty {
@@ -975,11 +1134,21 @@ struct MacRoutineBuilder: View {
         }
         Divider()
 
+        let starterLabels = draft.allowedStarters.map { agentNames[$0] ?? String($0.prefix(12)) + "…" }
+        let triggerSubtitle = starterLabels.isEmpty
+          ? deviceLabel
+          : deviceLabel + " · Starters: Owner, " + starterLabels.joined(separator: ", ")
         previewNode(
           title: draft.scheduleEnabled ? draft.schedule.displaySummary : "Manual trigger",
-          subtitle: deviceLabel,
+          subtitle: triggerSubtitle,
           accent: false
         )
+        if !draft.inputs.isEmpty {
+          Text("Inputs: " + draft.inputs.joined(separator: ", "))
+            .font(.caption.monospaced())
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
 
         if !cyclic.isEmpty {
           Label("Dependency cycle: \(cyclic.joined(separator: ", "))", systemImage: "exclamationmark.triangle.fill")
@@ -1227,20 +1396,33 @@ struct MacRoutineBuilder: View {
           validate: MacRoutineExecution.validator)
         guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
         var outcome = ""
-        if propose && !isEditing && toSave.scheduleEnabled {
-          outcome = "Paused. Choose Enable on the selected Mac to start scheduled runs."
-        } else if propose, !toSave.assignedDeviceId.isEmpty,
-          toSave.assignedDeviceId == localDevice || (isEditing && initial?.assignedDeviceId == toSave.assignedDeviceId) {
+        if propose, !toSave.assignedDeviceId.isEmpty {
+          let needsLocalPrep = !( !isEditing && toSave.scheduleEnabled )
+            && (toSave.assignedDeviceId == localDevice || (isEditing && initial?.assignedDeviceId == toSave.assignedDeviceId))
+          if !isEditing && toSave.scheduleEnabled {
+            outcome = "Paused. Choose Enable on the selected Mac to start scheduled runs."
+          }
           do {
             let library = try await runtime.routineLibrary(validate: MacRoutineExecution.validator)
             guard let proposal = library.proposals[receipt.versionId], proposal.digest == receipt.digest,
               proposal.payload["routine_id"]?.text == receipt.routineId,
               proposal.payload["assigned_device_id"]?.text == toSave.assignedDeviceId,
               proposal.channel == toSave.channelId else { throw FreshCoreError("edition_changed") }
-            _ = try await runtime.routineExecution(proposal, assigning: false,
-              prepareLocal: MacRoutineExecution.localCheck(target, model, allowRequest: isEditing), validate: MacRoutineExecution.validator)
-            outcome = toSave.assignedDeviceId == localDevice
-              ? "Assigned to this Mac. Use Run when ready." : "Device assignment preserved. Use Run to request execution."
+            if model.fixture == nil {
+              do {
+                try await runtime.publishRoutineEditionDeclaration(proposal)
+              } catch let err as FreshCoreError where err.code == "routine_profile_unavailable" {
+                // Workspace has not enabled profile v10 yet; continue with legacy assignment path.
+              }
+            }
+            if needsLocalPrep {
+              _ = try await runtime.routineExecution(proposal, assigning: false,
+                prepareLocal: MacRoutineExecution.localCheck(target, model, allowRequest: isEditing), validate: MacRoutineExecution.validator)
+              outcome = toSave.assignedDeviceId == localDevice
+                ? "Assigned to this Mac. Use Run when ready." : "Device assignment preserved. Use Run to request execution."
+            } else if outcome.isEmpty {
+              outcome = "Signed edition published for the selected Mac."
+            }
           } catch {
             outcome = "Setup incomplete. " + MacRoutineExecution.message(error)
           }

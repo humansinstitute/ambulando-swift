@@ -588,6 +588,14 @@ final class RoutineStartReceiverTests: XCTestCase {
                     "results": results,
                 ]))
             }
+            if path == "/api/v4/flightdeck-pg/workspaces/\(workspace)/members" {
+                return (200, try JSONSerialization.data(withJSONObject: [
+                    "members": [
+                        ["actor": ["actor_id": UUID().uuidString.lowercased(), "kind": "agent", "npub": rick.identity.npub, "display_name": "Rick"]],
+                        ["actor": ["actor_id": UUID().uuidString.lowercased(), "kind": "human", "npub": owner.identity.npub, "display_name": "Pete"]],
+                    ],
+                ]))
+            }
             if path == "/api/v4/flightdeck-pg/workspaces/\(workspace)/scopes/\(scopeId)/channels" {
                 let body = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? RoutineObject)
                 let participants = (body["participant_npubs"] as? [String]) ?? []
@@ -678,6 +686,8 @@ final class RoutineStartReceiverTests: XCTestCase {
         XCTAssertEqual(messages[0].body["thread_id"] as? String, threadId)
         let sentMentions = try XCTUnwrap(messages[0].body["mentions"] as? [[String: String]])
         XCTAssertEqual(sentMentions.first?["npub"], rick.identity.npub)
+        XCTAssertEqual(sentMentions.first?["label"], "Rick")
+        XCTAssertTrue((messages[0].body["body"] as? String)?.contains("@[Rick](mention:agent:\(rick.identity.npub))") == true)
 
         // Replaying the same occurrence_id does nothing.
         let replayOutcome = await registry.processRemoteStartRow(rickRow, engine: engine, binding: binding, machine: machine)

@@ -512,7 +512,8 @@ extension LocalAgentRegistry {
         guard (try? current()) == true, NostrKeys.isValidNpub(initiatorNpub) else { return }
         let safeError = String(SecretRedactor.redact(reason).trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))
         let mentionType = initiatorNpub == scope.owner ? "person" : "agent"
-        let label = initiatorNpub == scope.owner ? "Owner" : "Initiator"
+        let fallbackLabel = initiatorNpub == scope.owner ? "Owner" : "Initiator"
+        let label = await executor.nstackClient.memberDisplayName(binding: binding, npub: initiatorNpub) ?? fallbackLabel
         let summaryLines = [
             "Routine run failed.",
             "- `routine_id`: `\(scope.routine)`",

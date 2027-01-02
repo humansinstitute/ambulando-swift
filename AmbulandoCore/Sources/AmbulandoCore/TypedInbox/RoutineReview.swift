@@ -537,6 +537,37 @@ import RoutineStorage
       else { throw FreshCoreError("routine_write_unconfirmed") }
     }
 
+    /// Publishes (or verifies existing) owner-signed `routine_declarations` edition row for a
+    /// `nostr-v1` workspace device so headless `AmbulandoAgentHost` can verify remote starts.
+    public func publishRoutineEditionDeclaration(_ proposal: RoutineProposal) async throws {
+      guard proposal.scope == boundary.id, proposal.isCurrent,
+        let routine = proposal.payload["routine_id"]?.text,
+        let device = proposal.payload["assigned_device_id"]?.text
+      else { throw FreshCoreError("edition_changed") }
+      let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer)
+      let tables = TypedInboxTables(client: client, workspaceId: boundary.workspaceId,
+        appNpub: boundary.appNpub, profileVersion: 6, allowed: RoutineLibrary.names)
+      try await client.withTypedScope {
+        try await verifyRoutines(tables)
+        let members = try await TowerAPI(client: client).members(
+          workspaceId: boundary.workspaceId, appNpub: boundary.appNpub)
+        guard members.contains(where: {
+          $0.workspaceId == boundary.workspaceId && $0.kind == "human" && $0.npub == boundary.signerNpub
+        }) else { throw FreshCoreError("routine_scope_mismatch") }
+        let query = try CoreJSON.object(["intent": .object([
+          "action": .string("binding"), "channel_id": .string(proposal.channel), "binding_id": .string(device)
+        ])]).canonicalData()
+        let response = try await routinePost(query)
+        guard response.status == 200 else { throw await bindingFailure(id: device, status: response.status) }
+        let binding = try CoreJSON.parse(response.body)
+        guard binding["action"]?.text == "enroll", binding["binding_id"]?.text == device,
+          binding["channel_id"]?.text == proposal.channel,
+          binding["executor_id"]?.text == device, binding["device_suite"]?.text == "nostr-v1"
+        else { throw FreshCoreError("binding_mismatch") }
+        try await publishLocalDeclaration(proposal, routine: routine, client: client, manual: true)
+      }
+    }
+
     public func routineExecution(_ proposal: RoutineProposal, assigning: Bool, queuedManual: Bool = false, ownerManual: Bool = false,
       recoverUnassigned: Bool = false, freshSchedule: Bool = false, previewAssignment: Bool = false, replacing previous: String? = nil,
       prepareLocal: (@Sendable (CoreJSON) async throws -> Void)? = nil,
