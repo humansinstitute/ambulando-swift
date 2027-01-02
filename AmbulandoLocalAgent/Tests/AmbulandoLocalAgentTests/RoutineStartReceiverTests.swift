@@ -216,6 +216,13 @@ final class RoutineStartReceiverTests: XCTestCase {
         ))
     }
 
+    func testAutopilotReceiptCanonicalization() throws {
+        // Generated with expectedV2ReceiptContent at Autopilot 1bb46b0.
+        let content = try RoutineStartEnvelope.receiptContent(startEventId: String(repeating: "a", count: 64),
+            outcome: "completed", sealedAnswers: ["npub2": "ab/c", "npub1": "xyz+"], errorSummary: nil)
+        XCTAssertEqual(content, "ambulando.start.v2/completed/38a44ba1ef94312935800772993afcad4fe57d125a50818ae024e2a3e259fbb7")
+    }
+
     func testRoutineStartEnvelopeParsingAndHeadlessNIP44RoundTrip() throws {
         let owner = try Self.makeIdentity(seed: 21)
         let rick = try Self.makeIdentity(seed: 22)
@@ -460,6 +467,10 @@ final class RoutineStartReceiverTests: XCTestCase {
 
         final class ServerState: @unchecked Sendable {
             let lock = NSLock()
+            var unavailable = false
+            var blockTerminal = true
+            var blockDM = true
+            var blockPost = false
             var declarationRows: [String: RoutineObject] = [:]
             var postedMessages: [(channel: String, body: RoutineObject)] = []
             var dmChannelEnsuredFor: [[String]] = []
@@ -519,7 +530,18 @@ final class RoutineStartReceiverTests: XCTestCase {
                             "deleted_at": NSNull(), "state": "active"],
                 ]))
             }
+            if path.hasSuffix("/tables/routine_declarations/query") {
+                let query = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? RoutineObject)
+                let page = Int(query["after"] as? String ?? "0") ?? 0
+                let rows = serverState.lock.withLock { Array(serverState.declarationRows.values) }
+                let response: RoutineObject = ["rows": page < 10 ? [] : rows,
+                                               "has_more": page < 10, "after": String(page + 1)]
+                return (200, try JSONSerialization.data(withJSONObject: response))
+            }
             if path.contains("/tables/routine_declarations/rows/") {
+                if serverState.lock.withLock({ serverState.unavailable }) {
+                    return (503, Data("{}".utf8))
+                }
                 let key = url.lastPathComponent
                 let row = serverState.lock.withLock { serverState.declarationRows[key] }
                 guard let row else { return (404, Data("{\"code\":\"missing\"}".utf8)) }
@@ -536,6 +558,9 @@ final class RoutineStartReceiverTests: XCTestCase {
                     let data = op["data"] as? RoutineObject ?? [:]
                     if table == "routine_declarations", kind == "update" {
                         let expected = op["expected_row_version"] as? String ?? ""
+                        if expected == "2", serverState.lock.withLock({ serverState.blockTerminal }) {
+                            return (503, Data("{}".utf8))
+                        }
                         let updated: RoutineObject? = serverState.lock.withLock {
                             guard var current = serverState.declarationRows[key],
                                   (current["row_version"] as? String) == expected else { return nil }
@@ -573,6 +598,12 @@ final class RoutineStartReceiverTests: XCTestCase {
             if path.contains("/channels/") && path.hasSuffix("/messages") {
                 let parts = path.split(separator: "/").map(String.init)
                 let targetChannel = parts[parts.count - 2]
+                if targetChannel == channel, serverState.lock.withLock({ serverState.blockPost }) {
+                    return (503, Data("{}".utf8))
+                }
+                if targetChannel == dmChannelId, serverState.lock.withLock({ serverState.blockDM }) {
+                    return (503, Data("{}".utf8))
+                }
                 let body = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? RoutineObject)
                 serverState.lock.withLock { serverState.postedMessages.append((targetChannel, body)) }
                 return (200, try JSONSerialization.data(withJSONObject: [
@@ -608,9 +639,28 @@ final class RoutineStartReceiverTests: XCTestCase {
             replyTo: ["channel_id": channel, "thread_id": threadId]
         )
         serverState.lock.withLock { serverState.declarationRows[rickOcc] = rickRaw }
-        let rickOutcome = await registry.processRemoteStartRow(rickRow, engine: engine, binding: binding, machine: machine)
-        XCTAssertEqual(rickOutcome, "completed")
+        serverState.lock.withLock { serverState.unavailable = true }
+        let pending = await registry.processRemoteStartRow(rickRow, engine: engine, binding: binding, machine: machine)
+        XCTAssertNil(pending)
+        XCTAssertEqual(serverState.lock.withLock { serverState.declarationRows[rickOcc]?["payload"] as? String },
+                       rickRaw["payload"] as? String)
+        serverState.lock.withLock { serverState.unavailable = false }
+        // The start is on page eleven, beyond the old scan limit.
+        await registry.pollPendingRemoteRoutineStarts()
 
+        XCTAssertEqual(try engine.db.pendingRoutineDeliveries().count, 1)
+        XCTAssertEqual(serverState.lock.withLock { serverState.declarationRows[rickOcc]?["row_version"] as? String }, "2")
+        let reopened = try LocalAgentDatabase(path: engine.db.path)
+        XCTAssertEqual(try reopened.pendingRoutineDeliveries().count, 1)
+        serverState.lock.withLock { serverState.blockTerminal = false }
+        var changed = binding
+        changed.appNpub = owner.identity.npub
+        try engine.db.saveBinding(changed)
+        await registry.pollPendingRemoteRoutineStarts()
+        XCTAssertEqual(try reopened.pendingRoutineDeliveries().count, 1)
+        try engine.db.saveBinding(binding)
+        await registry.pollPendingRemoteRoutineStarts()
+        XCTAssertTrue(try engine.db.pendingRoutineDeliveries().isEmpty)
         let finalRow = try XCTUnwrap(serverState.lock.withLock { serverState.declarationRows[rickOcc] })
         XCTAssertEqual(finalRow["row_version"] as? String, "3")
         let finalEnv = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(try XCTUnwrap(finalRow["payload"] as? String).utf8)) as? RoutineObject)
@@ -644,12 +694,32 @@ final class RoutineStartReceiverTests: XCTestCase {
         serverState.lock.withLock { serverState.declarationRows[failOcc] = failRaw }
         let failOutcome = await registry.processRemoteStartRow(failRow, engine: engine, binding: binding, machine: machine)
         XCTAssertEqual(failOutcome, "failed")
+        XCTAssertEqual(try engine.db.pendingRoutineDeliveries().count, 1)
+        serverState.lock.withLock { serverState.blockDM = false }
+        await registry.pollPendingRemoteRoutineStarts()
+        XCTAssertTrue(try engine.db.pendingRoutineDeliveries().isEmpty)
         let dmEnsured = serverState.lock.withLock { serverState.dmChannelEnsuredFor }
-        XCTAssertEqual(dmEnsured.count, 1)
+        XCTAssertEqual(dmEnsured.count, 2)
         XCTAssertTrue(dmEnsured[0].contains(rick.identity.npub))
         let allMessages = serverState.lock.withLock { serverState.postedMessages }
         XCTAssertEqual(allMessages.last?.channel, dmChannelId)
         XCTAssertTrue((allMessages.last?.body["body"] as? String)?.contains("Routine run failed") == true)
+        // A failed completion post also needs a failure notice, even while the post awaits reconciliation.
+        let postOcc = UUID().uuidString.lowercased()
+        let (postRow, postRaw, _) = try Self.makeStartRow(
+            origin: origin, workspaceId: workspace, appNpub: app.identity.npub,
+            channelId: channel, scopeId: scopeId, routineId: routineId, versionId: versionId,
+            digest: approved.digest, bindingId: bindingId, occurrenceId: postOcc,
+            machinePubkeyHex: machine.publicKey, starterSecret: rick.secret,
+            inputsJSON: #"{"topic":"post-failure"}"#, postToChat: true
+        )
+        serverState.lock.withLock {
+            serverState.declarationRows[postOcc] = postRaw
+            serverState.blockPost = true
+        }
+        let postOutcome = await registry.processRemoteStartRow(postRow, engine: engine, binding: binding, machine: machine)
+        XCTAssertEqual(postOutcome, "failed")
+        XCTAssertEqual(serverState.lock.withLock { serverState.postedMessages.filter { $0.channel == dmChannelId }.count }, 2)
         try? await Task.sleep(for: .milliseconds(50))
     }
 }

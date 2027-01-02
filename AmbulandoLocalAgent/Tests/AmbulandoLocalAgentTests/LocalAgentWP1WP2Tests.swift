@@ -2550,7 +2550,7 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
         XCTAssertEqual(try engine.db.listBindings().first?.cursor, "advanced-by-poll")
     }
 
-    func testBindingsAreKeyedByAppToo() async throws {
+    func testChangingDefaultAppPreservesWorkspaceConsumerButInvalidatesOldAuthority() async throws {
         let (engine, root) = try makeEngine(); defer { try? FileManager.default.removeItem(at: root) }
         let agent = engine.identity.npub
         let subs = FakeSubscriptions()
@@ -2562,10 +2562,14 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
         let b = try await engine.enrollWorkspace(other)
         let again = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
 
-        XCTAssertNotEqual(a.id, b.id)
+        XCTAssertEqual(a.id, b.id)
+        XCTAssertEqual(a.consumerId, b.consumerId)
+        XCTAssertEqual(b.appNpub, other.appNpub)
+        XCTAssertFalse(a.sameAuthority(as: b))
+        XCTAssertEqual(again.appNpub, a.appNpub)
         XCTAssertEqual(again.id, a.id)
         XCTAssertEqual(again.consumerId, a.consumerId)
-        XCTAssertEqual(try engine.db.listBindings().count, 2)
+        XCTAssertEqual(try engine.db.listBindings().count, 1)
     }
 
     /// A Tower intake fake: one page of envelopes, a context per notification id, and the recorded acks.

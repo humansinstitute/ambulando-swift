@@ -309,6 +309,19 @@ public final class LocalAgentDatabase: @unchecked Sendable {
 
     // MARK: - Settings & Codable Preferences
 
+    func pendingRoutineDeliveries() throws -> [RoutinePendingDelivery] {
+        try withLock {
+            try rowsUnlocked("SELECT value FROM settings WHERE key GLOB 'routine_delivery:*'", []).compactMap { row in
+                guard let value = row["value"], let data = Data(base64Encoded: value) else { return nil }
+                return try? JSONDecoder().decode(RoutinePendingDelivery.self, from: data)
+            }
+        }
+    }
+
+    func removeRoutinePendingDelivery(_ key: String) throws {
+        try withLock { try executeUnlocked("DELETE FROM settings WHERE key = ? AND key GLOB 'routine_delivery:*'", [key]) }
+    }
+
     public func getSetting(_ key: String) throws -> String? {
         try withLock {
             try rowsUnlocked("SELECT value FROM settings WHERE key=?", [key]).first?["value"]

@@ -104,7 +104,6 @@ struct NStackSchemaView: View {
                             else {
                                 #if os(macOS)
                                 ui?.agentDefinitions.requestRefresh(workspaceId: target.boundary.workspaceId)
-                                await MacRoutineExecution.receiver.notifyEligibilityChanged(boundary: target.boundary)
                                 #endif
                             }
                             attempt += 1

@@ -379,24 +379,19 @@ extension NStackAgentClient {
         return response
     }
 
-    func listRoutineDeclarations(
-        binding: WorkspaceEnrollmentBinding,
+    func routineDeclarationPage(
+        binding: WorkspaceEnrollmentBinding, after: String?,
         current: @Sendable () throws -> Bool
-    ) async throws -> [RoutineDeclarationRow] {
-        var rows = [RoutineDeclarationRow]()
-        var after: String?
-        for _ in 0..<10 {
-            var query: RoutineObject = ["limit": 100]
-            if let after { query["after"] = after }
-            let reply = try await v10RoutineRequest(binding: binding, path: "/tables/routine_declarations/query",
-                                                    body: query, current: current)
-            guard let page = reply["rows"] as? [RoutineObject] else { throw RoutineError.writeUnconfirmed }
-            rows.append(contentsOf: page.compactMap(RoutineDeclarationRow.init(raw:)))
-            if reply["has_more"] as? Bool != true { break }
-            guard let next = reply["after"] as? String, !next.isEmpty else { break }
-            after = next
-        }
-        return rows
+    ) async throws -> (rows: [RoutineDeclarationRow], next: String?) {
+        var query: RoutineObject = ["limit": 100]
+        if let after { query["after"] = after }
+        let reply = try await v10RoutineRequest(binding: binding, path: "/tables/routine_declarations/query",
+                                                body: query, current: current)
+        guard let page = reply["rows"] as? [RoutineObject] else { throw RoutineError.writeUnconfirmed }
+        let rows = page.compactMap(RoutineDeclarationRow.init(raw:))
+        guard reply["has_more"] as? Bool == true else { return (rows, nil) }
+        guard let next = reply["after"] as? String, !next.isEmpty else { throw RoutineError.writeUnconfirmed }
+        return (rows, next)
     }
 
     func readRoutineRecord(
@@ -518,7 +513,6 @@ extension LocalAgentRegistry {
         let safeError = String(SecretRedactor.redact(reason).trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))
         let mentionType = initiatorNpub == scope.owner ? "person" : "agent"
         let label = initiatorNpub == scope.owner ? "Owner" : "Initiator"
-        let tag = "@[\(label)](mention:\(mentionType):\(initiatorNpub))"
         let summaryLines = [
             "Routine run failed.",
             "- `routine_id`: `\(scope.routine)`",
@@ -530,43 +524,10 @@ extension LocalAgentRegistry {
             "routine-failure-notice", scope.workspace, scope.routine, runId,
         ]) else { return }
 
-        if let replyToThreadId, isLowercaseUUID(replyToThreadId) {
-            let body = "\(tag) \(summaryLines.joined(separator: "\n"))"
-            let mentions: [[String: String]] = [["type": mentionType, "npub": initiatorNpub, "label": label]]
-            _ = try? await executor.nstackClient.sendAgentMessage(
-                binding: binding,
-                channelId: scope.channel,
-                threadId: replyToThreadId,
-                body: body,
-                deliveryId: deliveryId,
-                jobId: runId,
-                mentions: mentions,
-                current: current
-            )
-            return
-        }
-
-        guard let scopeId, isLowercaseUUID(scopeId) else { return }
-        do {
-            let dmChannelId = try await executor.nstackClient.ensureDirectMessageChannel(
-                binding: binding,
-                scopeId: scopeId,
-                participantNpub: initiatorNpub,
-                current: current
-            )
-            let body = summaryLines.joined(separator: "\n")
-            _ = try await executor.nstackClient.sendAgentMessage(
-                binding: binding,
-                channelId: dmChannelId,
-                threadId: nil,
-                body: body,
-                deliveryId: deliveryId,
-                jobId: runId,
-                current: current
-            )
-        } catch {
-            executor.db.log("warn", category: "routine", "Could not deliver routine failure DM to initiator: \(error.localizedDescription)")
-        }
+        let notice = RoutinePendingDelivery.Payload.notice(id: deliveryId, run: runId, channel: scope.channel,
+            thread: replyToThreadId, scope: scopeId, recipient: initiatorNpub, mentionType: mentionType,
+            label: label, summary: summaryLines.joined(separator: "\n"))
+        _ = await RoutinePendingDelivery(binding: binding, payload: notice).stage(on: executor, current: current)
     }
 
     /// Background remote-start pickup loop owned by `AmbulandoAgentHost` (runs even when desktop UI is closed/locked).
@@ -655,13 +616,23 @@ extension LocalAgentRegistry {
                     $0.id == binding.id && $0.enabled && $0.sameAuthority(as: binding)
                 }
             }
-            guard let rows = try? await engine.nstackClient.listRoutineDeclarations(binding: binding, current: current) else {
-                continue
+            for delivery in (try? engine.db.pendingRoutineDeliveries()) ?? []
+                where delivery.binding.sameAuthority(as: binding) {
+                _ = await delivery.deliver(on: engine, current: current)
             }
-            for row in rows {
-                guard !Task.isCancelled else { return }
-                await processRemoteStartRow(row, engine: engine, binding: binding, machine: machine)
-            }
+            var after: String?
+            var seen = Set<String>()
+            repeat {
+                guard let page = try? await engine.nstackClient.routineDeclarationPage(
+                    binding: binding, after: after, current: current
+                ) else { break }
+                for row in page.rows {
+                    guard !Task.isCancelled else { return }
+                    await processRemoteStartRow(row, engine: engine, binding: binding, machine: machine)
+                }
+                guard let next = page.next, seen.insert(next).inserted else { break }
+                after = next
+            } while !Task.isCancelled
         }
     }
 
@@ -692,33 +663,34 @@ extension LocalAgentRegistry {
         case .ignore:
             return nil
         case .invalid(let startEvent, let occurrenceId, let rowVersion, let reason):
-            if let env = try? RoutineStartEnvelope.buildEnvelope(
+            guard let env = try? RoutineStartEnvelope.buildEnvelope(
                 startEvent: startEvent, outcome: "rejected_invalid", errorSummary: reason, machine: machine
-            ) {
-                _ = try? await engine.nstackClient.updateRoutineDeclarationRow(
+            ), (try? await engine.nstackClient.updateRoutineDeclarationRow(
                     binding: binding, key: occurrenceId, expectedRowVersion: rowVersion, payload: env, current: current
-                )
-            }
+                )) == true else { return nil }
             return "rejected_invalid"
         case .valid(let start):
             guard !claimedRemoteOccurrences.contains(start.occurrenceId) else { return nil }
 
-            func reject(_ outcome: String, _ reason: String) async -> String {
-                if let env = try? RoutineStartEnvelope.buildEnvelope(
+            func reject(_ outcome: String, _ reason: String) async -> String? {
+                guard let env = try? RoutineStartEnvelope.buildEnvelope(
                     startEvent: start.startEvent, outcome: outcome, errorSummary: reason, machine: machine
-                ) {
-                    _ = try? await engine.nstackClient.updateRoutineDeclarationRow(
+                ), (try? await engine.nstackClient.updateRoutineDeclarationRow(
                         binding: binding, key: start.occurrenceId, expectedRowVersion: start.rowVersion,
                         payload: env, current: current
-                    )
-                }
+                    )) == true else { return nil }
                 return outcome
             }
 
             // 1. Load Routine state from authoritative `routines` row.
-            guard let routineRow = try? await engine.nstackClient.readRoutineRecord(
-                binding: binding, routineId: start.subjectId, current: current
-            ), routineRow.workspaceId == start.workspaceId,
+            // Only an authoritative absence or mismatch can reject a queued start.
+            let record: RoutineStateRecord?
+            do {
+                record = try await engine.nstackClient.readRoutineRecord(
+                    binding: binding, routineId: start.subjectId, current: current
+                )
+            } catch { return nil }
+            guard let routineRow = record, routineRow.workspaceId == start.workspaceId,
                routineRow.containerId == start.channelId,
                routineRow.deletedAt == nil else {
                 return await reject("rejected_changed", "Routine record unavailable or moved.")
@@ -731,16 +703,19 @@ extension LocalAgentRegistry {
             }
 
             // 2. Load owner-signed edition declaration from `routine_declarations`.
-            var editionRow = try? await engine.nstackClient.readRoutineDeclarationRow(
-                binding: binding, key: start.subjectId, current: current
-            )
-            if let payloadStr = editionRow?.payload,
-               let obj = try? JSONSerialization.jsonObject(with: Data(payloadStr.utf8)) as? RoutineObject,
-               obj["version_id"] as? String != start.versionId {
-                editionRow = try? await engine.nstackClient.readRoutineDeclarationRow(
-                    binding: binding, key: start.versionId, current: current
+            var editionRow: RoutineDeclarationRow?
+            do {
+                editionRow = try await engine.nstackClient.readRoutineDeclarationRow(
+                    binding: binding, key: start.subjectId, current: current
                 )
-            }
+                if let payloadStr = editionRow?.payload,
+                   let obj = try? JSONSerialization.jsonObject(with: Data(payloadStr.utf8)) as? RoutineObject,
+                   obj["version_id"] as? String != start.versionId {
+                    editionRow = try await engine.nstackClient.readRoutineDeclarationRow(
+                        binding: binding, key: start.versionId, current: current
+                    )
+                }
+            } catch { return nil }
             guard let editionRow,
                   editionRow.workspaceId == start.workspaceId,
                   editionRow.containerId == start.channelId,
@@ -857,26 +832,20 @@ extension LocalAgentRegistry {
                     }
                     if !boxes.isEmpty { sealedAnswers = boxes }
                 }
-                if let completedEnvelope = try? RoutineStartEnvelope.buildEnvelope(
+                guard let completedEnvelope = try? RoutineStartEnvelope.buildEnvelope(
                     startEvent: start.startEvent, outcome: "completed",
                     sealedAnswers: sealedAnswers, machine: machine
-                ) {
-                    _ = try? await engine.nstackClient.updateRoutineDeclarationRow(
-                        binding: binding, key: start.occurrenceId, expectedRowVersion: "2",
-                        payload: completedEnvelope, current: current
-                    )
-                }
+                ), await RoutinePendingDelivery(binding: binding, payload: .receipt(
+                    occurrence: start.occurrenceId, envelope: completedEnvelope
+                )).stage(on: engine, current: current) else { return nil }
                 return "completed"
             } catch {
                 let summary = RoutineStartEnvelope.boundedErrorSummary(error)
-                if let failedEnvelope = try? RoutineStartEnvelope.buildEnvelope(
+                guard let failedEnvelope = try? RoutineStartEnvelope.buildEnvelope(
                     startEvent: start.startEvent, outcome: "failed", errorSummary: summary, machine: machine
-                ) {
-                    _ = try? await engine.nstackClient.updateRoutineDeclarationRow(
-                        binding: binding, key: start.occurrenceId, expectedRowVersion: "2",
-                        payload: failedEnvelope, current: current
-                    )
-                }
+                ), await RoutinePendingDelivery(binding: binding, payload: .receipt(
+                    occurrence: start.occurrenceId, envelope: failedEnvelope
+                )).stage(on: engine, current: current) else { return nil }
                 return "failed"
             }
         }

@@ -1175,7 +1175,7 @@ public actor LocalAgentHostEngine {
         try requireLaunchAccess()
         let launch = try remoteLaunch(folders)
         let selected = try directoryOverride(folders)
-        let directory = explicitWorkDir ?? selected ?? launch?.workingFolder ?? home?.path
+        let directory = launch?.workingFolder ?? explicitWorkDir ?? selected ?? home?.path
             ?? folders.first(where: { $0.mode == .readWrite })?.canonicalPath
             ?? folders.first?.canonicalPath
             ?? FileManager.default.temporaryDirectory.path
@@ -2065,7 +2065,8 @@ extension LocalAgentHostEngine {
                 guard let url = URL(string: binding.origin), let origin = try? AgentSigningPolicy.normalizedOrigin(url) else {
                     return nil
                 }
-                let policy = AgentSigningPolicy.jobBridge(origin: origin, workspace: binding.workspaceId, repairOnly: repairOnly)
+                var policy = AgentSigningPolicy(allowedNStackOrigins: [origin], allowedWorkspaces: [binding.workspaceId])
+                policy.routineRepairOnly = repairOnly
                 let bridgeContext = HostBridgeContext(
                     origin: binding.origin,
                     workspace_id: binding.workspaceId,

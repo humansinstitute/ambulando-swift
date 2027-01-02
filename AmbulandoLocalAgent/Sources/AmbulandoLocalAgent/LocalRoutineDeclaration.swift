@@ -202,7 +202,10 @@ actor LocalRoutineDriver: ManualRoutineDriver {
     private func finishFailure(_ scope: RoutineAuthority, occurrence: String, step: String, reason: String) async {
         guard scope == declaration.scope, case .started(_, let run) = head, run == occurrence else { return }
         head = .cancelled
-        guard !posting else { return }
+        if posting {
+            await onFailure?(run, step, "Chat delivery could not be confirmed.")
+            return
+        }
         for key in openSteps.sorted() {
             try? await journal.append(scope, event: event(run, key == step ? "failed" : "cancelled", step: key,
                 error: key == step ? reason : "Cancelled after another step failed."))
