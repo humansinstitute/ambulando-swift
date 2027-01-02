@@ -100,8 +100,9 @@ final class MacAccountAgents {
                         if desiredProfiles[key] != edit?.value { desiredProfiles[key] = edit?.value }
                         if edit?.value.request == snapshot.request { waiting.remove(key) }
                     }
-                    // Never apply a cached or unsent draft on the host.
-                    guard !cachedOnly, queued == nil, let local = locals.first(where: { $0.2 == entry.agent && AmbulandoCore.SHA256Hex.of($0.0.deviceId) == entry.snapshot.host }),
+                    // Never apply a cached or unsent draft on the host, and stop legacy mailbox shuttling
+                    // once an agent has been adopted into the encrypted control plane.
+                    guard !cachedOnly, queued == nil, let local = locals.first(where: { $0.0.controlPlaneAgentId == nil && $0.2 == entry.agent && AmbulandoCore.SHA256Hex.of($0.0.deviceId) == entry.snapshot.host }),
                           snapshot?.revision != UInt64.max else { continue }
                     let pending = edit.flatMap { tooOld || $0.value.request == snapshot?.request ? nil : $0 }
                     guard pending != nil || localChanges.contains(key) || heartbeat || snapshot == nil || (!controls && snapshot?.base != local.3.base) else { continue }
@@ -431,10 +432,11 @@ final class MacAccountAgents {
         var verified = [String: String]()
         for (row, _, _, _) in locals { verified[row.id] = row.agentNpub }
         let previouslyLinked = linked
-        localHosts = Dictionary(locals.map { ($0.2, AmbulandoCore.SHA256Hex.of($0.0.deviceId)) }, uniquingKeysWith: { _, _ in "" })
-        homeClients = Dictionary(locals.map { ($0.2, $0.1) }, uniquingKeysWith: { a, _ in a })
+        let legacyLocals = locals.filter { $0.0.controlPlaneAgentId == nil }
+        localHosts = Dictionary(legacyLocals.map { ($0.2, AmbulandoCore.SHA256Hex.of($0.0.deviceId)) }, uniquingKeysWith: { _, _ in "" })
+        homeClients = Dictionary(legacyLocals.map { ($0.2, $0.1) }, uniquingKeysWith: { a, _ in a })
         // Read the helper before any network work. A restart reconstructs unsent state from its durable receipt.
-        for (_, client, agent, _) in locals {
+        for (_, client, agent, _) in legacyLocals {
             guard let model = spendingModel, let entry = entries.first(where: { $0.agent == agent && $0.hosts.count == 1 }),
                   localHosts[agent] == entry.snapshot.host, let state = try? await client.state(), active() else { continue }
             for controls in [true, false] {
@@ -507,7 +509,7 @@ final class MacAccountAgents {
             if active() { managementError = true }
         }
         var served = Set<String>()
-        for (row, client, key, initial) in locals {
+        for (row, client, key, initial) in legacyLocals {
             guard active() else { return }
             let host = AmbulandoCore.SHA256Hex.of(row.deviceId)
             served.insert(host + key)

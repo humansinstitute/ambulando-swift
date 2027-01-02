@@ -360,6 +360,7 @@ struct AgentControlHostTests {
         desired: AgentControlDesiredPayload,
         signer: (secret: Data, npub: String),
         wireState: AgentControlAgentState,
+        agentNpub: String? = nil,
         desiredMode: AgentControlDesiredProofMode? = nil,
         desiredSignerNpubOverride: String? = nil,
         desiredOriginSig: AgentControlProofEvent? = nil,
@@ -384,7 +385,7 @@ struct AgentControlHostTests {
         return AgentControlAgentRecord(
             agentId: agentId,
             deviceNpub: deviceNpub,
-            agentNpub: nil,
+            agentNpub: agentNpub,
             state: wireState,
             desiredEnc: enc,
             desiredSig: sig,
@@ -519,7 +520,10 @@ struct AgentControlHostTests {
         await second.shutdownAll()
     }
 
-    @Test func interruptedProvisioningAndSameEpochReportRetry() async throws {
+    enum EnrollmentScenario: Sendable { case uninterrupted, stop, stopAndRestart }
+
+    @Test(arguments: [EnrollmentScenario.uninterrupted, .stop, .stopAndRestart])
+    func interruptedProvisioningAndSameEpochReportRetry(_ scenario: EnrollmentScenario) async throws {
         let root = try Self.makeTempDir("ac-retry")
         let base = try Self.makeTempDir("ac-retry-home")
         defer {
@@ -542,12 +546,23 @@ struct AgentControlHostTests {
                 workspaces: [.init(origin: Self.origin, workspaceId: Self.workspaceA, trustedAuthors: [owner.npub])])
             let row = try Self.sealDesiredRow(ownerNpub: owner.npub, deviceNpub: device.npub, agentId: id,
                 epoch: 1, rev: rev, key: key, desired: desired, signer: owner, wireState: state,
-                reportedRev: rev - 1, previousReport: transport.lastReport, reportedStale: false)
+                agentNpub: transport.lastReport?.agentNpub, reportedRev: Int64(transport.publishedReports.count), previousReport: transport.lastReport, reportedStale: false)
             return try Self.makeSnapshot(owner: owner, deviceNpub: device.npub, epoch: 1, policyRev: 1,
                                          key: key, delegates: [], agents: [row])
         }
         let initial = try snapshot(1, "Initial")
-        let interrupted = AgentControlPlaneReconciler(registry: first, client: client, hostDB: db) { _, _ in
+        let interrupted = AgentControlPlaneReconciler(registry: first, client: client, hostDB: db) { engine, _ in
+            let pending = try #require(transport.publishedReports.last)
+            #expect(pending.state == .active)
+            #expect(pending.agentNpub == engine.identity.npub)
+            #expect(pending.payload.agentNpub == pending.agentNpub)
+            #expect(pending.payload.pendingReason == "workspace_membership_required")
+            let wire = try JSONEncoder().encode(pending.payload)
+            let fields = try #require(JSONSerialization.jsonObject(with: wire) as? [String: Any])
+            #expect(fields["pending_desired_sig_id"] as? String == initial.agents.first?.desiredSig.id)
+            #expect(pending.payload.appliedDesiredRev == 0)
+            #expect(pending.payload.pendingDesiredRev == 1)
+            #expect(pending.payload.enrolledWorkspaces.isEmpty)
             throw URLError(.notConnectedToInternet)
         }
         transport.currentSnapshot = try snapshot(1, "Unsafe", folder: "../escape")
@@ -555,7 +570,16 @@ struct AgentControlHostTests {
         #expect(unsafe.ignoredAgentIds == [id])
         #expect(await first.record(controlPlaneAgentId: id) == nil)
         transport.currentSnapshot = initial
-        _ = try await interrupted.reconcileSnapshot(try await client.fetchSnapshot())
+        transport.failReports = true
+        let blocked = try await interrupted.reconcileSnapshot(try await client.fetchSnapshot())
+        #expect(blocked.needsReportRetry)
+        #expect(transport.publishedReports.isEmpty)
+        transport.failReports = false
+        transport.loseReportResponse = scenario == .uninterrupted
+        let waiting = try await interrupted.reconcileSnapshot(try await client.fetchSnapshot())
+        transport.loseReportResponse = false
+        #expect(waiting.needsReportRetry)
+        #expect(transport.publishedReports.count == 1)
         let original = try await first.engine(id: id)
         let home = try #require(await first.record(controlPlaneAgentId: id)?.baseFolder)
         #expect(!home.isEmpty)
@@ -580,8 +604,89 @@ struct AgentControlHostTests {
         let rejected = try await sync.reconcileSnapshot(try await restored.fetchSnapshot())
         #expect(rejected.ignoredAgentIds == [id])
         await #expect(throws: (any Error).self) { try await recovered.start() }
-        transport.currentSnapshot = initial
+        let pending = try #require(transport.lastReport)
+        let creation = try #require(initial.agents.first)
+        let confirmed = AgentControlAgentRecord(agentId: id, deviceNpub: device.npub, agentNpub: pending.agentNpub,
+            state: .active, desiredEnc: creation.desiredEnc, desiredSig: creation.desiredSig,
+            desiredSignerNpub: owner.npub, desiredRev: 1, reportedEnc: pending.reportedEnc,
+            reportedSig: pending.reportedSig, reportedRev: 1, reportedStale: false)
+        transport.currentSnapshot = try Self.makeSnapshot(owner: owner, deviceNpub: device.npub, epoch: 1,
+            policyRev: 1, key: key, delegates: [], agents: [confirmed])
+        let denied = AgentControlPlaneReconciler(registry: second, client: restored, hostDB: reopened) { _, _ in
+            throw LocalAgentError.accessRevoked(code: "workspace_membership_required", message: "Denied")
+        }
+        let receiptKey = AgentControlPlaneReconciler.reportConfirmationKey(
+            origin: pairing.origin, ownerNpub: owner.npub, deviceNpub: device.npub, agentId: id)
+        if scenario == .uninterrupted {
+            #expect(try reopened.getSetting(receiptKey) == "")
+        } else {
+            try reopened.setSetting(receiptKey, value: "membership:1:\(creation.desiredSig.id):1")
+        }
+        let retry = try await denied.reconcileSnapshot(try await restored.fetchSnapshot())
+        #expect(retry.needsReportRetry)
+        #expect(transport.publishedReports.count == 1)
+        #expect(transport.lastReport == pending)
+        #expect(try reopened.getSetting(receiptKey) == "membership-v2:1:\(creation.desiredSig.id):1")
+        // Even a current receipt cannot authorize a substituted report.
+        if scenario == .uninterrupted {
+            let valid = transport.currentSnapshot
+            let aad = try AgentControlAAD(ownerNpub: owner.npub, epoch: 1, slot: .reported, subjectId: id, rev: 1)
+            for mismatch in ["signature", "desired", "identity", "reason", "stale", "revision"] {
+                var payload = try #require(transport.publishedReports.first?.payload)
+                if mismatch == "desired" { payload.pendingDesiredSigId = String(repeating: "0", count: 64) }
+                if mismatch == "identity" { payload.agentNpub = owner.npub }
+                if mismatch == "reason" { payload.pendingReason = nil }
+                let enc = try AgentControlCrypto.seal(JSONEncoder().encode(payload), key: key, aad: aad)
+                let sig = try device.signControlPlaneSlotProof(envelope: enc, ownerNpub: owner.npub,
+                    slot: .reported, subjectId: id, rev: 1, deviceNpub: device.npub)
+                let row = AgentControlAgentRecord(agentId: id, deviceNpub: device.npub, agentNpub: pending.agentNpub,
+                    state: .active, desiredEnc: creation.desiredEnc, desiredSig: creation.desiredSig,
+                    desiredSignerNpub: owner.npub, desiredRev: 1, reportedEnc: enc,
+                    reportedSig: mismatch == "signature" ? pending.reportedSig : sig,
+                    reportedRev: mismatch == "revision" ? 2 : 1, reportedStale: mismatch == "stale")
+                transport.currentSnapshot = try Self.makeSnapshot(owner: owner, deviceNpub: device.npub,
+                    epoch: 1, policyRev: 1, key: key, delegates: [], agents: [row])
+                let refused = try await sync.reconcileSnapshot(try await restored.fetchSnapshot())
+                #expect(refused.needsReportRetry)
+                #expect(try recovered.db.listBindings().isEmpty)
+                #expect(transport.publishedReports.count == 1)
+            }
+            transport.currentSnapshot = valid
+        }
+        #expect(try await denied.loadAppliedState(agentId: id) == nil)
+        await #expect(throws: (any Error).self) { try await recovered.start() }
+        if scenario != .uninterrupted {
+            try await recovered.stop()
+            let host: LocalAgentRegistry
+            if scenario == .stopAndRestart {
+                await second.shutdownAll()
+                host = try LocalAgentRegistry(hostRoot: root, baseParent: base, secretStore: store)
+                try await host.bootAll(installSystemObservers: false, sweepOrphans: false)
+            } else {
+                host = second
+            }
+            let primary = try await host.engine(id: "primary").db
+            let approved = AgentControlPlaneClient(deviceIdentity: device, pairing: pairing,
+                                                   database: primary, transport: transport)
+            let retrySync = AgentControlPlaneReconciler(registry: host, client: approved, hostDB: primary) { engine, binding in
+                try engine.db.saveBinding(binding)
+                return binding
+            }
+            let retained = try await host.engine(id: id)
+            for _ in 0..<2 {
+                _ = try await retrySync.reconcileSnapshot(try await approved.fetchSnapshot())
+                #expect(try retained.db.listBindings().count == 1)
+                #expect(try retained.db.desiredState() == .stopped)
+                #expect(transport.publishedReports.count == 1)
+            }
+            await host.shutdownAll()
+            return
+        }
         let applied = try await sync.reconcileSnapshot(try await restored.fetchSnapshot())
+        #expect(transport.publishedReports.last?.rev == 2)
+        #expect(transport.publishedReports.last?.payload.pendingDesiredSigId == nil)
+        #expect(transport.publishedReports.last?.payload.pendingReason == nil)
+        #expect(transport.publishedReports.last?.payload.appliedDesiredRev == 1)
         #expect(applied.appliedAgentIds == [id])
         #expect(try recovered.db.listBindings().count == 1)
         #expect(try recovered.db.desiredState() == .enabled)
@@ -596,10 +701,10 @@ struct AgentControlHostTests {
             transport.failReports = false
             _ = try await restart().reconcileSnapshot(verified)
             #expect(transport.publishedReports.last?.state == state)
-            #expect(transport.publishedReports.last?.rev == rev)
+            #expect(transport.publishedReports.last?.rev == rev + 1)
             #expect(transport.publishedReports.last?.payload.appliedDesiredRev == 2)
             _ = try await restart().reconcileSnapshot(verified)
-            #expect(transport.publishedReports.count == Int(rev))
+            #expect(transport.publishedReports.count == Int(rev + 1))
         }
         #expect(transport.publishedReports.last?.payload.pendingDesiredRev == 3)
         #expect(try recovered.db.getSetting("control_plane_instructions") == "Edit 2")
@@ -1656,5 +1761,331 @@ struct AgentControlHostTests {
         let denied = try #require(transport.currentSnapshot)
         let outcomeRevoked = try await reconciler.reconcileSnapshot(.init(snapshot: denied, epoch: 2, key: key1))
         #expect(outcomeRevoked.deviceRevoked == true)
+    }
+
+    // MARK: - 5. Explicit Local Agent Adoption (IPC + Reconciler + Reboot + Crash Recovery)
+
+    @Test func adoptExistingLocalAgentPreservesIdentityBindingsAndFencesLegacyControl() async throws {
+        let root = try Self.makeTempDir("ac-adopt")
+        let base = try Self.makeTempDir("ac-adopt-base")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: base)
+        }
+        let store = InMemorySecretStore()
+        let registry = try LocalAgentRegistry(hostRoot: root, baseParent: base, secretStore: store)
+        try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
+
+        let owner = try Self.keyPair(0x61)
+        let otherIdentity = try Self.keyPair(0x62)
+        let device = try await registry.ensureDeviceIdentity()
+        let key = SyncCipher.randomKey()
+        let transport = MockHostControlTransport(ownerNpub: owner.npub, deviceNpub: device.npub, key: key)
+
+        // Create an existing local agent with an enabled workspace binding, folder grant, internet grant,
+        // local-only provider flags, and a legacy RemoteAgentBinding.
+        let created = try await registry.create(name: "Grug")
+        let engine = try await registry.engine(id: created.id)
+        let existingNpub = engine.identity.npub
+        let existingHome = try #require(created.baseFolder)
+        try "# Local Grug Instructions\nKeep it simple.".write(
+            to: URL(fileURLWithPath: existingHome).appendingPathComponent("AGENTS.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let fakeCLI = root.appendingPathComponent("agy")
+        try "#!/bin/sh\necho ok\n".write(to: fakeCLI, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCLI.path)
+        let validatedCLIPath = canonicalFilesystemPath(fakeCLI.path)
+        var provider = try engine.db.providerConfig().switching(to: .byoCLISDK)
+        provider.cliKind = .antigravity
+        provider.modelId = "gemini-4-neon-high"
+        provider.unrestrictedLocalExecution = true
+        provider.cliExecutablePath = validatedCLIPath
+        try await engine.setProviderConfig(provider)
+        _ = try await engine.setInternetPermission(.always)
+        let binding = WorkspaceEnrollmentBinding(
+            id: "ws-existing-1",
+            origin: Self.origin,
+            workspaceId: Self.workspaceA,
+            appNpub: Self.appAmbulando,
+            agentNpub: existingNpub,
+            subscriptionId: "sub-preserve-me",
+            trustedAuthors: [owner.npub],
+            allowedApps: [Self.appAmbulando, Self.appAlexandria],
+            enabled: true
+        )
+        try engine.db.saveBinding(binding)
+        let legacyHome = try AgentHomeWorkspace(origin: Self.origin, workspaceId: Self.workspaceA, appNpub: Self.appAmbulando)
+        _ = try await registry.adopt(agentId: created.id, definitionId: UUID().uuidString.lowercased(), home: legacyHome)
+        #expect(await registry.record(id: created.id)?.remote != nil)
+
+        // Pair host and start IPC server.
+        let pairing = try await registry.pairControlPlane(
+            origin: Self.origin,
+            ownerNpub: owner.npub,
+            deviceNpub: device.npub,
+            startLoop: false
+        )
+        let server = try HostControlServer(registry: registry, descriptorURL: root.appendingPathComponent("adopt-control.json"))
+        let endpoint = try await server.start()
+        defer { server.stop() }
+        let ipc = LocalAgentHostClient(descriptor: endpoint)
+
+        // Unadopted summary reports nil controlPlaneAgentId.
+        let beforeList = try await ipc.agents()
+        #expect(beforeList.first(where: { $0.id == created.id })?.controlPlaneAgentId == nil)
+
+        // 1. Prepare adoption draft over IPC: preserves workspaces, folders, provider, leaves instructions blank.
+        let controlPlaneId = "12345678-1111-4222-8333-444444444444"
+        let draft = try await ipc.prepareControlPlaneAdoption(localAgentId: created.id, controlPlaneAgentId: controlPlaneId)
+        #expect(draft.localAgentId == created.id)
+        #expect(draft.agentNpub == existingNpub)
+        #expect(draft.deviceNpub == device.npub)
+        #expect(draft.desired.agentId == controlPlaneId)
+        #expect(draft.desired.name == "Grug")
+        #expect(draft.desired.instructions.isEmpty)
+        #expect(draft.desired.internetMode == "always")
+        #expect(draft.desired.workspaces.count == 1)
+        #expect(draft.desired.workspaces[0].workspaceId == Self.workspaceA)
+        #expect(draft.desired.workspaces[0].allowedApps == [Self.appAmbulando, Self.appAlexandria])
+
+        // 2. Simulate SSE race BEFORE local commit: NStack already has the new row with pinned agent_npub.
+        // Reconciler MUST ignore it and MUST NOT mint a duplicate local agent!
+        let db = try await registry.engine(id: "primary").db
+        let cpClient = AgentControlPlaneClient(deviceIdentity: device, pairing: pairing, database: db, transport: transport)
+        let reconciler = AgentControlPlaneReconciler(registry: registry, client: cpClient, hostDB: db) { _, b in b }
+        let row1 = try Self.sealDesiredRow(
+            ownerNpub: owner.npub, deviceNpub: device.npub, agentId: controlPlaneId,
+            epoch: 1, rev: 1, key: key, desired: draft.desired, signer: owner, wireState: .active,
+            agentNpub: existingNpub
+        )
+        transport.currentSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: device.npub, epoch: 1, policyRev: 1, key: key, delegates: [], agents: [row1]
+        )
+        let raceOutcome = try await reconciler.reconcileSnapshot(try await cpClient.fetchSnapshot())
+        #expect(raceOutcome.ignoredAgentIds == [controlPlaneId])
+        #expect(await registry.records.count == 2) // primary + Grug only; no duplicate spawned!
+
+        // 3. Mismatched agent_npub MUST fail closed on commit.
+        let badCommit = ControlPlaneAdoptionCommit(
+            localAgentId: created.id,
+            controlPlaneAgentId: controlPlaneId,
+            origin: Self.origin,
+            ownerNpub: owner.npub,
+            deviceNpub: device.npub,
+            agentNpub: otherIdentity.npub,
+            desiredRev: 1,
+            eventId: row1.desiredSig.id,
+            desired: draft.desired
+        )
+        await #expect(throws: LocalAgentError.self) {
+            _ = try await ipc.commitControlPlaneAdoption(badCommit)
+        }
+        #expect(await registry.record(id: created.id)?.controlPlaneAgentId == nil)
+
+        // 4. Commit adoption over IPC: binds controlPlaneAgentId, clears legacy remote binding, seeds applied state.
+        let validCommit = ControlPlaneAdoptionCommit(
+            localAgentId: created.id,
+            controlPlaneAgentId: controlPlaneId,
+            origin: Self.origin,
+            ownerNpub: owner.npub,
+            deviceNpub: device.npub,
+            agentNpub: existingNpub,
+            desiredRev: 1,
+            eventId: row1.desiredSig.id,
+            desired: draft.desired
+        )
+        let adoptedSummary = try await ipc.commitControlPlaneAdoption(validCommit)
+        #expect(adoptedSummary.id == created.id)
+        #expect(adoptedSummary.agentNpub == existingNpub)
+        #expect(adoptedSummary.controlPlaneAgentId == controlPlaneId)
+        #expect(await registry.record(id: created.id)?.remote == nil)
+
+        // Idempotent retry of commit succeeds cleanly.
+        let retried = try await ipc.commitControlPlaneAdoption(validCommit)
+        #expect(retried.controlPlaneAgentId == controlPlaneId)
+
+        // Legacy mailbox mutation over /v1/management-profile is refused once adopted.
+        let dummyEvent = try NostrSerialization.sign(
+            template: NostrEventTemplate(kind: 1, tags: [], content: "{}"),
+            secretScalar: owner.secret
+        )
+        let legacyCmd = ManagementCommand(workspace: Self.workspaceA, app: Self.appAmbulando,
+                                          snapshotRevision: 1, editRevision: 1, event: dummyEvent, controls: true)
+        await #expect(throws: LocalAgentError.self) {
+            _ = try await ipc.scoped(to: created.id).management(legacyCmd)
+        }
+
+        // 5. Reconciler immediately publishes PUT /reported for rev 1 without wiping subscriptionId or AGENTS.md.
+        let afterAdopt = try await reconciler.reconcileSnapshot(try await cpClient.fetchSnapshot())
+        #expect(afterAdopt.republishedReportedAgentIds == [controlPlaneId])
+        #expect(transport.publishedReports.last?.agentId == controlPlaneId)
+        #expect(transport.publishedReports.last?.agentNpub == existingNpub)
+        #expect(transport.publishedReports.last?.payload.appliedDesiredRev == 1)
+        let preservedBinding = try #require(try engine.db.listBindings().first)
+        #expect(preservedBinding.subscriptionId == "sub-preserve-me")
+        #expect(preservedBinding.appNpub == Self.appAmbulando)
+        let context1 = try await engine.sessionContext("Check", explicitWorkDir: nil, folders: [])
+        #expect(context1.1.contains("Local Grug Instructions"))
+
+        // 6. Mismatched agent_npub on NStack snapshot for this adopted agent MUST be rejected fail-closed!
+        let spoofedRow = AgentControlAgentRecord(
+            agentId: row1.agentId, deviceNpub: row1.deviceNpub, agentNpub: otherIdentity.npub,
+            state: row1.state, desiredEnc: row1.desiredEnc, desiredSig: row1.desiredSig,
+            desiredSignerNpub: row1.desiredSignerNpub, desiredResealedByNpub: row1.desiredResealedByNpub,
+            desiredOriginSig: row1.desiredOriginSig, desiredRev: row1.desiredRev,
+            reportedEnc: row1.reportedEnc, reportedSig: row1.reportedSig,
+            reportedRev: row1.reportedRev, reportedStale: row1.reportedStale
+        )
+        transport.currentSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: device.npub, epoch: 1, policyRev: 1, key: key, delegates: [], agents: [spoofedRow]
+        )
+        let spoofOutcome = try await reconciler.reconcileSnapshot(try await cpClient.fetchSnapshot())
+        #expect(spoofOutcome.ignoredAgentIds == [controlPlaneId])
+
+        // 7. Subsequent owner edit (rev 2) updates the adopted agent in place while preserving identity & local-only flags.
+        var desired2 = draft.desired
+        desired2.instructions = "Extra remote note"
+        desired2.modelId = "gemini-4-carbon-high"
+        let row2 = try Self.sealDesiredRow(
+            ownerNpub: owner.npub, deviceNpub: device.npub, agentId: controlPlaneId,
+            epoch: 1, rev: 2, key: key, desired: desired2, signer: owner, wireState: .active,
+            agentNpub: existingNpub,
+            reportedRev: 1, previousReport: transport.lastReport, reportedStale: false
+        )
+        transport.currentSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: device.npub, epoch: 1, policyRev: 1, key: key, delegates: [], agents: [row2]
+        )
+        let editOutcome = try await reconciler.reconcileSnapshot(try await cpClient.fetchSnapshot())
+        #expect(editOutcome.appliedAgentIds == [controlPlaneId])
+        #expect(try engine.db.providerConfig().modelId == "gemini-4-carbon-high")
+        #expect(try engine.db.providerConfig().unrestrictedLocalExecution == true)
+        #expect(try engine.db.providerConfig().cliExecutablePath == validatedCLIPath)
+        #expect(try engine.db.listBindings().first?.subscriptionId == "sub-preserve-me")
+        let context2 = try await engine.sessionContext("Check", explicitWorkDir: nil, folders: [])
+        #expect(context2.1.contains("Extra remote note"))
+        #expect(context2.1.contains("Local Grug Instructions"))
+        await registry.shutdownAll()
+
+        // 8. Reboot behavior: adopted agent starts quarantined & stopped, then resumes on first verified snapshot.
+        let rebooted = try LocalAgentRegistry(hostRoot: root, baseParent: base, secretStore: store)
+        try await rebooted.bootAll(installSystemObservers: false, sweepOrphans: false)
+        defer { Task { await rebooted.shutdownAll() } }
+        let rebootedEngine = try await rebooted.engine(id: created.id)
+        #expect(rebootedEngine.identity.npub == existingNpub)
+        #expect(try rebootedEngine.db.desiredState() == .stopped)
+        let rebootDB = try await rebooted.engine(id: "primary").db
+        let rebootClient = AgentControlPlaneClient(deviceIdentity: device, pairing: pairing, database: rebootDB, transport: transport)
+        let rebootReconciler = AgentControlPlaneReconciler(registry: rebooted, client: rebootClient, hostDB: rebootDB) { _, b in b }
+        let row2AfterReport = AgentControlAgentRecord(
+            agentId: row2.agentId, deviceNpub: row2.deviceNpub, agentNpub: existingNpub,
+            state: row2.state, desiredEnc: row2.desiredEnc, desiredSig: row2.desiredSig,
+            desiredSignerNpub: row2.desiredSignerNpub, desiredResealedByNpub: row2.desiredResealedByNpub,
+            desiredOriginSig: row2.desiredOriginSig, desiredRev: row2.desiredRev,
+            reportedEnc: transport.lastReport?.reportedEnc, reportedSig: transport.lastReport?.reportedSig,
+            reportedRev: 2, reportedStale: false
+        )
+        transport.currentSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: device.npub, epoch: 1, policyRev: 1, key: key, delegates: [], agents: [row2AfterReport]
+        )
+        _ = try await rebootReconciler.reconcileSnapshot(try await rebootClient.fetchSnapshot())
+        #expect(try rebootedEngine.db.desiredState() == .enabled)
+
+        // 9. Removing an adopted agent with pinned agent_npub still republishes `state: .removed`
+        //    on retry even after `localRecord` has been deleted and the first PUT /reported failed.
+        if var b = try rebootedEngine.db.listBindings().first {
+            b.subscriptionId = nil
+            try rebootedEngine.db.saveBinding(b)
+        }
+        let removedRow = try Self.sealDesiredRow(
+            ownerNpub: owner.npub, deviceNpub: device.npub, agentId: controlPlaneId,
+            epoch: 1, rev: 3, key: key, desired: desired2, signer: owner, wireState: .removed,
+            agentNpub: existingNpub, desiredMode: .standard(state: .removed),
+            reportedRev: 2, previousReport: transport.lastReport, reportedStale: false
+        )
+        transport.currentSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: device.npub, epoch: 1, policyRev: 1, key: key, delegates: [], agents: [removedRow]
+        )
+        transport.failReports = true
+        let failedRemoveOutcome = try await rebootReconciler.reconcileSnapshot(try await rebootClient.fetchSnapshot())
+        #expect(failedRemoveOutcome.needsReportRetry == true)
+        #expect(await rebooted.record(controlPlaneAgentId: controlPlaneId) == nil)
+
+        transport.failReports = false
+        let retriedRemoveOutcome = try await rebootReconciler.reconcileSnapshot(try await rebootClient.fetchSnapshot())
+        #expect(retriedRemoveOutcome.removedAgentIds == [controlPlaneId])
+        #expect(transport.publishedReports.last?.agentId == controlPlaneId)
+        #expect(transport.publishedReports.last?.state == .removed)
+        #expect(transport.publishedReports.last?.agentNpub == existingNpub)
+    }
+
+    @Test func adoptPrimaryRecoversWhenRemoteConfigDivergedBeforeLocalCommit() async throws {
+        let root = try Self.makeTempDir("ac-adopt-diverge")
+        let base = try Self.makeTempDir("ac-adopt-diverge-base")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: base)
+        }
+        let store = InMemorySecretStore()
+        let registry = try LocalAgentRegistry(hostRoot: root, baseParent: base, secretStore: store)
+        try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
+        defer { Task { await registry.shutdownAll() } }
+
+        let owner = try Self.keyPair(0x71)
+        let device = try await registry.ensureDeviceIdentity()
+        let key = SyncCipher.randomKey()
+        let transport = MockHostControlTransport(ownerNpub: owner.npub, deviceNpub: device.npub, key: key)
+        let pairing = try await registry.pairControlPlane(
+            origin: Self.origin,
+            ownerNpub: owner.npub,
+            deviceNpub: device.npub,
+            startLoop: false
+        )
+
+        let primaryEngine = try await registry.engine(id: "primary")
+        let primaryNpub = primaryEngine.identity.npub
+        let controlPlaneId = "87654321-1111-4222-8333-444444444444"
+        let draft = try await registry.prepareControlPlaneAdoption(localAgentId: "primary", controlPlaneAgentId: controlPlaneId)
+
+        // Simulate crash after NStack createAgent + a remote owner edit to rev 2 before local commit runs.
+        var remoteDesired = draft.desired
+        remoteDesired.instructions = "Edited remotely before local bind"
+        remoteDesired.desiredState = "stopped"
+        let remoteRow = try Self.sealDesiredRow(
+            ownerNpub: owner.npub, deviceNpub: device.npub, agentId: controlPlaneId,
+            epoch: 1, rev: 2, key: key, desired: remoteDesired, signer: owner, wireState: .active,
+            agentNpub: primaryNpub
+        )
+
+        let commit = ControlPlaneAdoptionCommit(
+            localAgentId: "primary",
+            controlPlaneAgentId: controlPlaneId,
+            origin: Self.origin,
+            ownerNpub: owner.npub,
+            deviceNpub: device.npub,
+            agentNpub: primaryNpub,
+            desiredRev: 2,
+            eventId: remoteRow.desiredSig.id,
+            desired: remoteDesired
+        )
+        let summary = try await registry.commitControlPlaneAdoption(commit)
+        #expect(summary.id == "primary")
+        #expect(summary.controlPlaneAgentId == controlPlaneId)
+
+        // Reconciler sees seeded appliedDesiredRev == 0 and applies verified rev 2 onto primary in place.
+        let hostDB = primaryEngine.db
+        let client = AgentControlPlaneClient(deviceIdentity: device, pairing: pairing, database: hostDB, transport: transport)
+        let reconciler = AgentControlPlaneReconciler(registry: registry, client: client, hostDB: hostDB) { _, b in b }
+        transport.currentSnapshot = try Self.makeSnapshot(
+            owner: owner, deviceNpub: device.npub, epoch: 1, policyRev: 1, key: key, delegates: [], agents: [remoteRow]
+        )
+        let outcome = try await reconciler.reconcileSnapshot(try await client.fetchSnapshot())
+        #expect(outcome.appliedAgentIds == [controlPlaneId])
+        #expect(await registry.records.count == 1) // primary only; no duplicate!
+        #expect(try primaryEngine.db.getSetting("control_plane_instructions") == "Edited remotely before local bind")
+        #expect(try primaryEngine.db.desiredState() == .stopped)
+        #expect(transport.publishedReports.last?.payload.appliedDesiredRev == 2)
+        #expect(transport.publishedReports.last?.agentNpub == primaryNpub)
     }
 }

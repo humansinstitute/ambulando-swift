@@ -218,6 +218,7 @@ public final class HostControlServer: @unchecked Sendable {
 
         do {
             var path = path
+            var targetRecordId: String? = nil
             let engine: LocalAgentHostEngine
             if let fixedEngine {
                 engine = fixedEngine
@@ -254,6 +255,16 @@ public final class HostControlServer: @unchecked Sendable {
                 case ("POST", "/v1/control-plane/unpair"):
                     try await registry.unpairControlPlane()
                     return (200, Data("{\"ok\":true}".utf8))
+                case ("POST", "/v1/control-plane/adopt/prepare"):
+                    struct Req: Decodable { let localAgentId: String; let controlPlaneAgentId: String }
+                    let req = try decoder.decode(Req.self, from: body)
+                    return (200, encodeJSON(try await registry.prepareControlPlaneAdoption(
+                        localAgentId: req.localAgentId,
+                        controlPlaneAgentId: req.controlPlaneAgentId
+                    )))
+                case ("POST", "/v1/control-plane/adopt/commit"):
+                    let req = try decoder.decode(ControlPlaneAdoptionCommit.self, from: body)
+                    return (200, encodeJSON(try await registry.commitControlPlaneAdoption(req)))
                 case ("POST", "/v1/device/name"):
                     struct Req: Decodable { let name: String }
                     try await registry.renameDevice(try decoder.decode(Req.self, from: body).name)
@@ -292,9 +303,11 @@ public final class HostControlServer: @unchecked Sendable {
                         try await registry.remove(id: parts[2])
                         return (200, Data("{\"ok\":true}".utf8))
                     }
+                    targetRecordId = parts[2]
                     engine = try await registry.engine(id: parts[2])
                     path = "/v1/" + parts[3...].joined(separator: "/")
                 } else {
+                    targetRecordId = "primary"
                     engine = try await registry.engine(id: nil)
                 }
             } else {
@@ -339,6 +352,10 @@ public final class HostControlServer: @unchecked Sendable {
             case ("POST", "/v1/management-profile"):
                 guard let registry else { throw LocalAgentError.message("Missing device") }
                 let command = try decoder.decode(ManagementCommand.self, from: body)
+                if let targetRecordId, let record = await registry.record(id: targetRecordId),
+                   record.controlPlaneAgentId != nil, command.event != nil {
+                    throw LocalAgentError.message("This agent is managed by the encrypted control plane.")
+                }
                 let device = await registry.deviceIdentity().deviceId
                 return (200, encodeJSON(try await engine.management(command, device: device)))
 
@@ -563,6 +580,19 @@ public actor LocalAgentHostClient {
     public func unpairControlPlane() async throws {
         struct Ack: Decodable { let ok: Bool }
         _ = try await send("POST", path: "/v1/control-plane/unpair", as: Ack.self)
+    }
+
+    public func prepareControlPlaneAdoption(localAgentId: String, controlPlaneAgentId: String) async throws -> ControlPlaneAdoptionDraft {
+        struct Req: Encodable { let localAgentId: String; let controlPlaneAgentId: String }
+        let body = try JSONEncoder().encode(Req(localAgentId: localAgentId, controlPlaneAgentId: controlPlaneAgentId))
+        return try await send("POST", path: "/v1/control-plane/adopt/prepare", body: body, as: ControlPlaneAdoptionDraft.self)
+    }
+
+    public func commitControlPlaneAdoption(_ commit: ControlPlaneAdoptionCommit) async throws -> LocalAgentSummary {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let body = try encoder.encode(commit)
+        return try await send("POST", path: "/v1/control-plane/adopt/commit", body: body, as: LocalAgentSummary.self)
     }
 
     public func loginItemStatus() async throws -> LocalAgentLoginItem.Status {

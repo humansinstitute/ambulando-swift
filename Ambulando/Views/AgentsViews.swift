@@ -549,6 +549,9 @@ extension AgentsView {
         let npub = NostrKeys.npub(publicKeyHex: row.id)
         let installed = row.workspace.flatMap { source in value.agents.first { $0.id == source.id } }
         let localLinked = row.local?.linked == true
+        let localAdopted = row.local.flatMap { local in
+            ui.localAgent.agents.first { $0.id == local.id }?.controlPlaneAgentId != nil
+        } ?? false
         let status = row.status(now: tick)
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -577,16 +580,19 @@ extension AgentsView {
                 }
             }.padding(.horizontal, 12)
             Form {
-                if let local = row.local, localLinked,
-                   row.owned == nil || (shown == .access && needsLocalEnrolment(row)) {
+                if let local = row.local, (localLinked || localAdopted),
+                   row.owned == nil || localAdopted || (shown == .access && needsLocalEnrolment(row)) {
                     MacLocalAgentDetail(agentId: local.id, tab: shown, maintenance: true)
                 }
                 if shown == .overview {
-                    if let local = row.local, !local.linked {
+                    if let local = row.local, !local.linked, !localAdopted {
                         Section("On this Mac") {
                             Text("This agent runs here but is not linked to your account yet. Use Link to my account in the list.")
                                 .font(.amb(.footnote))
                         }
+                    }
+                    if let local = row.local, let account = model.agentAccount {
+                        MacAdoptLocalAgentSection(localId: local.id, account: account).id("\(account):\(local.id)")
                     }
                     if let workspace = model.selectedWorkspace, let connection = model.connection,
                        let npub, model.membership?.isAdmin == true {
@@ -594,7 +600,7 @@ extension AgentsView {
                             AgentRemovalButton(workspace: workspace, connection: connection, initial: npub)
                         }
                     }
-                    if let owned = row.owned { MacAccountAgentDetail(entry: owned, now: tick) }
+                    if let owned = row.owned, !localAdopted { MacAccountAgentDetail(entry: owned, now: tick) }
                     if let source = row.workspace {
                         Section("In this workspace") {
                             LabeledContent("Workspace", value: workspace.label)
@@ -603,7 +609,7 @@ extension AgentsView {
                     }
                 }
                 if shown == .activity { activities(value.activity.filter { $0.agentNpub == npub }, value, now) }
-                if let owned = row.owned {
+                if let owned = row.owned, !localAdopted {
                     MacAccountControls(entry: owned, tab: shown, roster: ui.accountAgents, scope: model.agentAccount)
                         .id(owned.snapshot.id)
                     if shown == .advanced {
@@ -616,7 +622,7 @@ extension AgentsView {
                 if shown == .access, let installed { workspaceAccess(installed) }
                 if shown == .advanced, let npub {
                     MacAgentKeyRow(npub: npub)
-                    if let local = row.local, localLinked, row.owned != nil {
+                    if let local = row.local, localLinked, !localAdopted, row.owned != nil {
                         DisclosureGroup("Maintenance on this Mac") {
                             MacLocalAgentDetail(agentId: local.id, tab: .advanced, maintenance: true)
                         }

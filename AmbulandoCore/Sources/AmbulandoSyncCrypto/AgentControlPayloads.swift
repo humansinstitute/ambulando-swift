@@ -183,6 +183,7 @@ public struct AgentControlReportedPayload: Codable, Sendable, Equatable {
     public var agentNpub: String?
     public var appliedDesiredRev: Int64
     public var pendingDesiredRev: Int64?
+    public var pendingDesiredSigId: String?
     public var pendingReason: String?
     public var connectionState: String
     public var activeProviderMode: String?
@@ -197,6 +198,7 @@ public struct AgentControlReportedPayload: Codable, Sendable, Equatable {
         case agentNpub = "agent_npub"
         case appliedDesiredRev = "applied_desired_rev"
         case pendingDesiredRev = "pending_desired_rev"
+        case pendingDesiredSigId = "pending_desired_sig_id"
         case pendingReason = "pending_reason"
         case connectionState = "connection_state"
         case activeProviderMode = "active_provider_mode"
@@ -212,6 +214,7 @@ public struct AgentControlReportedPayload: Codable, Sendable, Equatable {
         agentNpub: String? = nil,
         appliedDesiredRev: Int64,
         pendingDesiredRev: Int64? = nil,
+        pendingDesiredSigId: String? = nil,
         pendingReason: String? = nil,
         connectionState: String,
         activeProviderMode: String? = nil,
@@ -225,6 +228,7 @@ public struct AgentControlReportedPayload: Codable, Sendable, Equatable {
         self.agentNpub = agentNpub
         self.appliedDesiredRev = appliedDesiredRev
         self.pendingDesiredRev = pendingDesiredRev
+        self.pendingDesiredSigId = pendingDesiredSigId
         self.pendingReason = pendingReason
         self.connectionState = connectionState
         self.activeProviderMode = activeProviderMode

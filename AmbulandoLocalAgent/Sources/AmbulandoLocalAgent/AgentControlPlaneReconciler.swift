@@ -92,6 +92,9 @@ public actor AgentControlPlaneReconciler {
 
     var isRunning: Bool { loopTask != nil }
     private var loopTask: Task<Void, Never>?
+    private var isReconciling = false
+    private var reconcileWaiters: [CheckedContinuation<Void, Never>] = []
+    private var reconcileRequested = false
     private var lastPublishedDeviceEpoch: Int = 0
     private var lastCursor: String?
 
@@ -121,7 +124,63 @@ public actor AgentControlPlaneReconciler {
     public func stop() async {
         loopTask?.cancel()
         loopTask = nil
+        reconcileRequested = false
         await client.clearCachedKey()
+    }
+
+    private func withReconcileLock<T>(_ body: () async throws -> T) async rethrows -> T {
+        while isReconciling {
+            await withCheckedContinuation { reconcileWaiters.append($0) }
+        }
+        isReconciling = true
+        defer {
+            isReconciling = false
+            if !reconcileWaiters.isEmpty {
+                reconcileWaiters.removeFirst().resume()
+            }
+        }
+        return try await body()
+    }
+
+    private func fetchAndReconcile(forceRepublishForEpoch: Bool = false) async throws -> AgentControlReconcileOutcome {
+        try await withReconcileLock {
+            let verified = try await client.fetchSnapshot()
+            lastCursor = verified.snapshot.cursor
+            return try await reconcileSnapshot(verified, forceRepublishForEpoch: forceRepublishForEpoch)
+        }
+    }
+
+    /// Triggers an immediate snapshot reconciliation while the background loop is running
+    /// (for example right after explicit local agent adoption so `PUT /reported` publishes promptly).
+    public func triggerReconcile() async {
+        guard loopTask != nil else { return }
+        reconcileRequested = true
+        await withReconcileLock {
+            while reconcileRequested && loopTask != nil && !Task.isCancelled {
+                reconcileRequested = false
+                do {
+                    let verified = try await client.fetchSnapshot()
+                    lastCursor = verified.snapshot.cursor
+                    let outcome = try await reconcileSnapshot(verified)
+                    if outcome.deviceRevoked {
+                        await client.clearCachedKey()
+                        loopTask?.cancel()
+                        loopTask = nil
+                        return
+                    }
+                } catch AgentControlHostError.accessRevoked(let code) {
+                    await client.revokeAccess()
+                    hostDB.log("warn", category: "control-plane", "Control plane access revoked (\(code)) during triggered reconcile.")
+                    loopTask?.cancel()
+                    loopTask = nil
+                    return
+                } catch is CancellationError {
+                    return
+                } catch {
+                    hostDB.log("warn", category: "control-plane", "Triggered control-plane reconcile failed: \(SecretRedactor.redact(error.localizedDescription))")
+                }
+            }
+        }
     }
 
     private func observeRevocation() async {
@@ -163,9 +222,7 @@ public actor AgentControlPlaneReconciler {
         var backoffSeconds: Double = 1.0
         while !Task.isCancelled {
             do {
-                let verified = try await client.fetchSnapshot()
-                lastCursor = verified.snapshot.cursor
-                let outcome = try await reconcileSnapshot(verified)
+                let outcome = try await fetchAndReconcile()
                 if outcome.deviceRevoked {
                     await client.clearCachedKey()
                     hostDB.log("warn", category: "control-plane", "Device was revoked on the agent control plane; stopping sync loop.")
@@ -186,18 +243,14 @@ public actor AgentControlPlaneReconciler {
                         switch notice.eventType {
                         case .epochRotated:
                             await client.clearCachedKey()
-                            let refreshed = try await client.fetchSnapshot()
-                            lastCursor = refreshed.snapshot.cursor
-                            let rotOutcome = try await reconcileSnapshot(refreshed, forceRepublishForEpoch: true)
+                            let rotOutcome = try await fetchAndReconcile(forceRepublishForEpoch: true)
                             if rotOutcome.needsReportRetry { throw ReportFailure() }
                             if rotOutcome.deviceRevoked {
                                 await client.clearCachedKey()
                                 return
                             }
                         case .policyUpdated, .agentDesired, .deviceUpdated:
-                            let refreshed = try await client.fetchSnapshot()
-                            lastCursor = refreshed.snapshot.cursor
-                            let updateOutcome = try await reconcileSnapshot(refreshed)
+                            let updateOutcome = try await fetchAndReconcile()
                             if updateOutcome.needsReportRetry { throw ReportFailure() }
                             if updateOutcome.deviceRevoked {
                                 await client.clearCachedKey()
@@ -371,6 +424,13 @@ public actor AgentControlPlaneReconciler {
 
         let existingState = try loadAppliedState(agentId: agent.agentId)
         let localRecord = await registry.record(controlPlaneAgentId: agent.agentId)
+        // Never mint a brand new local keypair for a control-plane row that already pins an agent_npub;
+        // existing local identities are bound only via explicit local adoption. Allow `.removed` rows through
+        // so post-removal tombstone reporting can still retry or reseal after `localRecord` is deleted.
+        if localRecord == nil && agent.agentNpub != nil && agent.state != .removed {
+            outcome.ignoredAgentIds.append(agent.agentId)
+            return
+        }
         // A local ID from another pairing must never authorize mutation or removal.
         if let localRecord {
             let binding = localRecord.provisioning
@@ -380,10 +440,15 @@ public actor AgentControlPlaneReconciler {
                 outcome.ignoredAgentIds.append(agent.agentId)
                 return
             }
+            let engine = try await registry.engine(id: localRecord.id)
+            // A mismatched NStack agent_npub must never bind to or mutate a local agent.
+            guard agent.agentNpub == nil || agent.agentNpub == engine.identity.npub else {
+                outcome.ignoredAgentIds.append(agent.agentId)
+                return
+            }
             // Resume interrupted creation only while the original engine is
             // quarantined. A new proof must still pass create authorization below.
             if existingState == nil {
-                let engine = try await registry.engine(id: localRecord.id)
                 guard let binding, try engine.db.getSetting("control_plane_quarantine") == "1",
                       agent.desiredRev > binding.revision ||
                         (agent.desiredRev == binding.revision && binding.event == agent.desiredSig.id) else {
@@ -847,7 +912,7 @@ public actor AgentControlPlaneReconciler {
         reportedNeedsRepublish: Bool,
         outcome: inout AgentControlReconcileOutcome
     ) async throws {
-        // New agent (not provisioned locally yet).
+        // New agent (not provisioned locally yet) or adopted agent awaiting first diverged config apply.
         if localRecord == nil || (existingState?.appliedDesiredRev ?? 0) == 0 {
             switch authority {
             case .owner:
@@ -857,7 +922,7 @@ public actor AgentControlPlaneReconciler {
                         desired: desired,
                         originSigner: originSigner,
                         originId: originId,
-                        localRecord: nil,
+                        localRecord: localRecord,
                         existingState: existingState,
                         reason: "owner_approval_required_create",
                         epoch: epoch,
@@ -881,7 +946,7 @@ public actor AgentControlPlaneReconciler {
                         desired: desired,
                         originSigner: originSigner,
                         originId: originId,
-                        localRecord: nil,
+                        localRecord: localRecord,
                         existingState: existingState,
                         reason: "owner_approval_required_create",
                         epoch: epoch,
@@ -1033,10 +1098,80 @@ public actor AgentControlPlaneReconciler {
         let engine = try await registry.engine(id: targetId)
         try await client.requireAccess()
         let prior = try loadAppliedState(agentId: agent.agentId)
+        // A new identity cannot enroll until its owner grants membership.
+        // Keep this receipt distinct from confirmation of an applied event.
+        let provisioning = agent.desiredRev == 1 && agent.state == .active
+            && agent.desiredSignerNpub == client.pairing.ownerNpub
+            && agent.desiredOriginSig == nil && agent.desiredResealedByNpub == nil
+            && (localRecord == nil || localRecord?.provisioning != nil)
+            && (prior?.appliedDesiredRev ?? 0) == 0 && !desired.workspaces.isEmpty
+        var reportRevision = agent.reportedRev
+        if provisioning {
+            guard agent.agentNpub == nil || agent.agentNpub == engine.identity.npub,
+                  try engine.db.getSetting("control_plane_quarantine") == "1" else {
+                outcome.ignoredAgentIds.append(agent.agentId)
+                return
+            }
+            // Admission requires both heads at revision one. A committed PUT
+            // can outlive its response or the local receipt.
+            let receipt = "membership-v2:\(epoch):\(agent.desiredSig.id):1"
+            var pending = AgentControlReportedPayload(
+                agentId: agent.agentId, agentNpub: engine.identity.npub,
+                appliedDesiredRev: 0, pendingDesiredRev: agent.desiredRev,
+                pendingDesiredSigId: agent.desiredSig.id,
+                pendingReason: "workspace_membership_required", connectionState: "stopped",
+                activeProviderMode: nil, activeModelId: nil, enrolledWorkspaces: [], lastError: nil
+            )
+            if reportRevision == 0, agent.agentNpub == nil,
+               agent.reportedEnc == nil, agent.reportedSig == nil {
+                try await publishReported(agent, payload: pending, agentNpub: engine.identity.npub,
+                                          state: .active, epoch: epoch, key: key, receipt: receipt)
+                reportRevision = 1
+            } else {
+                let owner = client.pairing.ownerNpub
+                let device = client.deviceIdentity.npub
+                guard reportRevision == 1, !agent.isReportedStale,
+                      agent.agentNpub == pending.agentNpub, agent.deviceNpub == device,
+                      let enc = agent.reportedEnc, let sig = agent.reportedSig,
+                      (try? AgentControlCrypto.verifySlotProof(
+                        sig, envelope: enc, ownerNpub: owner, slot: .reported,
+                        subjectId: agent.agentId, epoch: epoch, rev: 1,
+                        deviceNpub: device, expectedSignerNpub: device
+                      )) == device else { throw ReportFailure() }
+                let aad = try AgentControlAAD(ownerNpub: owner, epoch: epoch, slot: .reported,
+                                              subjectId: agent.agentId, rev: 1)
+                guard let plain = try? AgentControlCrypto.open(enc, key: key, aad: aad),
+                      let stored = try? JSONDecoder().decode(AgentControlReportedPayload.self, from: plain)
+                else { throw ReportFailure() }
+                pending.updatedAt = stored.updatedAt
+                guard stored == pending else { throw ReportFailure() }
+                let setting = reportKey(agent.agentId)
+                if try hostDB.getSetting(setting) != receipt {
+                    try hostDB.setSetting(setting, value: receipt)
+                }
+            }
+        }
         let preserveTimer = prior?.appliedDesired?.internetMode == desired.internetMode
             && ["24h", "7d"].contains(desired.internetMode) && prior?.hasPendingLatch != true
-        let generation = try engine.db.getSetting("control_plane_stop_generation") ?? ""
-        try await applyDesired(desired, to: engine, baseFolder: baseFolder, preserveTimer: preserveTimer)
+        let generation: String
+        if provisioning {
+            guard let binding = await registry.record(id: targetId)?.provisioning,
+                  binding.event == agent.desiredSig.id else { throw CancellationError() }
+            // Older creation records started with a fresh database. A later Stop
+            // must never become the baseline on upgrade, retry or restart.
+            generation = binding.stopGeneration ?? ""
+        } else {
+            generation = try engine.db.getSetting("control_plane_stop_generation") ?? ""
+        }
+        do {
+            try await applyDesired(desired, to: engine, baseFolder: baseFolder,
+                                   preserveTimer: preserveTimer, provisioning: provisioning)
+        } catch {
+            // Membership changes need not emit a control-plane event. Re-fetch
+            // and reauthorize with the sync loop's bounded exponential backoff.
+            if provisioning { outcome.needsReportRetry = true }
+            throw error
+        }
         var nextApplied = AgentControlAppliedState(
             agentId: agent.agentId,
             localRecordId: targetId,
@@ -1062,7 +1197,7 @@ public actor AgentControlPlaneReconciler {
             agentNpub: engine.identity.npub,
             state: .active,
             epoch: epoch,
-            key: key
+            key: key, expectedRevision: reportRevision
         )
         outcome.appliedAgentIds.append(agent.agentId)
     }
@@ -1073,7 +1208,7 @@ public actor AgentControlPlaneReconciler {
         _ desired: AgentControlDesiredPayload,
         to engine: LocalAgentHostEngine,
         baseFolder: String?,
-        preserveTimer: Bool
+        preserveTimer: Bool, provisioning: Bool
     ) async throws {
         try engine.db.setSetting("control_plane_name", value: desired.name)
         try engine.db.setSetting("control_plane_display_name", value: desired.displayName ?? desired.name)
@@ -1142,6 +1277,8 @@ public actor AgentControlPlaneReconciler {
             let key = "\(normalized)|\(ws.workspaceId)"
             desiredKeys.insert(key)
             if var existing = currentByKey[key] {
+                // A previous attempt may have enrolled only part of the selection.
+                if provisioning { _ = try await engine.nstackClient.verifyMembership(binding: existing) }
                 existing.trustedAuthors = ws.trustedAuthors
                 existing.allowedApps = ws.allowedApps
                 existing.enabled = true
@@ -1169,34 +1306,104 @@ public actor AgentControlPlaneReconciler {
         record: LocalAgentRecord,
         engine: LocalAgentHostEngine
     ) async throws -> AgentControlDesiredPayload {
+        try await Self.buildBaseline(agentId: agentId, record: record, engine: engine)
+    }
+
+    public static func buildBaseline(
+        agentId: String,
+        record: LocalAgentRecord,
+        engine: LocalAgentHostEngine
+    ) async throws -> AgentControlDesiredPayload {
+        let profile = try await engine.savedProfile()
         let provider = try engine.db.providerConfig()
         let grants = try engine.db.folderGrants()
         let internet = try engine.db.internetGrant()
         let bindings = try engine.db.listBindings().filter(\.enabled)
         let effectiveInternet: String = internet.isCurrentlyAllowed() ? internet.mode.rawValue : "off"
+
+        func cleanText(_ raw: String?, maxLength: Int? = nil) -> String? {
+            guard let raw else { return nil }
+            let filtered = String(raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !filtered.isEmpty, !AgentControlValidation.containsCredentialLeak(filtered) else { return nil }
+            if let maxLength, filtered.count > maxLength {
+                return String(filtered.prefix(maxLength)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return filtered
+        }
+
+        let storedName = try engine.db.getSetting("control_plane_name")
+        let storedDisplay = try engine.db.getSetting("control_plane_display_name")
+        let storedAbout = try engine.db.getSetting("control_plane_about")
+        let storedAvatar = try engine.db.getSetting("control_plane_avatar_url")
+
+        let name = cleanText(storedName, maxLength: 80)
+            ?? cleanText(profile?.displayName, maxLength: 80)
+            ?? cleanText(profile?.name, maxLength: 80)
+            ?? cleanText(record.name, maxLength: 80)
+            ?? "Mac agent"
+        let displayName = cleanText(storedDisplay, maxLength: 80)
+            ?? cleanText(profile?.displayName, maxLength: 80)
+            ?? name
+        let about = cleanText(storedAbout) ?? cleanText(profile?.about)
+        let candidateAvatar = [storedAvatar, profile?.picture]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        let avatarURL: String? = candidateAvatar.flatMap { raw in
+            guard let comps = URLComponents(string: raw),
+                  comps.scheme?.lowercased() == "https",
+                  comps.host?.isEmpty == false,
+                  comps.user == nil, comps.password == nil, comps.fragment == nil else { return nil }
+            return raw
+        }
+
+        var seenFolders = Set<String>()
+        var hostFolders: [AgentControlFolderSpec] = []
+        for grant in grants {
+            guard let canonical = AgentControlValidation.canonicalFolderPath(grant.path),
+                  seenFolders.insert(canonical).inserted else { continue }
+            hostFolders.append(AgentControlFolderSpec(path: canonical, mode: grant.mode.rawValue))
+        }
+
+        var seenWorkspaces = Set<String>()
+        var workspaces: [AgentControlWorkspaceSpec] = []
+        for binding in bindings {
+            guard let origin = AgentControlValidation.normalizedOrigin(binding.origin),
+                  AgentControlCrypto.isLowercaseUUID(binding.workspaceId),
+                  seenWorkspaces.insert("\(origin)|\(binding.workspaceId)").inserted else { continue }
+            var seenAuthors = Set<String>()
+            let authors = binding.trustedAuthors.filter {
+                AgentControlBech32.isValidLowercaseNpub($0) && seenAuthors.insert($0).inserted
+            }
+            var seenApps = Set<String>()
+            let apps = binding.allowedApps.filter {
+                ($0 == "*" || AgentControlBech32.isValidLowercaseNpub($0)) && seenApps.insert($0).inserted
+            }
+            workspaces.append(AgentControlWorkspaceSpec(
+                origin: origin,
+                workspaceId: binding.workspaceId,
+                trustedAuthors: authors,
+                allowUnmentionedDM: true,
+                allowedApps: apps
+            ))
+        }
+
+        let workingFolder = record.baseFolder.flatMap(AgentControlValidation.canonicalFolderPath)
         return AgentControlDesiredPayload(
             agentId: agentId,
-            name: record.name,
-            displayName: try engine.db.getSetting("control_plane_display_name") ?? record.name,
-            about: try engine.db.getSetting("control_plane_about"),
-            avatarURL: try engine.db.getSetting("control_plane_avatar_url"),
+            name: name,
+            displayName: displayName,
+            about: about,
+            avatarURL: avatarURL,
             instructions: try engine.db.getSetting("control_plane_instructions") ?? "",
             desiredState: (try engine.db.desiredState()).rawValue,
             providerMode: provider.mode.rawValue,
             cliKind: provider.cliKind?.rawValue,
             modelId: provider.modelId,
-            workingFolder: record.baseFolder,
-            hostFolders: grants.map { AgentControlFolderSpec(path: $0.path, mode: $0.mode.rawValue) },
+            workingFolder: workingFolder,
+            hostFolders: hostFolders,
             internetMode: effectiveInternet,
-            workspaces: bindings.map {
-                AgentControlWorkspaceSpec(
-                    origin: $0.origin,
-                    workspaceId: $0.workspaceId,
-                    trustedAuthors: $0.trustedAuthors,
-                    allowUnmentionedDM: true,
-                    allowedApps: $0.allowedApps
-                )
-            }
+            workspaces: workspaces
         )
     }
 
@@ -1283,23 +1490,37 @@ public actor AgentControlPlaneReconciler {
 
     private struct ReportFailure: Error {}
 
+    static func appliedStateKey(origin: String, ownerNpub: String, deviceNpub: String, agentId: String) -> String {
+        "control_plane_applied:\(origin):\(ownerNpub):\(deviceNpub):\(agentId)"
+    }
+
+    static func reportConfirmationKey(origin: String, ownerNpub: String, deviceNpub: String, agentId: String) -> String {
+        appliedStateKey(origin: origin, ownerNpub: ownerNpub, deviceNpub: deviceNpub, agentId: agentId) + ":reported_event"
+    }
+
     private func reportKey(_ id: String) -> String {
-        appliedStateKey(id) + ":reported_event"
+        Self.reportConfirmationKey(
+            origin: client.pairing.origin,
+            ownerNpub: client.pairing.ownerNpub,
+            deviceNpub: client.deviceIdentity.npub,
+            agentId: id
+        )
     }
 
     private func publishReported(_ agent: AgentControlAgentRecord, payload: AgentControlReportedPayload,
-                                 agentNpub: String?, state: AgentControlAgentState, epoch: Int, key: Data) async throws {
-        // A same-epoch envelope can describe an earlier desired event. Only a
-        // successful PUT confirms this event, including after a forced refresh.
+                                 agentNpub: String?, state: AgentControlAgentState, epoch: Int, key: Data,
+                                 expectedRevision: Int64? = nil, receipt: String? = nil) async throws {
+        // A same-epoch envelope can describe an earlier desired event. Except for
+        // verified creation reports above, confirmation requires a successful PUT.
         // Delivery is at least once: a lost response after commit requires a
         // fresh snapshot and another CAS at its reported revision. Activation
         // has already been consumed and must not run again for that retry.
         let confirmation = reportKey(agent.agentId)
         do {
             try hostDB.setSetting(confirmation, value: "")
-            try await client.publishReported(agentId: agent.agentId, expectedReportedRev: agent.reportedRev,
+            try await client.publishReported(agentId: agent.agentId, expectedReportedRev: expectedRevision ?? agent.reportedRev,
                                              payload: payload, agentNpub: agentNpub, state: state, epoch: epoch, key: key)
-            try hostDB.setSetting(confirmation, value: agent.desiredSig.id)
+            try hostDB.setSetting(confirmation, value: receipt ?? agent.desiredSig.id)
         } catch let error as AgentControlHostError {
             if case .accessRevoked = error { throw error }
             throw ReportFailure()
@@ -1309,7 +1530,12 @@ public actor AgentControlPlaneReconciler {
     }
 
     private func appliedStateKey(_ agentId: String) -> String {
-        "control_plane_applied:\(client.pairing.origin):\(client.pairing.ownerNpub):\(client.deviceIdentity.npub):\(agentId)"
+        Self.appliedStateKey(
+            origin: client.pairing.origin,
+            ownerNpub: client.pairing.ownerNpub,
+            deviceNpub: client.deviceIdentity.npub,
+            agentId: agentId
+        )
     }
 
     public func loadAppliedState(agentId: String) throws -> AgentControlAppliedState? {

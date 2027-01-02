@@ -1,3 +1,4 @@
+import AmbulandoSyncCrypto
 import Foundation
 
 /// This installation's stable identity. It names the machine for the human ("Pete's MacBook") and is deliberately separate from
@@ -38,6 +39,7 @@ public struct LocalAgentRecord: Codable, Sendable, Equatable, Identifiable {
         let scope: String
         let event: String
         let revision: Int64
+        var stopGeneration: String?
     }
     var provisioning: Provisioning? = nil
 }
@@ -58,6 +60,65 @@ public struct LocalAgentSummary: Codable, Sendable, Equatable, Identifiable {
     public var lastError: String?
     public var isOriginal: Bool
     public var picture: String? = nil
+    public var controlPlaneAgentId: String? = nil
+}
+
+/// Verified local agent snapshot prepared by the host for registering an existing agent on NStack `agent-control.v1`.
+public struct ControlPlaneAdoptionDraft: Codable, Sendable, Equatable {
+    public let localAgentId: String
+    public let agentNpub: String
+    public let deviceNpub: String
+    public let pairing: AgentControlPairing
+    public let desired: AgentControlDesiredPayload
+
+    public init(
+        localAgentId: String,
+        agentNpub: String,
+        deviceNpub: String,
+        pairing: AgentControlPairing,
+        desired: AgentControlDesiredPayload
+    ) {
+        self.localAgentId = localAgentId
+        self.agentNpub = agentNpub
+        self.deviceNpub = deviceNpub
+        self.pairing = pairing
+        self.desired = desired
+    }
+}
+
+/// Verified control-plane row details committed onto an existing local agent after NStack registration.
+public struct ControlPlaneAdoptionCommit: Codable, Sendable, Equatable {
+    public let localAgentId: String
+    public let controlPlaneAgentId: String
+    public let origin: String
+    public let ownerNpub: String
+    public let deviceNpub: String
+    public let agentNpub: String
+    public let desiredRev: Int64
+    public let eventId: String
+    public let desired: AgentControlDesiredPayload
+
+    public init(
+        localAgentId: String,
+        controlPlaneAgentId: String,
+        origin: String,
+        ownerNpub: String,
+        deviceNpub: String,
+        agentNpub: String,
+        desiredRev: Int64,
+        eventId: String,
+        desired: AgentControlDesiredPayload
+    ) {
+        self.localAgentId = localAgentId
+        self.controlPlaneAgentId = controlPlaneAgentId
+        self.origin = origin
+        self.ownerNpub = ownerNpub
+        self.deviceNpub = deviceNpub
+        self.agentNpub = agentNpub
+        self.desiredRev = desiredRev
+        self.eventId = eventId
+        self.desired = desired
+    }
 }
 
 /// Owns every agent on this device: one `LocalAgentHostEngine` per agent, each with its own private state folder, Keychain
@@ -360,7 +421,7 @@ public actor LocalAgentRegistry {
                                           deviceName: device.name, agentNpub: health.agentNpub, desiredState: health.desiredState,
                                           connectionState: health.connectionState, providerMode: health.providerMode,
                                           enrolledWorkspaceCount: health.enrolledWorkspaceCount, lastError: health.lastError, isOriginal: record.id == "primary",
-                                          picture: profile?.picture))
+                                          picture: profile?.picture, controlPlaneAgentId: record.controlPlaneAgentId))
         }
         return rows
     }
@@ -411,11 +472,15 @@ public actor LocalAgentRegistry {
         }
         try home.prepare(new: true)
         let recordId = explicitId ?? UUID().uuidString.lowercased()
-        let record = LocalAgentRecord(id: recordId, name: trimmed, slug: slug, baseFolder: home.path, separateState: true, deviceId: device.deviceId, createdAt: Date(), remote: remote, controlPlaneAgentId: explicitId, provisioning: provisioning)
+        var record = LocalAgentRecord(id: recordId, name: trimmed, slug: slug, baseFolder: home.path, separateState: true, deviceId: device.deviceId, createdAt: Date(), remote: remote, controlPlaneAgentId: explicitId, provisioning: provisioning)
         let engine = try makeEngine(record)
         // Configure the new engine before publishing it. Keep this synchronous until
         // persist succeeds so another request cannot race the slug and folder checks.
         do {
+            // Capture the signed creation's baseline before exposing the engine to Stop.
+            if provisioning != nil {
+                record.provisioning?.stopGeneration = try engine.db.getSetting("control_plane_stop_generation") ?? ""
+            }
             if explicitId != nil {
                 try engine.db.setSetting("control_plane_quarantine", value: "1")
                 try engine.db.setDesiredState(.stopped)
@@ -543,6 +608,189 @@ public actor LocalAgentRegistry {
         await stopControlPlane()
         let hostDB = try hostSettingsDatabase()
         try hostDB.setSetting(AgentControlPlaneClient.pairingSettingKey, value: "")
+    }
+
+    private func requireActiveControlPlanePairing() throws -> (pairing: AgentControlPairing, deviceNpub: String, hostDB: LocalAgentDatabase) {
+        guard let pairing = try controlPlanePairing() else {
+            throw AgentControlHostError.notPaired
+        }
+        let deviceNpub = try ensureDeviceIdentity().npub
+        let hostDB = try hostSettingsDatabase()
+        let revocationKey = "control_plane_revoked:" + SHA256Hex.of([pairing.origin, pairing.ownerNpub, deviceNpub])
+        guard try hostDB.getSetting(revocationKey) != "1" else {
+            throw AgentControlHostError.accessRevoked(code: "device_revoked")
+        }
+        return (pairing, deviceNpub, hostDB)
+    }
+
+    /// Reads an unadopted local agent's validated baseline config so the Mac owner UI can register it
+    /// on NStack `agent-control.v1` while preserving its existing `agent_npub`, home folder, and workspace bindings.
+    public func prepareControlPlaneAdoption(
+        localAgentId: String,
+        controlPlaneAgentId: String
+    ) async throws -> ControlPlaneAdoptionDraft {
+        guard isLowercaseUUID(controlPlaneAgentId) else {
+            throw LocalAgentError.message("Invalid control-plane agent id.")
+        }
+        let (pairing, deviceNpub, _) = try requireActiveControlPlanePairing()
+        guard let record = record(id: localAgentId) else {
+            throw LocalAgentError.message("No agent with id \(localAgentId) on this device.")
+        }
+        guard record.controlPlaneAgentId == nil else {
+            throw LocalAgentError.message("This agent is already managed by the encrypted control plane.")
+        }
+        guard !records.contains(where: { $0.id == controlPlaneAgentId || $0.controlPlaneAgentId == controlPlaneAgentId }) else {
+            throw LocalAgentError.message("An agent with id \(controlPlaneAgentId) already exists on this device.")
+        }
+        let engine = try engine(id: localAgentId)
+        let desired = try await AgentControlPlaneReconciler.buildBaseline(
+            agentId: controlPlaneAgentId,
+            record: record,
+            engine: engine
+        )
+        try AgentControlValidation.validateDesired(desired, expectedAgentId: controlPlaneAgentId)
+        return ControlPlaneAdoptionDraft(
+            localAgentId: record.id,
+            agentNpub: engine.identity.npub,
+            deviceNpub: deviceNpub,
+            pairing: pairing,
+            desired: desired
+        )
+    }
+
+    /// Atomically binds an existing local agent to its registered NStack control-plane row, seeds durable
+    /// `AgentControlAppliedState` in host SQLite, detaches any legacy `RemoteAgentBinding`, and wakes
+    /// the reconciler to publish initial `PUT /reported`.
+    public func commitControlPlaneAdoption(_ commit: ControlPlaneAdoptionCommit) async throws -> LocalAgentSummary {
+        guard isLowercaseUUID(commit.controlPlaneAgentId) else {
+            throw LocalAgentError.message("Invalid control-plane agent id.")
+        }
+        guard commit.desiredRev >= 1, AgentControlCrypto.isEventIdHex(commit.eventId) else {
+            throw LocalAgentError.message("Invalid control-plane revision or event id.")
+        }
+        try AgentControlValidation.validateDesired(commit.desired, expectedAgentId: commit.controlPlaneAgentId)
+        let (pairing, deviceNpub, hostDB) = try requireActiveControlPlanePairing()
+        guard let normalizedOrigin = AgentControlValidation.normalizedOrigin(commit.origin),
+              normalizedOrigin == pairing.origin,
+              commit.ownerNpub == pairing.ownerNpub,
+              commit.deviceNpub == deviceNpub else {
+            throw LocalAgentError.message("Control-plane pairing does not match this Mac.")
+        }
+        guard let initialRecord = record(id: commit.localAgentId) else {
+            throw LocalAgentError.message("No agent with id \(commit.localAgentId) on this device.")
+        }
+        let engine = try engine(id: initialRecord.id)
+        guard engine.identity.npub == commit.agentNpub else {
+            throw LocalAgentError.message("Control-plane agent_npub does not match the local agent identity.")
+        }
+        if initialRecord.controlPlaneAgentId == commit.controlPlaneAgentId {
+            if let reconciler = controlPlaneReconciler {
+                Task { await reconciler.triggerReconcile() }
+            }
+            guard let row = try await list().first(where: { $0.id == initialRecord.id }) else {
+                throw LocalAgentError.message("Agent removed during adoption.")
+            }
+            return row
+        }
+        guard initialRecord.controlPlaneAgentId == nil else {
+            throw LocalAgentError.message("This agent is already bound to another control-plane id.")
+        }
+        guard !records.contains(where: {
+            ($0.id == commit.controlPlaneAgentId || $0.controlPlaneAgentId == commit.controlPlaneAgentId) && $0.id != initialRecord.id
+        }) else {
+            throw LocalAgentError.message("An agent with id \(commit.controlPlaneAgentId) already exists on this device.")
+        }
+
+        // Compute the current local baseline before committing. Re-verify registry invariants after awaiting.
+        let currentBaseline = try await AgentControlPlaneReconciler.buildBaseline(
+            agentId: commit.controlPlaneAgentId,
+            record: initialRecord,
+            engine: engine
+        )
+        guard let index = records.firstIndex(where: { $0.id == commit.localAgentId }) else {
+            throw LocalAgentError.message("No agent with id \(commit.localAgentId) on this device.")
+        }
+        if records[index].controlPlaneAgentId == commit.controlPlaneAgentId {
+            guard let row = try await list().first(where: { $0.id == commit.localAgentId }) else {
+                throw LocalAgentError.message("Agent removed during adoption.")
+            }
+            return row
+        }
+        guard records[index].controlPlaneAgentId == nil else {
+            throw LocalAgentError.message("This agent is already bound to another control-plane id.")
+        }
+        guard !records.contains(where: {
+            ($0.id == commit.controlPlaneAgentId || $0.controlPlaneAgentId == commit.controlPlaneAgentId) && $0.id != commit.localAgentId
+        }) else {
+            throw LocalAgentError.message("An agent with id \(commit.controlPlaneAgentId) already exists on this device.")
+        }
+
+        let matchesBaseline = (commit.desired == currentBaseline)
+        var appliedState: AgentControlAppliedState
+        if matchesBaseline {
+            appliedState = AgentControlAppliedState(
+                agentId: commit.controlPlaneAgentId,
+                localRecordId: records[index].id,
+                appliedDesiredRev: commit.desiredRev,
+                appliedDesired: commit.desired
+            )
+            appliedState.eventId = commit.eventId
+        } else {
+            // Remote desired already diverged (e.g. edited before crash recovery): bind with rev 0
+            // so the reconciler verifies and applies the owner-signed config onto this engine in place.
+            appliedState = AgentControlAppliedState(
+                agentId: commit.controlPlaneAgentId,
+                localRecordId: records[index].id,
+                appliedDesiredRev: 0,
+                appliedDesired: nil
+            )
+        }
+
+        let stateKey = AgentControlPlaneReconciler.appliedStateKey(
+            origin: pairing.origin,
+            ownerNpub: pairing.ownerNpub,
+            deviceNpub: deviceNpub,
+            agentId: commit.controlPlaneAgentId
+        )
+        let reportConfirmKey = AgentControlPlaneReconciler.reportConfirmationKey(
+            origin: pairing.origin,
+            ownerNpub: pairing.ownerNpub,
+            deviceNpub: deviceNpub,
+            agentId: commit.controlPlaneAgentId
+        )
+        let previousStateRaw = try hostDB.getSetting(stateKey)
+        let previousReportRaw = try hostDB.getSetting(reportConfirmKey)
+        let previousRecord = records[index]
+
+        try hostDB.saveJSON(appliedState, key: stateKey)
+        try hostDB.setSetting(reportConfirmKey, value: "")
+        records[index].controlPlaneAgentId = commit.controlPlaneAgentId
+        records[index].remote = nil
+        records[index].provisioning = nil
+        do {
+            try persist()
+        } catch {
+            records[index] = previousRecord
+            try? hostDB.setSetting(stateKey, value: previousStateRaw ?? "")
+            try? hostDB.setSetting(reportConfirmKey, value: previousReportRaw ?? "")
+            throw error
+        }
+
+        if matchesBaseline {
+            try? engine.db.setSetting("control_plane_name", value: commit.desired.name)
+            try? engine.db.setSetting("control_plane_display_name", value: commit.desired.displayName ?? commit.desired.name)
+            try? engine.db.setSetting("control_plane_about", value: commit.desired.about ?? "")
+            try? engine.db.setSetting("control_plane_avatar_url", value: commit.desired.avatarURL ?? "")
+            try? engine.db.setSetting("control_plane_instructions", value: commit.desired.instructions)
+        }
+
+        if let reconciler = controlPlaneReconciler {
+            Task { await reconciler.triggerReconcile() }
+        }
+        guard let row = try await list().first(where: { $0.id == commit.localAgentId }) else {
+            throw LocalAgentError.message("Agent removed during adoption.")
+        }
+        return row
     }
 
     /// Boots the headless control-plane SSE reconciler if this host is already paired.

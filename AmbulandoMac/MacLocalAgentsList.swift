@@ -705,7 +705,202 @@ private struct MacPairButton: View {
         guard let saved = result.saved, saved.origin == target.origin, saved.ownerNpub == owner,
               try await host.device().deviceNpub == key else { return }
         try check()
+        await ui.localAgent.refresh()
         status = result.running ? "Pairing saved. Sync loop started. Connection unverified."
             : "Pairing saved. Sync isn’t running. Retry to start it."
+    }
+}
+
+struct MacAdoptLocalAgentSection: View {
+    @Environment(AppModel.self) private var model
+    @Environment(MacUI.self) private var ui
+    let localId: String
+    let account: String
+    @State private var busy = false
+    @State private var status = ""
+    @State private var isError = false
+
+    private var summary: LocalAgentSummary? {
+        ui.localAgent.agents.first { $0.id == localId }
+    }
+
+    private var isPairedToCurrentAccount: Bool {
+        guard let pairing = ui.localAgent.controlPlanePairing,
+              let connection = model.connection,
+              URLComponents(string: connection.origin)?.scheme?.lowercased() == "https",
+              let target = try? AgentControlPairing(origin: connection.origin, ownerNpub: connection.signerNpub) else {
+            return false
+        }
+        return pairing.origin == target.origin && pairing.ownerNpub == target.ownerNpub
+    }
+
+    var body: some View {
+        if let summary {
+            Section("Encrypted control plane") {
+                if let controlPlaneId = summary.controlPlaneAgentId {
+                    LabeledContent("Status", value: "Managed on this Mac")
+                    LabeledContent("Control-plane ID") {
+                        Text(controlPlaneId).font(.amb(.caption)).textSelection(.enabled)
+                    }
+                    Text("Managed through encrypted NStack agent control. Identity, keys, folder, and history stay on this Mac.")
+                        .font(.amb(.caption)).foregroundStyle(.secondary)
+                } else if !isPairedToCurrentAccount {
+                    Text("Pair this Mac above to adopt this agent into encrypted control-plane management.")
+                        .font(.amb(.footnote)).foregroundStyle(.secondary)
+                } else {
+                    Text("Brings this agent under encrypted control-plane management without changing its identity, keys, folder, or history. After adoption, Mac reboots wait for control-plane sync before resuming.")
+                        .font(.amb(.caption)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(busy ? "Adopting…" : "Adopt local agent") {
+                        busy = true
+                        status = ""
+                        isError = false
+                        Task {
+                            defer { busy = false }
+                            do {
+                                try await adopt(expectedNpub: summary.agentNpub)
+                            } catch {
+                                isError = true
+                                if status.isEmpty {
+                                    status = error.localizedDescription
+                                }
+                            }
+                        }
+                    }
+                    .disabled(busy || ui.localAgent.rootClient == nil || !ui.localAgent.readyForPairing || !model.isUnlocked)
+                    .accessibilityIdentifier("agents.local.adopt.\(summary.slug)")
+                }
+                if !status.isEmpty {
+                    Text(status)
+                        .font(.amb(.caption))
+                        .foregroundStyle(isError ? Amb.destructive : Amb.success)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func adopt(expectedNpub: String) async throws {
+        guard let connection = model.connection, let sync = model.sync,
+              let host = ui.localAgent.rootClient else { throw IdentityError.locked }
+        let checkScope: @MainActor @Sendable () throws -> Void = {
+            try Task.checkCancellation()
+            guard model.agentAccount == account, ui.localAgent.rootClient === host,
+                  model.sync?.engine === sync.engine else { throw IdentityError.locked }
+        }
+        let check: @MainActor @Sendable () throws -> Void = {
+            try checkScope()
+            guard ui.localAgent.readyForPairing else { throw IdentityError.locked }
+        }
+        try check()
+        let owner = connection.signerNpub
+        guard URLComponents(string: connection.origin)?.scheme?.lowercased() == "https",
+              let target = try? AgentControlPairing(origin: connection.origin, ownerNpub: owner) else {
+            status = "Adoption requires an HTTPS server. HTTP and native .fips connections are unsupported."
+            throw LocalAgentError.message(status)
+        }
+        let helper: HostPairingStatus
+        do {
+            helper = try await host.pairingStatus()
+        } catch {
+            status = "Start or update the Agent Host before adopting this agent."
+            throw error
+        }
+        guard let saved = helper.saved, saved.origin == target.origin, saved.ownerNpub == owner else {
+            status = "Pair this Mac with this account first."
+            throw LocalAgentError.message(status)
+        }
+        try check()
+        let device = try await host.device()
+        guard let deviceNpub = device.deviceNpub, deviceNpub != owner else { throw IdentityError.locked }
+        try check()
+
+        let client = TowerClient(
+            origin: try TowerOrigin(connection.origin),
+            transport: PairingTransport(base: sync.transport, check: check),
+            signer: sync.identity
+        )
+        let plane = AgentControlPlane(client: client, identity: sync.identity, signerNpub: owner)
+        let initialSnapshot = try await plane.fetchSnapshot(ownerNpub: owner)
+        try check()
+        guard initialSnapshot.ownerNpub == owner, initialSnapshot.verificationFailures.isEmpty,
+              initialSnapshot.devices.contains(where: { $0.record.deviceNpub == deviceNpub && !$0.record.isRevoked }) else {
+            status = "This Mac is not actively paired on NStack. Pair this Mac and retry."
+            throw LocalAgentError.message(status)
+        }
+
+        // Crash-safe retry: reuse an existing non-removed NStack row with the same agent_npub instead of creating a duplicate.
+        let matchingRows = initialSnapshot.agents.filter {
+            $0.record.state != .removed && $0.record.agentNpub == expectedNpub
+        }
+        let registered: AgentControlDecryptedAgent
+        if let existing = matchingRows.first {
+            guard matchingRows.count == 1 else {
+                status = "Multiple control-plane entries exist for this agent identity."
+                throw LocalAgentError.message(status)
+            }
+            guard existing.record.deviceNpub == deviceNpub else {
+                status = "This agent identity is already registered on another device."
+                throw LocalAgentError.message(status)
+            }
+            guard existing.effectiveState == .active, existing.originSignerNpub == owner else {
+                status = "An unapproved control-plane entry exists for this agent. Approve it before adopting."
+                throw LocalAgentError.message(status)
+            }
+            registered = existing
+        } else {
+            let newAgentId = UUID().uuidString.lowercased()
+            let draft = try await host.prepareControlPlaneAdoption(localAgentId: localId, controlPlaneAgentId: newAgentId)
+            try check()
+            guard draft.localAgentId == localId,
+                  draft.agentNpub == expectedNpub,
+                  draft.deviceNpub == deviceNpub,
+                  draft.pairing.origin == target.origin,
+                  draft.pairing.ownerNpub == owner else {
+                throw LocalAgentError.message("Local agent state changed during adoption. Retry.")
+            }
+            try await plane.createAgent(
+                agentId: newAgentId,
+                deviceNpub: deviceNpub,
+                desired: draft.desired,
+                agentNpub: draft.agentNpub,
+                state: .active
+            )
+            status = "Registered on NStack. Local binding unconfirmed — retry Adopt to finish."
+            try check()
+            let refreshed = try await plane.fetchSnapshot(ownerNpub: owner)
+            try check()
+            guard refreshed.ownerNpub == owner, refreshed.verificationFailures.isEmpty,
+                  let created = refreshed.agents.first(where: {
+                      $0.record.agentId == newAgentId &&
+                      $0.record.deviceNpub == deviceNpub &&
+                      $0.record.agentNpub == expectedNpub &&
+                      $0.effectiveState == .active
+                  }) else {
+                throw LocalAgentError.message("Could not verify the new control-plane entry on NStack. Retry Adopt.")
+            }
+            registered = created
+        }
+
+        try check()
+        let commit = ControlPlaneAdoptionCommit(
+            localAgentId: localId,
+            controlPlaneAgentId: registered.record.agentId,
+            origin: target.origin,
+            ownerNpub: owner,
+            deviceNpub: deviceNpub,
+            agentNpub: expectedNpub,
+            desiredRev: registered.record.desiredRev,
+            eventId: registered.record.desiredSig.id,
+            desired: registered.desired
+        )
+        let updated = try await host.commitControlPlaneAdoption(commit)
+        guard updated.id == localId, updated.controlPlaneAgentId == registered.record.agentId else {
+            throw LocalAgentError.message("Local adoption binding could not be confirmed. Retry.")
+        }
+        await ui.localAgent.refresh()
+        ui.accountAgents.requestRefresh()
+        isError = false
+        status = "Adopted into encrypted control plane."
     }
 }
