@@ -30,12 +30,38 @@ struct AntigravityPermissionTests {
         }
     }
 
+    @Test func noPromptWithoutSelectedModel() async throws {
+        let process = try ManagedProcess.launch(executable: "/bin/cat", arguments: [], environment: [:], directory: nil)
+        defer { process.closeInput() }
+        for result: [String: Any] in [
+            ["sessionId": "s", "configOptions": [["id": "mode", "currentValue": "plan"]]],
+            ["sessionId": "s", "models": ["currentModelId": " "],
+             "configOptions": [["id": "model", "currentValue": ""]]]
+        ] {
+            var turn = AntigravityTurn(process: process, directory: "/tmp", prompt: "test", approveAll: false)
+            _ = turn.receive(["id": 1, "result": ["protocolVersion": 1]])
+            _ = turn.receive(["id": 2, "result": result])
+            #expect(turn.failed && turn.missingModel)
+        }
+        process.closeInput()
+        var methods = [String]()
+        for await line in process.lines {
+            let frame = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+            if let method = frame?["method"] as? String { methods.append(method) }
+        }
+        #expect(await process.wait() == 0)
+        #expect(methods == ["initialize", "session/new", "initialize", "session/new"])
+    }
+
     @Test func routing() async throws {
         let process = try ManagedProcess.launch(executable: "/bin/cat", arguments: [], environment: [:], directory: nil)
         defer { process.closeInput() }
+        let sessionResponse: [String: Any] = ["id": 2, "result": [
+            "sessionId": "current", "configOptions": [["id": "model", "currentValue": "test"]]
+        ] as [String: Any]]
         var turn = AntigravityTurn(process: process, directory: "/tmp", prompt: "test", approveAll: false)
         _ = turn.receive(["id": 1, "result": ["protocolVersion": 1]])
-        _ = turn.receive(["id": 2, "result": ["sessionId": "current"]])
+        _ = turn.receive(sessionResponse)
         let options = [["kind": "allow_once", "optionId": "one"], ["kind": "allow_always", "optionId": "all"],
                        ["kind": "reject_once", "optionId": "no"]]
         func request(_ id: Int, _ session: String = "current") -> [String: Any] {
@@ -55,7 +81,7 @@ struct AntigravityPermissionTests {
         turn.resolve(nil)
         var auto = AntigravityTurn(process: process, directory: "/tmp", prompt: "test", approveAll: true)
         _ = auto.receive(["id": 1, "result": ["protocolVersion": 1]])
-        _ = auto.receive(["id": 2, "result": ["sessionId": "current"]])
+        _ = auto.receive(sessionResponse)
         _ = auto.receive(request(12))
         #expect(auto.permission == nil)
         _ = auto.receive(["id": 13, "method": "session/request_permission",
@@ -65,7 +91,7 @@ struct AntigravityPermissionTests {
                           "params": ["sessionId": "current", "options": [options[0]]] as [String: Any]])
         var implicit = AntigravityTurn(process: process, directory: "/tmp", prompt: "test", approveAll: false, autoApproveOnce: true)
         _ = implicit.receive(["id": 1, "result": ["protocolVersion": 1]])
-        _ = implicit.receive(["id": 2, "result": ["sessionId": "current"]])
+        _ = implicit.receive(sessionResponse)
         _ = implicit.receive(request(15))
         _ = implicit.receive(request(16))
         _ = implicit.receive(["id": 17, "method": "session/request_permission",

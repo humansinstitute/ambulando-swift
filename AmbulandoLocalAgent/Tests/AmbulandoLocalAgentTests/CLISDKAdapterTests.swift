@@ -4,7 +4,7 @@ import Testing
 
 @Suite(.serialized)
 struct CLISDKAdapterTests {
-    private func run(remote: Bool = false, routine: Bool = false, kind: BYOCLIKind = .codex, script: String? = nil, executable: String? = nil, prompt: String = "-test",
+    private func run(remote: Bool = false, internetAllowed: Bool = true, routine: Bool = false, kind: BYOCLIKind = .codex, script: String? = nil, executable: String? = nil, prompt: String = "-test",
                      approveAll: Bool = false, readOnly: [String]? = nil, readWrite: [String] = [],
                      timeout: Duration = .seconds(3), saved: String? = nil, cancelWhenThinking: Bool = false) async throws -> (CLISDKRunOutput, [String]) {
         let fm = FileManager.default
@@ -42,9 +42,12 @@ struct CLISDKAdapterTests {
         defer { pair.continuation.finish() }
         let observe: (@Sendable (RoutineActivity, UUID?) -> Void)? = routine ? { @Sendable _, _ in } : nil
         let result = try await adapter.run(jobId: UUID().uuidString, kind: kind,
-            remote: remote, internetAllowed: !remote, approveAll: approveAll, executableOverride: executable ?? cli.path, prompt: prompt, workDir: work.path,
+            remote: remote, internetAllowed: internetAllowed, approveAll: approveAll, executableOverride: executable ?? cli.path, prompt: prompt, workDir: work.path,
             readOnlyFolders: readOnly ?? [canonicalFilesystemPath(work.appendingPathComponent("readonly").path)],
             readWriteFolders: [canonicalFilesystemPath(work.path)] + readWrite, routineActivity: observe, progress: pair.continuation)
+        if !internetAllowed {
+            #expect(!fm.fileExists(atPath: work.appendingPathComponent("spawned").path))
+        }
         pair.continuation.finish()
         return (result, await consumer.value)
     }
@@ -576,10 +579,32 @@ struct CLISDKAdapterTests {
         read -r line; case "$line" in *initialize*) ;; *) exit 42;; esac
         echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
         read -r line; case "$line" in *new*) ;; *) exit 43;; esac
-        echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}'
+        echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","models":{"currentModelId":"test"}}}'
         read -r line; case "$line" in *-test*) ;; *) exit 44;; esac
 
         """
+
+    @Test func internetOffBlocksLaunch() async throws {
+        for kind in BYOCLIKind.allCases {
+            let (result, updates) = try await run(internetAllowed: false, kind: kind, script: ": > spawned; exit 42")
+            #expect(result.status == "failed")
+            #expect(result.exitCode == 1)
+            #expect(result.text.contains("Internet access is off"))
+            #expect(result.text.contains("agent settings"))
+            #expect(result.text.contains(kind.title))
+            #expect(updates.isEmpty)
+        }
+    }
+
+    @Test func missingModelFailsBeforePrompt() async throws {
+        let script = handshake.replacingOccurrences(
+            of: #""models":{"currentModelId":"test"}"#,
+            with: #""configOptions":[{"id":"mode","currentValue":"plan"}]"#)
+        let (result, _) = try await run(kind: .antigravity, script: script)
+        #expect(result.status == "failed")
+        #expect(result.exitCode != 0)
+        #expect(result.text.contains("Antigravity couldn’t load a model"))
+    }
 
     @Test func approvalPersistsOnlyForSelectedAgent() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

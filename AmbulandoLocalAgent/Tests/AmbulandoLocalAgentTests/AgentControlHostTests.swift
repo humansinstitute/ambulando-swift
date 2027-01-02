@@ -1433,7 +1433,7 @@ struct AgentControlHostTests {
         let id = "dddddddd-cccc-4bbb-8aaa-ffffffffffff"
         func snapshot(_ rev: Int64, _ instructions: String, state: AgentControlAgentState = .active,
                       unauthorized: Bool = false) throws -> AgentControlSnapshot {
-            let desired = AgentControlDesiredPayload(agentId: id, name: "Managed", instructions: instructions, desiredState: "enabled", cliKind: "codex")
+            let desired = AgentControlDesiredPayload(agentId: id, name: "Managed", instructions: instructions, desiredState: "enabled", cliKind: "codex", internetMode: "24h")
             let row = try Self.sealDesiredRow(ownerNpub: owner.npub, deviceNpub: device.npub, agentId: id,
                 epoch: 1, rev: rev, key: key, desired: desired, signer: unauthorized ? Self.keyPair(0x55) : owner,
                 wireState: state, desiredMode: state == .removed ? .standard(state: .removed) : nil)

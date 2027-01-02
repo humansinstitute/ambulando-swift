@@ -169,6 +169,12 @@ public actor CLISDKAdapter {
         progress: AsyncStream<LocalAgentProgress>.Continuation? = nil
     ) async throws -> CLISDKRunOutput {
         guard activeProcess == nil else { throw LocalAgentError.message("A CLI is already running.") }
+        guard internetAllowed else {
+            db.recordRuntime(.init(stage: .setup, reason: .permission, cli: kind))
+            return .init(status: "failed",
+                         text: "Internet access is off for this agent. Enable Internet access in agent settings to run \(kind.title).",
+                         exitCode: 1)
+        }
         cancelled = false
         let prompt = bridge == nil ? prompt : """
         Mac host bridge job. For Ambulando use `ambulando context --json` and unprefixed commands
@@ -521,6 +527,11 @@ public actor CLISDKAdapter {
         default: true
         }
         guard !timedOut, !failed, complete, code == 0, !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            if acp?.missingModel == true {
+                return .init(status: "failed",
+                             text: "Antigravity couldn’t load a model. Check your sign-in with agy, model access and Internet connection on this Mac.",
+                             exitCode: code == 0 ? 1 : code)
+            }
             let issue = timedOut ? "timed out" : failure ?? Self.failureCategory(proc.stderrDiagnostic) ?? "failed without a complete reply"
             if kind == .claudeCode {
                 let advice = subscription == nil ? " Check claude auth status with this installation."

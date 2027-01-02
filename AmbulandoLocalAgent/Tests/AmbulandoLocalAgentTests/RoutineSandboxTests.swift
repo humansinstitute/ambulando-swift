@@ -360,6 +360,16 @@ final class RoutineSandboxTests: XCTestCase {
                                     FolderGrant(path: ws.readOnly.path, mode: .readOnly)])
         _ = try await engine.setInternetPermission(.off)
 
+        do {
+            _ = try await engine.routineAgent("Summarise the synthetic input.", inputs: Data("{}".utf8),
+                                              binding: binding, stepKey: "summarise")
+            XCTFail("Internet-off routine should fail before launch")
+        } catch let failure as RoutineStepFailure {
+            XCTAssertTrue(failure.message.contains("Internet access is off"))
+            XCTAssertTrue(failure.message.contains(kind.title))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: argsOut.path))
+        _ = try await engine.setInternetPermission(.hours24)
         let result = try await engine.routineAgent("Summarise the synthetic input.", inputs: Data("{}".utf8),
                                                    binding: binding, stepKey: "summarise")
         XCTAssertEqual(result.result, "Synthetic CLI routine finished")

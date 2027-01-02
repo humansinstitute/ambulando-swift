@@ -12,6 +12,7 @@ struct AntigravityTurn {
     private var messageID: String?
     private(set) var answer = ""
     private(set) var finished = false
+    private(set) var missingModel = false
     private(set) var failed = false
 
     init(process: ManagedProcess, directory: String, prompt: String, approveAll: Bool, autoApproveOnce: Bool = false) {
@@ -111,6 +112,18 @@ struct AntigravityTurn {
             send(["id": 2, "method": "session/new", "params": ["cwd": directory, "mcpServers": []] as Object])
         case 2:
             guard let id = result["sessionId"] as? String, !id.isEmpty else { failed = true; return nil }
+            let models = result["models"] as? [String: Any]
+            let options = result["configOptions"] as? [[String: Any]]
+            func populated(_ value: Any?) -> Bool {
+                (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            }
+            guard populated(models?["currentModelId"]) || options?.contains(where: {
+                $0["id"] as? String == "model" && populated($0["currentValue"])
+            }) == true else {
+                missingModel = true
+                failed = true
+                return nil
+            }
             session = id
             send(["id": 3, "method": "session/prompt", "params": [
                 "sessionId": id, "prompt": [["type": "text", "text": prompt]]

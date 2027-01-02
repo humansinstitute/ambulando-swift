@@ -1524,6 +1524,7 @@ extension RoutineEngineTests {
         echo '{"type":"result","result":"Fixture final turn"}'
         """.write(to: cli, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+        _ = try await engine.setInternetPermission(.hours24)
         try await engine.setProviderConfig(.init(mode: .byoCLISDK, modelId: "cli", cliKind: .claudeCode,
                                                  cliExecutablePath: cli.path))
         let scopeID = id()

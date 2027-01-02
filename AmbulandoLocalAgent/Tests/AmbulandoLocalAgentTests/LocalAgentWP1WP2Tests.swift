@@ -1379,6 +1379,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
             """.write(to: fakeCLI, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCLI.path)
 
+        _ = try await engine.setInternetPermission(.hours24)
         try await engine.setProviderConfig(ProviderConfiguration(
             mode: .byoCLISDK,
             modelId: "claude-code-local",
@@ -1746,11 +1747,24 @@ final class LocalAgentActivityTests: XCTestCase {
             : #"{"type":"result","result":"Folder summarised"}"#
         try "#!/bin/sh\n\(events)\nsleep \(cliSeconds)\necho '\(answer)'\n".write(to: fakeCLI, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCLI.path)
+        _ = try await engine.setInternetPermission(.hours24)
         try await engine.setProviderConfig(ProviderConfiguration(mode: .byoCLISDK, modelId: "cli", cliKind: kind, cliExecutablePath: fakeCLI.path))
         try engine.db.saveBinding(WorkspaceEnrollmentBinding(origin: server.baseURL, workspaceId: workspaceId, appNpub: appNpub, agentNpub: agentNpub,
                                                              subscriptionId: subId, trustedAuthors: [authorNpub], cursor: "c-0"))
         try engine.db.setDesiredState(.enabled)
         return EngineRig(engine: engine, tower: tower, server: server, root: root, channelId: channelId, threadId: threadId, messageId: messageId)
+    }
+
+    func testChatFailsWhenAgentInternetIsOff() async throws {
+        let rig = try await engineRig(cliSeconds: 0, kind: .antigravity)
+        defer { try? FileManager.default.removeItem(at: rig.root) }
+        _ = try await rig.engine.setInternetPermission(.off)
+        _ = try await rig.engine.runSingleCycle()
+        let job = try XCTUnwrap(rig.engine.db.listJobs().first)
+        XCTAssertEqual(job.status, "failed")
+        XCTAssertTrue(job.result.contains("Internet access is off"))
+        XCTAssertTrue(job.result.contains("Antigravity"))
+        XCTAssertEqual(rig.tower.allPuts().last?["state"] as? String, "failed")
     }
 
     func testClaudeFailureReplacesOldLocalResultAndExportsSafeHelperDiagnostics() async throws {

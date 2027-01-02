@@ -309,6 +309,7 @@ extension LocalAgentRegistryTests {
         esac
         """.write(to: cli, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        _ = try await engine.setInternetPermission(.hours24)
         try await engine.setProviderConfig(ProviderConfiguration(mode: .byoCLISDK, modelId: "fixture",
             cliKind: .claudeCode, cliExecutablePath: cli.path))
         // Drive the job directly without racing the registry's background queue consumer.
