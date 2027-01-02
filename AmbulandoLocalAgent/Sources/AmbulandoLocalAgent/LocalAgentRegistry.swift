@@ -558,6 +558,20 @@ public actor LocalAgentRegistry {
         records.first { $0.remote?.definitionId == definitionId }
     }
 
+    func advanceProvisioning(id: String, from old: LocalAgentRecord.Provisioning,
+                             event: String, revision: Int64) throws {
+        guard let index = records.firstIndex(where: { $0.id == id }),
+              records[index].provisioning == old, revision > old.revision else {
+            throw CancellationError()
+        }
+        records[index].provisioning = .init(scope: old.scope, event: event, revision: revision,
+                                            stopGeneration: old.stopGeneration)
+        do { try persist() } catch {
+            records[index].provisioning = old
+            throw error
+        }
+    }
+
     func record(id: String) -> LocalAgentRecord? { records.first { $0.id == id } }
 
     public func record(controlPlaneAgentId: String) -> LocalAgentRecord? {

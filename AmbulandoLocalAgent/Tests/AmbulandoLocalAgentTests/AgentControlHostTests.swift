@@ -520,9 +520,9 @@ struct AgentControlHostTests {
         await second.shutdownAll()
     }
 
-    enum EnrollmentScenario: Sendable { case uninterrupted, stop, stopAndRestart }
+    enum EnrollmentScenario: Sendable { case uninterrupted, stop, stopAndRestart, edited, editedAfterStop, emptyOwner, escalatingDelegate }
 
-    @Test(arguments: [EnrollmentScenario.uninterrupted, .stop, .stopAndRestart])
+    @Test(arguments: [EnrollmentScenario.uninterrupted, .stop, .stopAndRestart, .edited, .editedAfterStop, .emptyOwner, .escalatingDelegate])
     func interruptedProvisioningAndSameEpochReportRetry(_ scenario: EnrollmentScenario) async throws {
         let root = try Self.makeTempDir("ac-retry")
         let base = try Self.makeTempDir("ac-retry-home")
@@ -541,16 +541,20 @@ struct AgentControlHostTests {
         let db = try await first.engine(id: "primary").db
         let client = AgentControlPlaneClient(deviceIdentity: device, pairing: pairing, database: db, transport: transport)
         let id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        let delegate = try Self.keyPair(0x44)
+        let rule = AgentControlDelegateRule(npub: delegate.npub, scopes: [.read, .configure, .createAgent],
+            allowedDevices: ["*"], allowHostEscalation: true)
         func snapshot(_ rev: Int64, _ text: String, state: AgentControlAgentState = .active, folder: String = "") throws -> AgentControlSnapshot {
             let desired = AgentControlDesiredPayload(agentId: id, name: "Recover", instructions: text, workingFolder: folder,
-                workspaces: [.init(origin: Self.origin, workspaceId: Self.workspaceA, trustedAuthors: [owner.npub])])
+                workspaces: scenario == .emptyOwner && rev == 2 ? [] : [.init(origin: Self.origin, workspaceId: Self.workspaceA, trustedAuthors: [owner.npub])])
             let row = try Self.sealDesiredRow(ownerNpub: owner.npub, deviceNpub: device.npub, agentId: id,
-                epoch: 1, rev: rev, key: key, desired: desired, signer: owner, wireState: state,
+                epoch: 1, rev: rev, key: key, desired: desired, signer: scenario == .escalatingDelegate && rev == 2 ? delegate : owner, wireState: state,
                 agentNpub: transport.lastReport?.agentNpub, reportedRev: Int64(transport.publishedReports.count), previousReport: transport.lastReport, reportedStale: false)
             return try Self.makeSnapshot(owner: owner, deviceNpub: device.npub, epoch: 1, policyRev: 1,
-                                         key: key, delegates: [], agents: [row])
+                                         key: key, delegates: scenario == .escalatingDelegate ? [rule] : [], agents: [row])
         }
         let initial = try snapshot(1, "Initial")
+        let head = try (scenario == .edited || scenario == .editedAfterStop) ? snapshot(2, "Owner edit") : initial
         let interrupted = AgentControlPlaneReconciler(registry: first, client: client, hostDB: db) { engine, _ in
             let pending = try #require(transport.publishedReports.last)
             #expect(pending.state == .active)
@@ -559,9 +563,9 @@ struct AgentControlHostTests {
             #expect(pending.payload.pendingReason == "workspace_membership_required")
             let wire = try JSONEncoder().encode(pending.payload)
             let fields = try #require(JSONSerialization.jsonObject(with: wire) as? [String: Any])
-            #expect(fields["pending_desired_sig_id"] as? String == initial.agents.first?.desiredSig.id)
+            #expect(fields["pending_desired_sig_id"] as? String == head.agents.first?.desiredSig.id)
             #expect(pending.payload.appliedDesiredRev == 0)
-            #expect(pending.payload.pendingDesiredRev == 1)
+            #expect(pending.payload.pendingDesiredRev == head.agents.first?.desiredRev)
             #expect(pending.payload.enrolledWorkspaces.isEmpty)
             throw URLError(.notConnectedToInternet)
         }
@@ -574,6 +578,40 @@ struct AgentControlHostTests {
         let blocked = try await interrupted.reconcileSnapshot(try await client.fetchSnapshot())
         #expect(blocked.needsReportRetry)
         #expect(transport.publishedReports.isEmpty)
+        if scenario == .emptyOwner || scenario == .escalatingDelegate {
+            let original = try await first.engine(id: id)
+            try await original.stop()
+            await first.shutdownAll()
+            transport.failReports = false
+            transport.currentSnapshot = try snapshot(2, "Revised")
+            let host = try LocalAgentRegistry(hostRoot: root, baseParent: base, secretStore: store)
+            try await host.bootAll(installSystemObservers: false, sweepOrphans: false)
+            let primary = try await host.engine(id: "primary").db
+            let restored = AgentControlPlaneClient(deviceIdentity: device, pairing: pairing,
+                database: primary, transport: transport)
+            let sync = AgentControlPlaneReconciler(registry: host, client: restored, hostDB: primary) { engine, binding in
+                try engine.db.saveBinding(binding)
+                return binding
+            }
+            let retained = try await host.engine(id: id)
+            for _ in 0..<2 {
+                _ = try await sync.reconcileSnapshot(try await restored.fetchSnapshot())
+                #expect(try await sync.loadAppliedState(agentId: id)?.appliedDesiredRev == 2)
+                #expect(transport.publishedReports.isEmpty)
+                #expect(try retained.db.desiredState() == .stopped)
+            }
+            await host.shutdownAll()
+            return
+        }
+        if scenario == .edited || scenario == .editedAfterStop {
+            let existing = try await first.engine(id: id)
+            let old = try #require(await first.record(id: id)?.provisioning)
+            #expect(old.revision == 1)
+            #expect(try existing.db.getSetting("control_plane_quarantine") == "1")
+            #expect(try existing.db.listBindings().isEmpty)
+            if scenario == .editedAfterStop { try await existing.stop() }
+            transport.currentSnapshot = head
+        }
         transport.failReports = false
         transport.loseReportResponse = scenario == .uninterrupted
         let waiting = try await interrupted.reconcileSnapshot(try await client.fetchSnapshot())
@@ -605,10 +643,10 @@ struct AgentControlHostTests {
         #expect(rejected.ignoredAgentIds == [id])
         await #expect(throws: (any Error).self) { try await recovered.start() }
         let pending = try #require(transport.lastReport)
-        let creation = try #require(initial.agents.first)
+        let creation = try #require(head.agents.first)
         let confirmed = AgentControlAgentRecord(agentId: id, deviceNpub: device.npub, agentNpub: pending.agentNpub,
             state: .active, desiredEnc: creation.desiredEnc, desiredSig: creation.desiredSig,
-            desiredSignerNpub: owner.npub, desiredRev: 1, reportedEnc: pending.reportedEnc,
+            desiredSignerNpub: owner.npub, desiredRev: creation.desiredRev, reportedEnc: pending.reportedEnc,
             reportedSig: pending.reportedSig, reportedRev: 1, reportedStale: false)
         transport.currentSnapshot = try Self.makeSnapshot(owner: owner, deviceNpub: device.npub, epoch: 1,
             policyRev: 1, key: key, delegates: [], agents: [confirmed])
@@ -655,8 +693,8 @@ struct AgentControlHostTests {
         }
         #expect(try await denied.loadAppliedState(agentId: id) == nil)
         await #expect(throws: (any Error).self) { try await recovered.start() }
-        if scenario != .uninterrupted {
-            try await recovered.stop()
+        if scenario != .uninterrupted && scenario != .edited {
+            if scenario != .editedAfterStop { try await recovered.stop() }
             let host: LocalAgentRegistry
             if scenario == .stopAndRestart {
                 await second.shutdownAll()
@@ -686,10 +724,16 @@ struct AgentControlHostTests {
         #expect(transport.publishedReports.last?.rev == 2)
         #expect(transport.publishedReports.last?.payload.pendingDesiredSigId == nil)
         #expect(transport.publishedReports.last?.payload.pendingReason == nil)
-        #expect(transport.publishedReports.last?.payload.appliedDesiredRev == 1)
+        #expect(transport.publishedReports.last?.payload.appliedDesiredRev == creation.desiredRev)
         #expect(applied.appliedAgentIds == [id])
         #expect(try recovered.db.listBindings().count == 1)
         #expect(try recovered.db.desiredState() == .enabled)
+        if scenario == .edited {
+            #expect(try recovered.db.getSetting("control_plane_instructions") == "Owner edit")
+            #expect(await second.record(controlPlaneAgentId: id)?.baseFolder == home)
+            await second.shutdownAll()
+            return
+        }
         for rev: Int64 in [2, 3] {
             let state: AgentControlAgentState = rev == 2 ? .active : .pendingOwnerApproval
             transport.currentSnapshot = try snapshot(rev, "Edit " + String(rev), state: state)

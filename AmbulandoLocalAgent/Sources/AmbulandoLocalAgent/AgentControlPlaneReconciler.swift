@@ -1100,7 +1100,7 @@ public actor AgentControlPlaneReconciler {
         let prior = try loadAppliedState(agentId: agent.agentId)
         // A new identity cannot enroll until its owner grants membership.
         // Keep this receipt distinct from confirmation of an applied event.
-        let provisioning = agent.desiredRev == 1 && agent.state == .active
+        let provisioning = agent.desiredRev >= 1 && agent.state == .active
             && agent.desiredSignerNpub == client.pairing.ownerNpub
             && agent.desiredOriginSig == nil && agent.desiredResealedByNpub == nil
             && (localRecord == nil || localRecord?.provisioning != nil)
@@ -1112,7 +1112,13 @@ public actor AgentControlPlaneReconciler {
                 outcome.ignoredAgentIds.append(agent.agentId)
                 return
             }
-            // Admission requires both heads at revision one. A committed PUT
+            // Only a direct owner edit may advance an interrupted creation.
+            if agent.desiredRev > 1 {
+                guard prior == nil, requiredScope == nil,
+                      case .standard = try AgentControlCrypto.parseDesiredProofMode(from: agent.desiredSig)
+                else { throw ReportFailure() }
+            }
+            // Only the report stays at revision one. A committed PUT
             // can outlive its response or the local receipt.
             let receipt = "membership-v2:\(epoch):\(agent.desiredSig.id):1"
             var pending = AgentControlReportedPayload(
@@ -1124,6 +1130,10 @@ public actor AgentControlPlaneReconciler {
             )
             if reportRevision == 0, agent.agentNpub == nil,
                agent.reportedEnc == nil, agent.reportedSig == nil {
+                if let old = localRecord?.provisioning, old.revision < agent.desiredRev {
+                    try await registry.advanceProvisioning(id: targetId, from: old,
+                        event: agent.desiredSig.id, revision: agent.desiredRev)
+                }
                 try await publishReported(agent, payload: pending, agentNpub: engine.identity.npub,
                                           state: .active, epoch: epoch, key: key, receipt: receipt)
                 reportRevision = 1
@@ -1156,9 +1166,13 @@ public actor AgentControlPlaneReconciler {
         let generation: String
         if provisioning {
             guard let binding = await registry.record(id: targetId)?.provisioning,
-                  binding.event == agent.desiredSig.id else { throw CancellationError() }
+                  binding.revision == agent.desiredRev, binding.event == agent.desiredSig.id else { throw CancellationError() }
             // Older creation records started with a fresh database. A later Stop
             // must never become the baseline on upgrade, retry or restart.
+            generation = binding.stopGeneration ?? ""
+        } else if (prior?.appliedDesiredRev ?? 0) == 0,
+                  let binding = localRecord?.provisioning {
+            // Resuming creation without a membership receipt still respects the original Stop baseline.
             generation = binding.stopGeneration ?? ""
         } else {
             generation = try engine.db.getSetting("control_plane_stop_generation") ?? ""
