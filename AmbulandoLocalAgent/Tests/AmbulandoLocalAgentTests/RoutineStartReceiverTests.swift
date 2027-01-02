@@ -455,6 +455,7 @@ final class RoutineStartReceiverTests: XCTestCase {
             if String(decoding: inputsData, as: UTF8.self).contains("trigger-fail") {
                 throw RoutineError.emptyReply
             }
+            if inputsData.count > 15_000 { return RoutineResult(result: String(repeating: "z", count: 16_384)) }
             return RoutineResult(result: "Verified answer from host")
         }
 
@@ -720,6 +721,34 @@ final class RoutineStartReceiverTests: XCTestCase {
         let postOutcome = await registry.processRemoteStartRow(postRow, engine: engine, binding: binding, machine: machine)
         XCTAssertEqual(postOutcome, "failed")
         XCTAssertEqual(serverState.lock.withLock { serverState.postedMessages.filter { $0.channel == dmChannelId }.count }, 2)
+        // A valid large start plus two padded NIP-44 answers exceeds the 64 KiB row budget.
+        let largeOcc = UUID().uuidString.lowercased()
+        let (largeRow, largeRaw, largeStart) = try Self.makeStartRow(
+            origin: origin, workspaceId: workspace, appNpub: app.identity.npub,
+            channelId: channel, scopeId: scopeId, routineId: routineId, versionId: versionId,
+            digest: approved.digest, bindingId: bindingId, occurrenceId: largeOcc,
+            machinePubkeyHex: machine.publicKey, starterSecret: rick.secret,
+            inputsJSON: try routineJSON(["topic": String(repeating: "x", count: 16_000)]), postToChat: false
+        )
+        serverState.lock.withLock {
+            serverState.declarationRows[largeOcc] = largeRaw
+            serverState.blockTerminal = true
+        }
+        let unconfirmed = await registry.processRemoteStartRow(largeRow, engine: engine, binding: binding, machine: machine)
+        XCTAssertNil(unconfirmed)
+        XCTAssertEqual(try reopened.pendingRoutineDeliveries().count, 1)
+        serverState.lock.withLock { serverState.blockTerminal = false }
+        await registry.pollPendingRemoteRoutineStarts()
+        XCTAssertTrue(try reopened.pendingRoutineDeliveries().isEmpty)
+        let encoded = try XCTUnwrap(serverState.lock.withLock { serverState.declarationRows[largeOcc]?["payload"] as? String })
+        XCTAssertLessThanOrEqual(encoded.utf8.count, 65_536)
+        let compact = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? RoutineObject)
+        XCTAssertEqual(compact["outcome"] as? String, "failed")
+        XCTAssertTrue((compact["error_summary"] as? String)?.contains("Do not replay") == true)
+        XCTAssertEqual((compact["start_event"] as? RoutineObject)?["id"] as? String, largeStart.id)
+        let signed = try JSONDecoder().decode(NostrEvent.self, from: JSONSerialization.data(withJSONObject: try XCTUnwrap(compact["host_receipt"])))
+        XCTAssertTrue(NostrSerialization.verify(signed))
+        XCTAssertEqual(signed.pubkey, machine.publicKey)
         try? await Task.sleep(for: .milliseconds(50))
     }
 }

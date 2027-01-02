@@ -782,7 +782,12 @@ extension LocalAgentRegistry {
             }
 
             // 6. Claim atomically via CAS (expected_row_version = "1" -> "2"), preserving start_event verbatim.
-            guard let claimedEnvelope = try? RoutineStartEnvelope.buildEnvelope(
+            // Pre-sign the smallest fallback we will use. Never execute if even this
+            // terminal receipt cannot preserve the original start within the row limit.
+            let receiptFailure = "Result receipt unavailable. Execution may have occurred. Do not replay."
+            guard let fallback = try? RoutineStartEnvelope.buildEnvelope(
+                startEvent: start.startEvent, outcome: "failed", errorSummary: receiptFailure, machine: machine
+            ), let claimedEnvelope = try? RoutineStartEnvelope.buildEnvelope(
                 startEvent: start.startEvent, outcome: "claimed", machine: machine
             ) else { return nil }
             let claimedOK: Bool
@@ -818,36 +823,45 @@ extension LocalAgentRegistry {
                 launch.outputStepID = outputStep
             }
 
+            let terminal: String
+            let outcome: String
+            var reportReceiptFailure = false
             do {
                 let result = try await executeLocalRoutine(launch, previousVersion: decl.plan.number - 1, current: current)
+                reportReceiptFailure = true
                 var sealedAnswers: [String: String]?
                 if let answerBytes = RoutineStartEnvelope.boundedAnswerBytes(from: result) {
                     var boxes: [String: String] = [:]
-                    if let initiatorBox = try? machine.sealAnswer(answerBytes, recipientNpub: start.initiatorNpub) {
-                        boxes[start.initiatorNpub] = initiatorBox
+                    for recipient in Set([start.initiatorNpub, decl.scope.owner]) {
+                        boxes[recipient] = try machine.sealAnswer(answerBytes, recipientNpub: recipient)
                     }
-                    if start.initiatorNpub != decl.scope.owner,
-                       let ownerBox = try? machine.sealAnswer(answerBytes, recipientNpub: decl.scope.owner) {
-                        boxes[decl.scope.owner] = ownerBox
-                    }
-                    if !boxes.isEmpty { sealedAnswers = boxes }
+                    sealedAnswers = boxes
                 }
-                guard let completedEnvelope = try? RoutineStartEnvelope.buildEnvelope(
-                    startEvent: start.startEvent, outcome: "completed",
-                    sealedAnswers: sealedAnswers, machine: machine
-                ), await RoutinePendingDelivery(binding: binding, payload: .receipt(
-                    occurrence: start.occurrenceId, envelope: completedEnvelope
-                )).stage(on: engine, current: current) else { return nil }
-                return "completed"
+                terminal = try RoutineStartEnvelope.buildEnvelope(
+                    startEvent: start.startEvent, outcome: "completed", sealedAnswers: sealedAnswers, machine: machine
+                )
+                outcome = "completed"
+                reportReceiptFailure = false
             } catch {
-                let summary = RoutineStartEnvelope.boundedErrorSummary(error)
-                guard let failedEnvelope = try? RoutineStartEnvelope.buildEnvelope(
-                    startEvent: start.startEvent, outcome: "failed", errorSummary: summary, machine: machine
-                ), await RoutinePendingDelivery(binding: binding, payload: .receipt(
-                    occurrence: start.occurrenceId, envelope: failedEnvelope
-                )).stage(on: engine, current: current) else { return nil }
-                return "failed"
+                outcome = "failed"
+                if reportReceiptFailure {
+                    terminal = fallback
+                } else {
+                    terminal = (try? RoutineStartEnvelope.buildEnvelope(
+                        startEvent: start.startEvent, outcome: outcome,
+                        errorSummary: RoutineStartEnvelope.boundedErrorSummary(error), machine: machine
+                    )) ?? fallback
+                }
             }
+            let confirmed = await RoutinePendingDelivery(binding: binding, payload: .receipt(
+                occurrence: start.occurrenceId, envelope: terminal
+            )).stage(on: engine, current: current)
+            if reportReceiptFailure {
+                await Self.notifyRoutineFailure(executor: engine, binding: binding, scope: decl.scope,
+                    scopeId: start.scopeId, initiatorNpub: start.initiatorNpub, replyToThreadId: start.replyToThreadId,
+                    runId: start.occurrenceId, failedStep: "receipt", reason: receiptFailure, current: current)
+            }
+            return confirmed ? outcome : nil
         }
     }
 }
