@@ -298,16 +298,12 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         for _ in 0..<2 {
             try await reopened.requestManualRun(proposal, decision: original, inputs: Data("{}".utf8), post: false)
         }
-        let key = String(repeating: "a", count: 64)
-        let first = try await runtime.pendingManualRuns(fingerprint: key, cursor: nil)
-        _ = try await runtime.pendingManualRuns(fingerprint: key, cursor: first.cursor)
-        XCTAssertEqual(server.requests.map { $0["action"]?.text }, ["admit", "admit", "admit", "admit", "pending", "pending"])
+        XCTAssertEqual(server.requests.map { $0["action"]?.text }, ["admit", "admit", "admit", "admit"])
         XCTAssertNotEqual(server.requests[0]["source_id"], server.requests[1]["source_id"])
         XCTAssertEqual(server.requests[0], server.requests[2])
         XCTAssertNotEqual(server.requests[0]["source_id"], server.requests[3]["source_id"])
         XCTAssertEqual(server.requests[0]["post_to_chat"], .bool(false))
         XCTAssertEqual(server.requests[0]["subject_id"]?.text, server.routine)
-        XCTAssertEqual(server.requests[5]["cursor"]?.text, String(repeating: "c", count: 64))
         XCTAssertTrue(server.actions.isEmpty)
     }
 
@@ -345,7 +341,7 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         XCTAssertNotEqual(server.assigned?["decision_id"], event["decision_id"])
     }
 
-    func testOwnerManualDeclarationSurvivesReceiptLossAndClaimsOnce() async throws {
+    func testOwnerManualDeclarationSurvivesReceiptLossAndVerifiesV2EnvelopeHistory() async throws {
         let server = Server()
         let runtime = try await runtime(server)
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/routine-v6-canonical.json")
@@ -365,95 +361,88 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(server.actions, ["binding", "inspect"])
         let machine = IdentityService(vaultURL: temporaryDirectory().appendingPathComponent("host.json"), secrets: MemorySecretStore())
         try await machine.importIdentity(nsec: Bech32.encode(hrp: "nsec", data: Data(repeating: 7, count: 32)), pin: TestKeys.pin)
-        let sign: TypedInboxRuntime.ReceiptSigner = { content in
-            try await JSONEncoder().encode(machine.sign(.init(kind: 27236, tags: [], content: content)))
+        let machinePubkey = try await machine.publicKeyHex()
+        let fingerprint = SHA256Hex.of(Data(hex: machinePubkey)!)
+
+        // Invalid reply_to.channel_id fails closed before writing.
+        do {
+            try await runtime.declareManualRun(
+                edition, fingerprint: fingerprint, machinePublicKey: machinePubkey,
+                scopeID: server.workspace, inputs: Data(#"{"value":"x"}"#.utf8), post: false,
+                replyTo: (channelId: UUID().uuidString.lowercased(), threadId: UUID().uuidString.lowercased())
+            )
+            XCTFail("Accepted reply_to targeting another channel")
+        } catch let error as FreshCoreError {
+            XCTAssertEqual(error.code, "invalid_reply_to")
         }
-        let fingerprint = SHA256Hex.of(Data(hex: try await machine.publicKeyHex())!)
+
+        // Receipt loss retry reuses the same occurrence_id and seals inputs to RoutineMachine.
         server.loseReceipt = true
         do {
-            try await runtime.declareManualRun(edition, fingerprint: fingerprint, scopeID: server.workspace, inputs: Data(#"{"value":"private-canary"}"#.utf8), post: false)
+            try await runtime.declareManualRun(edition, fingerprint: fingerprint, machinePublicKey: machinePubkey,
+                scopeID: server.workspace, inputs: Data(#"{"value":"private-canary"}"#.utf8), post: false)
             XCTFail("Missing receipt")
         } catch {}
-        try await runtime.declareManualRun(edition, fingerprint: fingerprint, scopeID: server.workspace, inputs: Data(#"{"value":"private-canary"}"#.utf8), post: false)
+        try await runtime.declareManualRun(edition, fingerprint: fingerprint, machinePublicKey: machinePubkey,
+            scopeID: server.workspace, inputs: Data(#"{"value":"private-canary"}"#.utf8), post: false)
         XCTAssertFalse(String(describing: server.manual).contains("private-canary"))
-        server.manual?["row_version"] = "2"
+
+        // Verify the inserted start event is kind 27187, v2, and decryptable by RoutineMachine (not self-only).
+        let rawPayload = try XCTUnwrap(server.manual?["payload"] as? String)
+        let startEvent = try JSONDecoder().decode(NostrEvent.self, from: Data(rawPayload.utf8))
+        XCTAssertEqual(startEvent.kind, 27187)
+        XCTAssertTrue(SignatureVerifier.verify(startEvent))
+        let startContent = try CoreJSON.parse(Data(startEvent.content.utf8))
+        XCTAssertEqual(startContent["type"]?.text, "ambulando.routine.start.v2")
+        XCTAssertEqual(startContent["digest"]?.text, edition.digest)
+        let sealedBox = try XCTUnwrap(startContent["sealed_inputs"]?.text)
+        let machineOpened = try await machine.nip44(.decrypt(peer: startEvent.pubkey, payload: sealedBox), expectedPublicKey: machinePubkey)
+        XCTAssertEqual(try CoreJSON.parse(Data(machineOpened.utf8))["value"]?.text, "private-canary")
+
+        // Queued row appears as queued in manualRunHistory.
         let queued = try await runtime.manualRunHistory()
         XCTAssertEqual(queued.first?["state"]?.text, "queued")
-        let wrong = try await runtime.pendingDeclarations(fingerprint: "other")
-        XCTAssertTrue(wrong.isEmpty)
-        server.historicalPages = 51
-        let pending = try await runtime.pendingDeclarations(fingerprint: fingerprint)
-        let request = try XCTUnwrap(pending.first)
-        XCTAssertEqual(request["digest"]?.text, edition.digest)
-        XCTAssertEqual(request["scope_id"]?.text, server.workspace)
-        XCTAssertEqual(request["post_to_chat"], .bool(false))
-        let decrypted = try await runtime.manualInputs(request)
-        XCTAssertEqual(try CoreJSON.parse(decrypted)["value"]?.text, "private-canary")
-        server.state = "paused"
-        do {
-            _ = try await runtime.routineExecution(edition, assigning: false, queuedManual: true, ownerManual: true, validate: validate)
-            XCTFail("paused")
-        } catch let error as FreshCoreError { XCTAssertEqual(error.code, "routine_paused") }
-        server.state = "active"
-        let original = server.manual
-        var legacy = try XCTUnwrap(request.fields)
-        legacy.removeValue(forKey: "sealed_inputs")
-        legacy["inputs"] = try CoreJSON.parse(decrypted)
-        let legacyText = String(decoding: try CoreJSON.object(legacy).canonicalData(), as: UTF8.self)
-        let legacyEvent = try await runtime.signer.sign(.init(kind: 27187, tags: [], content: legacyText))
-        server.manual?["payload"] = String(decoding: try JSONEncoder().encode(legacyEvent), as: UTF8.self)
-        let ambiguous = try await runtime.pendingDeclarations(fingerprint: fingerprint)
-        XCTAssertTrue(ambiguous.isEmpty)
-        let legacyHistory = try await runtime.manualRunHistory()
-        XCTAssertEqual(legacyHistory.first?["state"]?.text, "unconfirmed")
-        server.manual = original
-        server.manual?["id"] = UUID().uuidString.lowercased()
-        let copied = try await runtime.pendingDeclarations(fingerprint: fingerprint)
-        XCTAssertTrue(copied.isEmpty)
-        server.manual = original
-        let impostor = try await makeIdentity()
-        do {
-            try await runtime.claimDeclaration(request) { content in
-                try await JSONEncoder().encode(impostor.sign(.init(kind: 27236, tags: [], content: content)))
-            }
-            XCTFail("Owner alone cannot claim for another installation")
-        } catch let error as FreshCoreError { XCTAssertEqual(error.code, "binding_mismatch") }
-        try await runtime.rejectDeclaration(request, reason: .paused, sign: sign)
-        let rejected = try await runtime.manualRunHistory()
-        XCTAssertEqual(rejected.first?["state"]?.text, "rejected_paused")
-        let afterRejection = try await runtime.pendingDeclarations(fingerprint: fingerprint)
-        XCTAssertTrue(afterRejection.isEmpty)
-        do { try await runtime.claimDeclaration(request, sign: sign); XCTFail("Rejected request replay") } catch {}
-        server.manual = original
-        try await runtime.claimDeclaration(request, sign: sign)
-        do { try await runtime.rejectDeclaration(request, reason: .changed, sign: sign); XCTFail("Claim overwritten") } catch {}
-        let claimedHistory = try await runtime.manualRunHistory()
-        XCTAssertEqual(claimedHistory.first?["awaiting_result"], .bool(true))
-        XCTAssertEqual(claimedHistory.first?["can_rerun"], .bool(false))
-        let remaining = try await runtime.pendingDeclarations(fingerprint: fingerprint)
-        XCTAssertTrue(remaining.isEmpty)
-        do { try await runtime.claimDeclaration(request, sign: sign); XCTFail("Duplicate claim") } catch {}
-        try await runtime.finishDeclaration(request, result: Data(#"{"final":"private-answer"}"#.utf8), sign: sign)
+        XCTAssertEqual(queued.first?["initiator_npub"]?.text, TestKeys.npub)
+        XCTAssertEqual(queued.first?["awaiting_result"], .bool(true))
+
+        // Simulate AmbulandoAgentHost committing a v2 completed envelope keeping start_event verbatim.
+        let ownerAnswerBox = try await machine.nip44(.encrypt(peer: startEvent.pubkey, plaintext: "private-answer"), expectedPublicKey: machinePubkey)
+        let sealedAnswers: CoreJSON = .object([TestKeys.npub: .string(ownerAnswerBox)])
+        let receiptDigest = SHA256Hex.of(try CoreJSON.array([
+            .string(startEvent.id), .string("completed"), sealedAnswers, .null
+        ]).canonicalData())
+        let receiptEvent = try await machine.sign(.init(kind: 27236, tags: [], content: "ambulando.start.v2/completed/\(receiptDigest)"))
+        let envelope = CoreJSON.object([
+            "type": .string("ambulando.routine.start.envelope.v1"),
+            "start_event": try CoreJSON.parse(JSONEncoder().encode(startEvent)),
+            "outcome": .string("completed"),
+            "sealed_answers": sealedAnswers,
+            "host_receipt": try CoreJSON.parse(JSONEncoder().encode(receiptEvent)),
+        ])
+        server.manual?["row_version"] = "2"
+        server.manual?["payload"] = String(decoding: try envelope.canonicalData(), as: UTF8.self)
+
         let history = try await runtime.manualRunHistory()
         XCTAssertEqual(history.first?["state"]?.text, "completed")
         XCTAssertEqual(history.first?["awaiting_result"], .bool(false))
         XCTAssertEqual(history.first?["can_rerun"], .bool(true))
         XCTAssertEqual(history.first?["answer"]?.text, "private-answer")
         XCTAssertFalse(String(describing: server.manual).contains("private-answer"))
-        XCTAssertTrue(server.requests.isEmpty)
-        let originalDeclaration = server.declaration
-        server.oldEdition = server.edition
-        fields["version_id"] = .string(UUID().uuidString.lowercased())
-        fields["version_no"] = .integer(2)
-        server.edition = .object(fields)
-        server.manual = nil
-        server.loseReceipt = false
-        let updated = try await runtime.routineLibrary(validate: validate)
-        let next = try XCTUnwrap(updated.proposals[fields["version_id"]!.text!])
-        _ = try await runtime.routineExecution(next, assigning: false, ownerManual: true,
-            prepareLocal: { _ in }, validate: validate)
-        XCTAssertEqual(server.manual?["id"] as? String, next.version)
-        XCTAssertEqual(server.declaration, originalDeclaration)
+
+        // Tampered host_receipt (signed by impostor) degrades to unconfirmed.
+        let impostor = try await makeIdentity()
+        let badReceipt = try await impostor.sign(.init(kind: 27236, tags: [], content: "ambulando.start.v2/completed/\(receiptDigest)"))
+        let tampered = CoreJSON.object([
+            "type": .string("ambulando.routine.start.envelope.v1"),
+            "start_event": try CoreJSON.parse(JSONEncoder().encode(startEvent)),
+            "outcome": .string("completed"),
+            "sealed_answers": sealedAnswers,
+            "host_receipt": try CoreJSON.parse(JSONEncoder().encode(badReceipt)),
+        ])
+        server.manual?["payload"] = String(decoding: try tampered.canonicalData(), as: UTF8.self)
+        let tamperedHistory = try await runtime.manualRunHistory()
+        XCTAssertEqual(tamperedHistory.first?["state"]?.text, "unconfirmed")
+        XCTAssertNil(tamperedHistory.first?["answer"])
     }
 
     func testFreshLocalScheduleSignsOnceWithoutServerAssignment() async throws {

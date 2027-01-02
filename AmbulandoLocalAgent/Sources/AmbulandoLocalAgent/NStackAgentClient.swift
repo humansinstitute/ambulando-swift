@@ -396,7 +396,7 @@ public actor NStackAgentClient {
     let identity: LocalAgentIdentity
     let database: LocalAgentDatabase?
     var protectedEpochs = [String: Int]()
-    private let session: URLSession
+    let session: URLSession
 
     public init(identity: LocalAgentIdentity, urlSession: URLSession? = nil, database: LocalAgentDatabase? = nil) {
         self.database = database
@@ -448,7 +448,7 @@ public actor NStackAgentClient {
         )
     }
 
-    private func signedRequest(
+    func signedRequest(
         binding: WorkspaceEnrollmentBinding,
         method: String,
         pathAndQuery: String,
@@ -685,27 +685,6 @@ public actor NStackAgentClient {
         )
     }
 
-    /// Sends a signed same-thread chat reply using `client_request_id` idempotency + kind 33358 instruction signature.
-    func postRoutineChat(_ chat: RoutineChat, binding: WorkspaceEnrollmentBinding,
-                         current: @Sendable () throws -> Bool) async throws -> String {
-        // Routine admission is standard-only. Never send a plaintext result after a protection change.
-        guard identity.npub == chat.author, binding.agentNpub == chat.author,
-              chat.run["workspace_id"] == binding.workspaceId, chat.run["app_npub"] == binding.appNpub,
-              let channel = chat.run["channel_id"], let occurrence = chat.run["run_id"],
-              try current(), try await agentKeys(binding) == nil, try current()
-        else { throw RoutineError.unsupportedAuthority }
-        let signature = try identity.chatInstructionSignature(body: chat.body, workspaceId: binding.workspaceId,
-                                                              channelId: channel, threadId: nil, routine: chat)
-        let data = try await executeJSON(binding: binding, method: "POST",
-            pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/channels/\(channel)/messages",
-            bodyObject: ["body": chat.body, "create_thread": true, "client_request_id": occurrence,
-                         "message_signature": signature, "routine_run": chat.run])
-        guard let response = try JSONSerialization.jsonObject(with: data) as? RoutineObject,
-              let message = response["message"] as? RoutineObject, let id = message["id"] as? String,
-              isLowercaseUUID(id) else { throw RoutineError.writeUnconfirmed }
-        return id
-    }
-
     public func sendChatReply(
         binding: WorkspaceEnrollmentBinding,
         channelId: String,
@@ -719,11 +698,41 @@ public actor NStackAgentClient {
             body: body, deliveryId: deliveryId, jobId: jobId, originNotificationId: originNotificationId)
     }
 
-    /// New local runs create an ordinary channel thread. Keep the same delivery ID
-    /// in the local journal and pause on an uncertain receipt before retrying.
+    /// Idempotently resolves or creates a 1:1 DM channel between this agent and `participantNpub` in `scopeId`.
+    func ensureDirectMessageChannel(
+        binding: WorkspaceEnrollmentBinding,
+        scopeId: String,
+        participantNpub: String,
+        current: @Sendable () throws -> Bool = { true }
+    ) async throws -> String {
+        guard try current(), isLowercaseUUID(scopeId), NostrKeys.isValidNpub(participantNpub) else {
+            throw RoutineError.unsupportedAuthority
+        }
+        let body: [String: Any] = [
+            "name": "Direct Message",
+            "kind": "dm",
+            "participant_npubs": [identity.npub, participantNpub],
+        ]
+        let data = try await executeJSON(
+            binding: binding,
+            method: "POST",
+            pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/scopes/\(scopeId)/channels",
+            bodyObject: body
+        )
+        guard let response = try JSONSerialization.jsonObject(with: data) as? RoutineObject,
+              let channel = response["channel"] as? RoutineObject,
+              let id = channel["id"] as? String, isLowercaseUUID(id) else {
+            throw RoutineError.writeUnconfirmed
+        }
+        return id
+    }
+
+    /// New local runs create an ordinary channel thread or reply into a signed `reply_to` thread
+    /// with optional structured mentions (including `mentions_sha256` on kind `33358`).
     func sendAgentMessage(binding: WorkspaceEnrollmentBinding, channelId: String, threadId: String?,
                           body: String, deliveryId: String, jobId: String,
                           originNotificationId: String? = nil,
+                          mentions: [[String: String]] = [],
                           persist: @Sendable (Data) throws -> Void = { _ in },
                           current: @Sendable () throws -> Bool = { true }) async throws -> Data {
         guard try current() else { throw RoutineError.unsupportedAuthority }
@@ -733,7 +742,8 @@ public actor NStackAgentClient {
             body: sealed?.signedBody ?? trimmed,
             workspaceId: binding.workspaceId,
             channelId: channelId,
-            threadId: threadId
+            threadId: threadId,
+            mentions: mentions
         )
         var metadata: [String: Any] = [
             "ambulando_local_agent_delivery_id": deliveryId,
@@ -748,6 +758,9 @@ public actor NStackAgentClient {
             "message_signature": signature,
             "metadata": metadata,
         ]
+        if !mentions.isEmpty {
+            payload["mentions"] = mentions
+        }
         if let sealed {
             payload = ["id": deliveryId, "enc": sealed.object,
                        "client_request_id": deliveryId, "message_signature": signature]

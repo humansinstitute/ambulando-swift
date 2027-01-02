@@ -1,6 +1,6 @@
 import Foundation
 
-/// Coordinates background manual Routine pickup (`MacRoutineExecution.receiveRequests`):
+/// Coordinates backoff-aware Routine request polling and eligibility tracking:
 /// - Coalesces overlapping triggers (periodic 30s timer, unlock, activation, enrollment, workspace changes).
 /// - Skips ineligible states (locked, fixture, no agent account, no eligible workspaces, unenrolled key) without
 ///   unnecessary IPC or signed network requests.

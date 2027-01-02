@@ -73,11 +73,19 @@ public actor LocalAgentRegistry {
     private var loadedDeviceKeyIdentity: LocalAgentIdentity?
     private(set) var records: [LocalAgentRecord]
     private(set) var engines: [String: LocalAgentHostEngine] = [:]
+    func registerTestEngine(id: String, engine: LocalAgentHostEngine) { engines[id] = engine }
+    /// Test-only step runner hook (nil in production, which always invokes `engine.routineAgent`).
+    var routineStepOverride: (@Sendable (RoutineDraft.Step, String, Data, String) async throws -> RoutineResult)?
+    func setRoutineStepOverride(_ override: (@Sendable (RoutineDraft.Step, String, Data, String) async throws -> RoutineResult)?) {
+        routineStepOverride = override
+    }
     var activeRoutineCount = 0
     var scheduleDispatch = HostScheduleDispatch()
     var scheduleRuns = [String: Task<Void, Never>]()
+    var claimedRemoteOccurrences = Set<String>()
     private var deliveryTask: Task<Void, Never>?
     private var scheduleTask: Task<Void, Never>?
+    private var remoteStartTask: Task<Void, Never>?
     func pairingStatus() async throws -> HostPairingStatus {
         let running = await controlPlaneReconciler?.isRunning ?? false
         return HostPairingStatus(hostVersion: LocalAgentHostEngine.hostVersion,
@@ -255,6 +263,7 @@ public actor LocalAgentRegistry {
         if scheduleSource == nil, scheduleTask == nil, installSystemObservers {
             deliveryTask = Task { await retryDeliveries() }
             scheduleTask = Task { await runHostSchedules() }
+            remoteStartTask = Task { await runRemoteRoutineStarts() }
         }
         if let scheduleSource, scheduleTask == nil {
             scheduleTask = Task { await scheduleLoop(source: scheduleSource) }
@@ -265,6 +274,7 @@ public actor LocalAgentRegistry {
         guard activeRoutineCount == 0 else { return false }
         deliveryTask?.cancel()
         scheduleTask?.cancel()
+        remoteStartTask?.cancel()
         for run in scheduleRuns.values { run.cancel() }
         return true
     }
@@ -273,9 +283,12 @@ public actor LocalAgentRegistry {
         await stopControlPlane()
         deliveryTask?.cancel()
         scheduleTask?.cancel()
+        remoteStartTask?.cancel()
         scheduleTask = nil
+        remoteStartTask = nil
         for run in scheduleRuns.values { run.cancel() }
         scheduleRuns.removeAll()
+        claimedRemoteOccurrences.removeAll()
         scheduleDispatch = HostScheduleDispatch()
         for engine in engines.values { await engine.shutdown() }
     }

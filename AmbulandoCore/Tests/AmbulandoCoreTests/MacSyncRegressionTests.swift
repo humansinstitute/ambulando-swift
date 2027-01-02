@@ -736,60 +736,11 @@ final class MacSyncRegressionTests: XCTestCase {
         XCTAssertEqual(savedCursor, "cur-3")
     }
 
-    func testPendingManualRunsPreservesNIP98AuthenticationSignatureAndErrorClassification() async throws {
-        let directory = temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let boundary = try Self.makeBoundary(origin: "https://fixture.example", workspaceId: Fixtures.workspaceId)
-
-        let statusToReturn = LockedInt(200)
-        let seenNonces = LockedStringList()
-        let transport = StubTransport { request in
-            XCTAssertEqual(request.httpMethod, "POST")
-            XCTAssertEqual(request.value(forHTTPHeaderField: AppDataTransport.profileHeader), "6")
-            let auth = try XCTUnwrap(request.value(forHTTPHeaderField: "Authorization"))
-            XCTAssertTrue(auth.hasPrefix("Nostr "), "pendingManualRuns must carry NIP-98 Authorization header")
-            let encoded = String(auth.dropFirst("Nostr ".count))
-            let eventData = try XCTUnwrap(Data(base64Encoded: encoded))
-            let event = try JSONDecoder().decode(NostrEvent.self, from: eventData)
-            XCTAssertEqual(event.kind, NIP98.kind)
-            XCTAssertTrue(event.tags.contains(where: { $0.first == "u" && $0.dropFirst().first == request.url?.absoluteString }))
-            XCTAssertTrue(event.tags.contains(where: { $0.first == "method" && $0.dropFirst().first == "POST" }))
-            if let nonce = event.tags.first(where: { $0.first == "nonce" })?.dropFirst().first {
-                seenNonces.append(nonce)
-            }
-            let code = statusToReturn.value
-            if code != 200 { return (code, ["error": "denied"]) }
-            return (200, ["pending": [], "next_cursor": "next-1"])
-        }
-
-        let runtime = try TypedInboxRuntime.make(
-            boundary: boundary, store: LocalStore(directory: directory),
-            signer: try await makeIdentity(), transport: transport,
-            engine: SyncEngine(), writeActivity: WorkspaceActivity(), assignment: { nil }
-        )
-        let fp = String(repeating: "d", count: 64)
-
-        let ok1 = try await runtime.pendingManualRuns(fingerprint: fp, cursor: nil)
-        XCTAssertEqual(ok1.cursor, "next-1")
-        let ok2 = try await runtime.pendingManualRuns(fingerprint: fp, cursor: ok1.cursor)
-        XCTAssertEqual(ok2.cursor, "next-1")
-        XCTAssertEqual(Set(seenNonces.all).count, 2, "each signed request must carry a distinct NIP-98 nonce")
-
-        statusToReturn.value = 404
-        do {
-            _ = try await runtime.pendingManualRuns(fingerprint: fp, cursor: nil)
-            XCTFail("Expected 404 to throw")
-        } catch {
-            XCTAssertEqual(RoutineRequestReceiver.classify(error), .unsupportedOrDenied)
-        }
-
-        statusToReturn.value = 503
-        do {
-            _ = try await runtime.pendingManualRuns(fingerprint: fp, cursor: nil)
-            XCTFail("Expected 503 to throw")
-        } catch {
-            XCTAssertEqual(RoutineRequestReceiver.classify(error), .transientFailure)
-        }
+    func testRoutineRequestReceiverErrorClassification() {
+        XCTAssertEqual(RoutineRequestReceiver.classify(FreshCoreError("denied", status: 404)), .unsupportedOrDenied)
+        XCTAssertEqual(RoutineRequestReceiver.classify(FreshCoreError("denied", status: 403)), .unsupportedOrDenied)
+        XCTAssertEqual(RoutineRequestReceiver.classify(FreshCoreError("routine_profile_unavailable")), .unsupportedOrDenied)
+        XCTAssertEqual(RoutineRequestReceiver.classify(FreshCoreError("server_error", status: 503)), .transientFailure)
     }
 }
 

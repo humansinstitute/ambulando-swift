@@ -17,6 +17,9 @@ public struct RoutineLaunch: Codable, Sendable {
     public var postToChat: Bool?
     public var requestedOccurrence: String?
     public var outputStepID: String?
+    public var initiatorNpub: String?
+    public var replyToChannelId: String?
+    public var replyToThreadId: String?
     public var children: [RoutineLaunch] = []
 
     public init(origin: String, service: String, workspace: String, app: String, channel: String,
@@ -336,7 +339,7 @@ extension LocalAgentRegistry {
         } else {
             actor = try await engine.nstackClient.routineActor(binding, scope: scope)
         }
-        var ledger = await engine.nstackClient.ledger(scope, executorID: actor, binding: binding, device: device, current: current) {
+        let ledger = await engine.nstackClient.ledger(scope, executorID: actor, binding: binding, device: device, current: current) {
             consent, head, inline in
             guard !deliveryOnly, let prover, try current(), consent.scope == scope else { throw RoutineError.unsupportedAuthority }
             if let device {
@@ -348,29 +351,7 @@ extension LocalAgentRegistry {
             return try engine.identity.authorizeRoutine(consent, head: head, inline: inline, installation: prover,
                 currentConsent: { try current() ? consent : nil }, currentHead: { try current() ? head : .revoked })
         }
-        ledger.publishChat = { [weak self] chat in
-            guard let self else { throw RoutineError.unsupportedAuthority }
-            return try await self.publishRoutineChat(chat, scope: scope, current: current)
-        }
         return (engine, binding, device, current, ledger)
-    }
-
-    private func publishRoutineChat(_ chat: RoutineChat, scope: RoutineAuthority,
-                                    current: @escaping @Sendable () throws -> Bool) async throws -> String {
-        let matches = engines.values.filter { $0.identity.npub == chat.author }
-        guard matches.count == 1, let author = matches.first else { throw RoutineError.unsupportedAuthority }
-        @Sendable func activeBindings() throws -> [WorkspaceEnrollmentBinding] {
-            guard try current(), try author.db.desiredState() == .enabled else { return [] }
-            return try author.db.listBindings().filter {
-                $0.enabled && $0.origin == scope.origin && $0.workspaceId == scope.workspace &&
-                $0.appNpub == scope.app && $0.agentNpub == chat.author && $0.trustedAuthors.contains(scope.owner)
-            }
-        }
-        let bindings = try activeBindings()
-        guard bindings.count == 1, let binding = bindings.first else { throw RoutineError.unsupportedAuthority }
-        return try await author.nstackClient.postRoutineChat(chat, binding: binding) {
-            try activeBindings().map(\.id) == [binding.id]
-        }
     }
 
     private func retryDelivery(_ item: PendingDelivery) async throws {
@@ -513,17 +494,6 @@ extension LocalAgentRegistry {
         let (runner, ledger) = try await prepareRoutine(request, pipe: pipe)
         let scope = request.scope
         let plan = try request.validate()
-        if request.trigger == "api" {
-            guard let actorID = request.sourceSubject,
-                  let rows = try await ledger.read(.pending)["pending"] as? [RoutineObject]
-            else { throw RoutineError.unsupportedAuthority }
-            guard let row = rows.first(where: { $0["kind"] as? String == "api" && $0["actor_id"] as? String == actorID }),
-                  let event = row["source_id"] as? String, let values = row["inputs"] as? RoutineObject
-            else { return Data("{}".utf8) }
-            return try await runner.invoke(.init(kind: .api, source: actorID, event: event, version: nil,
-                scope: scope, device: scope.binding, inputs: Data(routineJSON(values).utf8), ancestors: []),
-                edition: request.edition)
-        }
         if let slot = request.slot {
             if pipe == nil {
                 let head = try await ledger.read(.inspect)["head"] as? RoutineObject

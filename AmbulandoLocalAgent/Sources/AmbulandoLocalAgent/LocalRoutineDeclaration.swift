@@ -56,29 +56,39 @@ actor LocalRoutineDriver: ManualRoutineDriver {
     private let agent: LedgerRoutineDriver.StepAgentHandler
     private let delivery: RoutineDelivery
     private let post: @Sendable (String, String, String, Data) async throws -> String
+    private let onFailure: (@Sendable (String, String, String) async -> Void)?
     private var head: RoutineAuthority.Head?
     private var answer: (String, String)?
     private var claimed = Set<String>()
     private let ownerManual: Bool
+    private let hasReplyTarget: Bool
     private var posting = false
     private var openSteps = Set<String>()
 
     init(declaration: LocalRoutineDeclaration, launch: RoutineLaunch, journal: any LocalRoutineJournal,
          consent: @escaping @Sendable () async throws -> RoutineReview,
          agent: @escaping LedgerRoutineDriver.StepAgentHandler,
-         post: @escaping @Sendable (String, String, String, Data) async throws -> String) throws {
+         post: @escaping @Sendable (String, String, String, Data) async throws -> String,
+         onFailure: (@Sendable (String, String, String) async -> Void)? = nil) throws {
         guard declaration.scope == launch.scope, declaration.edition == launch.edition,
               declaration.plan.order.allSatisfy({
                   $0.functionSource == nil && $0.action == nil && $0.extraConfig?["for_each"] == nil
-                  && $0.expectedData == nil
               }) else { throw RoutineError.unsupportedAuthority }
+        if launch.replyToChannelId != nil || launch.replyToThreadId != nil {
+            guard launch.replyToChannelId == launch.scope.channel,
+                  let threadId = launch.replyToThreadId, isLowercaseUUID(threadId) else {
+                throw RoutineError.unsupportedAuthority
+            }
+        }
         self.ownerManual = launch.scope.decision == launch.scope.routine
+        self.hasReplyTarget = launch.replyToThreadId != nil
         self.declaration = declaration
         self.delivery = try RoutineDelivery(launch, plan: declaration.plan)
         self.consent = consent
         self.journal = journal
         self.agent = agent
         self.post = post
+        self.onFailure = onFailure
     }
 
     func review() async throws -> RoutineReview { try await consent() }
@@ -139,13 +149,24 @@ actor LocalRoutineDriver: ManualRoutineDriver {
         openSteps.remove(step)
         guard let finalOutputs else { return }
         var receipt: String?
-        if delivery.enabled {
-            guard let answer, !posting else { throw RoutineError.invalidResult }
+        if delivery.enabled || hasReplyTarget {
+            let replyAuthor: String
+            let replyBody: String
+            if let answer {
+                replyAuthor = answer.0
+                replyBody = answer.1
+            } else if hasReplyTarget {
+                replyAuthor = declaration.scope.executor
+                replyBody = Self.summaryBody(from: finalOutputs)
+            } else {
+                throw RoutineError.invalidResult
+            }
+            guard !posting else { throw RoutineError.invalidResult }
             try await review().verify(declaration.plan, expected: scope, localDevice: scope.binding)
             try Task.checkCancellation()
             let id: String
             do {
-                id = try await post(answer.0, answer.1, run, event(run, "succeeded", outputs: finalOutputs))
+                id = try await post(replyAuthor, replyBody, run, event(run, "succeeded", outputs: finalOutputs))
                 posting = true
             } catch is AwaitingReceipt {
                 posting = true
@@ -156,6 +177,16 @@ actor LocalRoutineDriver: ManualRoutineDriver {
         }
         try await journal.append(scope, event: event(run, "succeeded", outputs: finalOutputs, receipt: receipt))
         head = .cancelled
+    }
+
+    private static func summaryBody(from finalOutputs: Data) -> String {
+        if let map = try? JSONDecoder().decode([String: String].self, from: finalOutputs) {
+            let joined = map.keys.sorted().compactMap { map[$0] }.joined(separator: "\n\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty { return joined }
+        }
+        let raw = String(decoding: finalOutputs, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? "Routine completed." : raw
     }
 
     func fail(_ scope: RoutineAuthority, startEvent: RoutineAuthority.Head, step: String,
@@ -177,6 +208,9 @@ actor LocalRoutineDriver: ManualRoutineDriver {
                 error: key == step ? reason : "Cancelled after another step failed."))
         }
         try? await journal.append(scope, event: event(run, "failed", error: reason))
+        if let onFailure {
+            await onFailure(run, step, reason)
+        }
     }
 }
 
@@ -226,20 +260,62 @@ extension LocalAgentRegistry {
         let proposal = try await executor.nstackClient.readLocalProposal(scope, binding: binding, current: active)
         let verified = try LocalRoutineDeclaration(payload: proposal, approved: scope,
             localDevice: scope.binding, previousVersion: previousVersion)
+        let initiatorNpub = request.initiatorNpub ?? scope.owner
+        guard NostrKeys.isValidNpub(initiatorNpub) else { throw RoutineError.unsupportedAuthority }
+        let replyToThreadId = request.replyToThreadId
+        let replyToChannelId = request.replyToChannelId
+        if replyToChannelId != nil || replyToThreadId != nil {
+            guard replyToChannelId == scope.channel, let threadId = replyToThreadId, isLowercaseUUID(threadId) else {
+                throw RoutineError.unsupportedAuthority
+            }
+        }
+        let resolvedScopeID = request.scopeID ?? {
+            if case .string(let sid)? = verified.plan.draft.manualTriggerExtra?["scope_id"], isLowercaseUUID(sid) {
+                return sid
+            }
+            return nil
+        }()
+        let stepStore = RoutineDataStore(client: executor.nstackClient, binding: binding, scope: scope, current: active) { run in
+            guard try active(), run == request.source else { throw RoutineError.unsupportedAuthority }
+        }
+        let stepOverride = routineStepOverride
         let driver = try LocalRoutineDriver(declaration: verified, launch: request, journal: db, consent: {
             guard try active() else { throw RoutineError.unsupportedAuthority }
             return request.review
         }, agent: { step, author, data, occurrence, destination, upstream in
             guard try active(), step.provider == nil, let (engine, binding) = routes[author]
             else { throw RoutineError.unsupportedAuthority }
+            if let stepOverride {
+                return try await stepOverride(step, author, data, occurrence)
+            }
             return try await engine.routineAgent(step.prompt, inputs: data, binding: binding,
                 routineScope: scope, routineCurrent: active, scopeID: destination, stepKey: step.key,
-                occurrence: occurrence, upstreamSteps: upstream)
+                occurrence: occurrence, upstreamSteps: upstream, expectedData: step.expectedData,
+                stepDataClient: step.expectedData == nil && upstream.isEmpty ? nil : stepStore)
         }, post: { author, body, run, completion in
             guard let (engine, binding) = routes[author] else { throw RoutineError.unsupportedAuthority }
+            let targetChannel: String
+            let targetThread: String?
+            let outboundBody: String
+            let mentions: [[String: String]]
+            if let replyToThreadId {
+                targetChannel = scope.channel
+                targetThread = replyToThreadId
+                let mentionType = initiatorNpub == scope.owner ? "person" : "agent"
+                let label = initiatorNpub == scope.owner ? "Owner" : "Initiator"
+                mentions = [["type": mentionType, "npub": initiatorNpub, "label": label]]
+                let tag = "@[\(label)](mention:\(mentionType):\(initiatorNpub))"
+                outboundBody = body.contains(initiatorNpub) ? body : "\(tag)\n\n\(body)"
+            } else {
+                targetChannel = scope.channel
+                targetThread = nil
+                mentions = []
+                outboundBody = body
+            }
             do {
-                let bytes = try await engine.nstackClient.sendAgentMessage(binding: binding, channelId: scope.channel,
-                    threadId: nil, body: body, deliveryId: run, jobId: run, persist: { payload in
+                let bytes = try await engine.nstackClient.sendAgentMessage(binding: binding, channelId: targetChannel,
+                    threadId: targetThread, body: outboundBody, deliveryId: run, jobId: run, mentions: mentions,
+                    persist: { payload in
                         try db.stagePost(.init(scope: scope, author: author, payload: payload, completion: completion), run: run)
                     }, current: active)
                 guard let response = try JSONSerialization.jsonObject(with: bytes) as? RoutineObject,
@@ -253,6 +329,12 @@ extension LocalAgentRegistry {
                 if try db.hasPendingPost(scope, run: run) { throw AwaitingReceipt() }
                 throw error
             }
+        }, onFailure: { runId, failedStep, reason in
+            await Self.notifyRoutineFailure(
+                executor: executor, binding: binding, scope: scope, scopeId: resolvedScopeID,
+                initiatorNpub: initiatorNpub, replyToThreadId: replyToThreadId,
+                runId: runId, failedStep: failedStep, reason: reason, current: active
+            )
         })
         activeRoutineCount += 1
         defer { activeRoutineCount -= 1 }
@@ -427,7 +509,7 @@ extension LocalAgentRegistry {
         guard entry.request.edition == verified.edition,
               try entry.request.validate().draft.schedule != nil,
               verified.plan.order.allSatisfy({ $0.functionSource == nil && $0.action == nil &&
-                  $0.expectedData == nil && $0.extraConfig?["for_each"] == nil && $0.provider == nil })
+                  $0.extraConfig?["for_each"] == nil && $0.provider == nil })
         else { throw RoutineError.unsupportedAuthority }
         // Fence first. A crash between these writes must leave both engines stopped.
         let digest = SHA256Hex.of(try routineJSON([scope.origin, scope.workspace, scope.app, scope.routine]))

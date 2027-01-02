@@ -230,7 +230,7 @@ public struct AgentSigningPolicy: Sendable {
                     if path.hasPrefix(prefix), isLowercaseUUID(String(path.dropFirst(prefix.count))) { return }
                 }
             }
-            if method == "POST", (path == base + "/batch" || path == base + "/tables/routine_step_data/query") { return }
+            if method == "POST", (path == base + "/batch" || path == base + "/tables/routine_step_data/query" || path == base + "/tables/routine_declarations/query") { return }
         }
         if allowsCLIReadRoutes, method == "GET", payloadHash == nil,
            let attachment = verifiedAttachment, allowedWorkspaces == [attachment.workspace],
@@ -278,7 +278,8 @@ public struct AgentSigningPolicy: Sendable {
         }
         let sub = String(rest[slash...])
         let allowed: Bool =
-            (method == "GET" && (sub == "/me" || sub == "/members")) ||
+            (method == "GET" && (sub == "/me" || sub == "/members" || sub == "/events/stream")) ||
+            (method == "POST" && Self.isDMChannelEnsure(sub)) ||
             (allowsAgentSourceReads && method == "GET" && (sub == "/sync-encryption" || sub == "/agent-activities" ||
              (sub.hasPrefix("/messages/") && isLowercaseUUID(String(sub.dropFirst("/messages/".count)))))) ||
             sub.hasPrefix("/agent-notifications") ||
@@ -628,23 +629,39 @@ public final class LocalAgentIdentity: Sendable {
         }
     }
 
-    /// Route-bound kind 33358 chat instruction signature for same-thread replies.
+    /// Canonical SHA-256 hex of structured message mentions matching NStack `canonicalMentionsSha256`.
+    static func canonicalMentionsSha256(_ mentions: [[String: String]]) -> String {
+        var seen: [String: (type: String, npub: String)] = [:]
+        for entry in mentions {
+            let type = (entry["type"] ?? "").lowercased()
+            let npub = (entry["npub"] ?? "").lowercased()
+            guard !type.isEmpty, !npub.isEmpty else { continue }
+            seen["\(npub)\u{0000}\(type)"] = (type, npub)
+        }
+        let sorted = seen.values.sorted {
+            $0.npub == $1.npub ? $0.type < $1.type : $0.npub < $1.npub
+        }
+        // Exact JSON key order `{"type":...,"npub":...}` to match NStack's `JSON.stringify([{type, npub}])`.
+        let encoded = "[" + sorted.map { item in
+            let typeJSON = (try? routineJSON(item.type)) ?? "\"\""
+            let npubJSON = (try? routineJSON(item.npub)) ?? "\"\""
+            return "{\"type\":\(typeJSON),\"npub\":\(npubJSON)}"
+        }.joined(separator: ",") + "]"
+        return SHA256Hex.of(encoded)
+    }
+
+    /// Route-bound kind 33358 chat instruction signature for same-thread replies and structured mentions.
     public func chatInstructionSignature(
         body: String,
         workspaceId: String,
         channelId: String,
-        threadId: String?
+        threadId: String?,
+        mentions: [[String: String]] = []
     ) throws -> [String: Any] {
-        try chatInstructionSignature(body: body, workspaceId: workspaceId, channelId: channelId,
-                                     threadId: threadId, routine: nil)
-    }
-
-    func chatInstructionSignature(body: String, workspaceId: String, channelId: String,
-                                  threadId: String?, routine: RoutineChat?) throws -> [String: Any] {
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isLowercaseUUID(workspaceId), isLowercaseUUID(channelId),
               threadId == nil || isLowercaseUUID(threadId!),
-              !trimmed.isEmpty, trimmed.utf8.count <= (routine == nil ? 64_000 : RoutineDelivery.postBytes) else {
+              !trimmed.isEmpty, trimmed.utf8.count <= 64_000 else {
             throw LocalAgentError.message("Chat instruction signer denied route or body.")
         }
         let hash = SHA256Hex.of(trimmed)
@@ -655,15 +672,8 @@ public final class LocalAgentIdentity: Sendable {
             ["channel_id", channelId],
         ]
         if let threadId { tags.append(["thread_id", threadId]) }
-        if let routine {
-            guard threadId == nil, routine.author == npub, routine.body.utf8.elementsEqual(trimmed.utf8),
-                  routine.run["workspace_id"] == workspaceId, routine.run["channel_id"] == channelId
-            else { throw RoutineError.unsupportedAuthority }
-            for name in ["scope_id", "routine_id", "version_id", "run_id"] {
-                guard let value = routine.run[name], isLowercaseUUID(value) else { throw RoutineError.invalidResult }
-                tags.append([name, value])
-            }
-            tags.append(["mentions_sha256", SHA256Hex.of("[]")])
+        if !mentions.isEmpty {
+            tags.append(["mentions_sha256", Self.canonicalMentionsSha256(mentions)])
         }
         let event = try withSecretScalar { scalar in
             try NostrSerialization.sign(template: NostrEventTemplate(kind: 33358, tags: tags, content: trimmed), secretScalar: scalar)
@@ -756,6 +766,12 @@ extension AgentSigningPolicy {
     /// Tower record client ids are canonical lowercase UUIDs other than the nil UUID.
     static func isRecordClientId(_ value: String) -> Bool {
         isLowercaseUUID(value) && value != "00000000-0000-0000-0000-000000000000"
+    }
+
+    /// Exact idempotent 1:1 DM channel route: `POST /scopes/{uuid}/channels`.
+    static func isDMChannelEnsure(_ sub: String) -> Bool {
+        let parts = sub.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        return parts.count == 4 && parts[0].isEmpty && parts[1] == "scopes" && isLowercaseUUID(parts[2]) && parts[3] == "channels"
     }
 
     /// Exactly the two Tower agent-activity producer routes: `PUT /agent-activities/{uuid}` and `POST /agent-activities/{uuid}/lease`.
@@ -877,10 +893,32 @@ struct RoutineMachine: InstallationProver, Sendable {
     }
 
     func manualReceipt(_ content: String) throws -> Data {
-        guard content.hasPrefix("ambulando.manual.v1/"), content.utf8.count < 128 else {
+        guard (content.hasPrefix("ambulando.manual.v1/") || content.hasPrefix("ambulando.start.v2/")),
+              content.utf8.count < 160 else {
             throw RoutineError.unsupportedAuthority
         }
         return try JSONEncoder().encode(identity.signMachineProof(content, timestamp: Int64(Date().timeIntervalSince1970)))
+    }
+
+    func signStartReceipt(_ content: String) throws -> NostrEvent {
+        guard content.hasPrefix("ambulando.start.v2/"), content.utf8.count < 160 else {
+            throw RoutineError.unsupportedAuthority
+        }
+        return try identity.signMachineProof(content, timestamp: Int64(Date().timeIntervalSince1970))
+    }
+
+    /// Headless NIP-44 decryption of `sealed_inputs` encrypted by `senderPublicKeyHex` to `RoutineMachine.publicKey`.
+    func openSealedInputs(_ box: String, senderPublicKeyHex: String) throws -> Data {
+        guard NIP44.isHexPublicKey(senderPublicKeyHex) else { throw RoutineError.unsupportedAuthority }
+        return try identity.openNIP44(box, peerPublicKeyHex: senderPublicKeyHex)
+    }
+
+    /// Headless NIP-44 encryption of `sealed_answer` from `RoutineMachine` to `recipientNpub`.
+    func sealAnswer(_ plaintext: Data, recipientNpub: String) throws -> String {
+        guard let peer = NostrKeys.publicKeyHex(npub: recipientNpub), NIP44.isHexPublicKey(peer) else {
+            throw RoutineError.unsupportedAuthority
+        }
+        return try identity.sealNIP44(plaintext, peerPublicKeyHex: peer)
     }
 
     func proof(service: String, workspace: String, app: String, signer: String,
@@ -919,6 +957,21 @@ extension LocalAgentIdentity {
         try withSecretScalar {
             try NostrSerialization.sign(template: .init(kind: 27236, tags: [], content: content, createdAt: timestamp),
                                         secretScalar: $0)
+        }
+    }
+
+    fileprivate func openNIP44(_ payload: String, peerPublicKeyHex: String) throws -> Data {
+        try withSecretScalar { scalar in
+            let key = try NIP44.conversationKey(secret: scalar, peer: peerPublicKeyHex)
+            let text = try NIP44.decryptStrict(payload, key: key)
+            return Data(text.utf8)
+        }
+    }
+
+    fileprivate func sealNIP44(_ plaintext: Data, peerPublicKeyHex: String) throws -> String {
+        try withSecretScalar { scalar in
+            let key = try NIP44.conversationKey(secret: scalar, peer: peerPublicKeyHex)
+            return try NIP44.encryptStrict(String(decoding: plaintext, as: UTF8.self), key: key)
         }
     }
 }

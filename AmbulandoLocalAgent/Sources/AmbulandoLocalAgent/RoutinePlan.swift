@@ -207,6 +207,20 @@ struct RoutinePlan: Sendable {
     func effectiveAgent(for step: RoutineDraft.Step) -> String { step.agent ?? agent }
     var allAgents: [String] { Set(order.map(effectiveAgent(for:))).sorted() }
 
+    /// Explicit per-routine starter allowlist pinned on the owner-approved edition.
+    /// Defaults to `[owner]` when `allowed_starters` is omitted; never grants blanket group access.
+    func allowedStarters(owner: String) -> Set<String> {
+        var result: Set<String> = NostrKeys.isValidNpub(owner) ? [owner] : []
+        if case .array(let list)? = draft.manualTriggerExtra?["allowed_starters"] {
+            for item in list {
+                if case .string(let npub) = item, NostrKeys.isValidNpub(npub) {
+                    result.insert(npub)
+                }
+            }
+        }
+        return result
+    }
+
     /// Returns all transitive upstream step keys for `stepKey` in deterministic topological order.
     func transitiveDependencies(of stepKey: String) -> [String] {
         let byKey = Dictionary(uniqueKeysWithValues: order.map { ($0.key, $0) })
@@ -385,6 +399,17 @@ struct RoutinePlan: Sendable {
                 triggers.allSatisfy({ isLowercaseUUID($0.source) &&
                     ($0.kind == .nstack_event ? isLowercaseUUID($0.version ?? "") && draft.inputs.isEmpty : $0.version == nil) })
             else { throw RoutineError.invalidDefinition }
+        }
+        if let rawStarters = draft.manualTriggerExtra?["allowed_starters"] {
+            guard case .array(let items) = rawStarters, items.count <= 32 else {
+                throw RoutineError.invalidDefinition
+            }
+            var seen = Set<String>()
+            for item in items {
+                guard case .string(let npub) = item, NostrKeys.isValidNpub(npub), seen.insert(npub).inserted else {
+                    throw RoutineError.invalidDefinition
+                }
+            }
         }
         guard NostrKeys.isValidNpub(agent), isLowercaseUUID(channel), isLowercaseUUID(draft.device),
             valid(draft.name, 200), valid(draft.summary, 4000),

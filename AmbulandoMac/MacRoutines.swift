@@ -272,29 +272,10 @@ struct MacRoutines: View {
 }
 
 private struct RoutinePickupHealth: View {
-  let boundary: WorkspaceBoundary
-  @State private var lastSuccess: Date?
-  @State private var problem: String?
-
   var body: some View {
-    VStack(alignment: .leading) {
-      if let lastSuccess {
-        Text("This Mac last checked for requests \(lastSuccess.formatted())")
-      } else {
-        Text("This Mac hasn’t completed a request check this session.")
-      }
-      if let problem { Text(problem).foregroundStyle(.orange) }
-    }
-    .font(.caption)
-    .task(id: boundary) {
-      while !Task.isCancelled {
-        let status = await MacRoutineExecution.receiver.health(for: boundary)
-        guard !Task.isCancelled else { return }
-        lastSuccess = status.lastSuccess
-        problem = status.problem
-        try? await Task.sleep(for: .seconds(3))
-      }
-    }
+    Text("Remote Routine starts are handled in the background by Ambulando Agent Host.")
+      .font(.caption)
+      .foregroundStyle(.secondary)
   }
 }
 
@@ -373,7 +354,7 @@ private struct RoutineBrowser: View {
         }.disabled(busy)
         if chat != nil { Button("Done") { dismiss() } }
       }
-      RoutinePickupHealth(boundary: cacheKey.boundary)
+      RoutinePickupHealth()
       ScrollView(.horizontal, showsIndicators: false) {
         HStack {
           ForEach(Page.allCases, id: \.self) { destination in
@@ -2450,7 +2431,6 @@ struct RoutineDevicesPanel: View {
           await ui.agentDefinitions.reads.invalidate(boundary: scope)
           ui.agentDefinitions.requestRefresh(workspaceId: scope.workspaceId)
         }
-        await MacRoutineExecution.receiver.notifyEligibilityChanged(boundary: scope)
       }
     } catch {
       guard !Task.isCancelled else { return }
@@ -2542,101 +2522,6 @@ enum MacRoutineExecution {
 
   struct QueuedRun: Error {}
 
-  /// Coalesced, backoff-aware coordinator for manual Routine pickup across unlocked workspaces.
-  static let receiver = RoutineRequestReceiver()
-
-  static func receiveRequests(_ model: AppModel) async {
-    guard model.isUnlocked else {
-      await receiver.reset()
-      return
-    }
-    await receiver.runLoop(
-      isRunning: { await MainActor.run { model.isUnlocked } },
-      snapshot: {
-        await MainActor.run {
-          let eligible = model.isUnlocked && model.fixture == nil && model.agentAccount != nil
-          let targets = model.enabledWorkspaceEntries.map { entry in
-            RoutineRequestReceiver.WorkspaceTarget(
-              boundary: entry.boundary,
-              eligible: entry.enabled && entry.runtime != nil && entry.runtime?.personalInbox != nil && entry.runtime?.typedInbox != nil
-            )
-          }
-          return (eligible, targets)
-        }
-      },
-      fingerprint: { await AgentRoutineSetup.enrolledFingerprint() },
-      poll: { boundary, key, cursor in
-        let resolved: (entry: EnabledWorkspaceEntry, runtime: NativeWorkspaceRuntime, sender: PersonalInboxSender, typed: TypedInboxRuntime)? = await MainActor.run {
-          guard model.isUnlocked, model.fixture == nil, model.agentAccount != nil,
-                let entry = model.enabledWorkspaceEntries.first(where: { $0.boundary == boundary }),
-                entry.enabled, let runtime = entry.runtime, let sender = runtime.personalInbox, let typed = runtime.typedInbox
-          else { return nil }
-          return (entry, runtime, sender, typed)
-        }
-        guard let resolved else { return .transientFailure }
-        // Read the signed queue independently of the optional legacy endpoint.
-        var failure: String?
-        var requests: [CoreJSON] = []
-        do { requests = try await resolved.typed.pendingDeclarations(fingerprint: key) }
-        catch { failure = "Read signed requests" }
-        var next: String?
-        do {
-          let page = try await resolved.typed.pendingManualRuns(fingerprint: key, cursor: cursor)
-          requests += page.rows
-          next = page.cursor
-        } catch {
-          if ![404, 405, 501].contains((error as? FreshCoreError)?.status ?? 0) {
-            failure = failure ?? "Read legacy requests"
-          }
-        }
-        if !requests.isEmpty {
-          let target = await MainActor.run { PersonalInboxTarget(entry: resolved.entry, runtime: resolved.runtime, sender: resolved.sender) }
-          let library: RoutineLibrary
-          do { library = try await resolved.typed.routineLibrary(validate: validator) }
-          catch { return .failed(stage: "Load Routine library") }
-          for row in requests {
-            guard await MainActor.run(body: { !Task.isCancelled && target.isCurrent && model.isUnlocked }) else {
-              return .transientFailure
-            }
-            var stage = "Validate Routine version"
-            do {
-              guard let proposal = library.proposals[row.label("version_id")] else {
-                throw FreshCoreError("routine_unavailable")
-              }
-              guard proposal.isCurrent, proposal.channel == row.label("channel_id"),
-                    proposal.payload["routine_id"] == row["subject_id"] else { throw FreshCoreError("edition_changed") }
-              guard let occurrence = row["occurrence_id"]?.text, UUID(uuidString: occurrence) != nil,
-                    let post = row["post_to_chat"], post == .bool(true) || post == .bool(false)
-              else { throw FreshCoreError("invalid_pending_runs") }
-              stage = "Decrypt run inputs"
-              let inputs = try await resolved.typed.manualInputs(row)
-              stage = "Prepare or execute run"
-              _ = try await launch(proposal, target: target, model: model, inputs: inputs, source: occurrence,
-                postToChat: post == .bool(true), queued: row)
-            } catch {
-              let reason: TypedInboxRuntime.ManualRejection?
-              switch (error as? FreshCoreError)?.code {
-              case "routine_paused": reason = .paused
-              case "assignment_changed", "routine_scope_mismatch": reason = .changed
-              case "edition_changed" where stage == "Validate Routine version": reason = .changed
-              case "invalid_pending_runs", "choose_final_step": reason = .invalid
-              default: reason = nil
-              }
-              if let reason, row["type"]?.text == "ambulando.routine.manual.v1" {
-                do { try await resolved.typed.rejectDeclaration(row, reason: reason, sign: AgentRoutineSetup.manualReceipt) }
-                catch { failure = "Record signed rejection" }
-              } else {
-                failure = await preflightCode(error) ?? stage
-              }
-            }
-          }
-        }
-        if let failure { return .failed(stage: failure) }
-        return .healthy(nextCursor: next)
-      }
-    )
-  }
-
   static func hostKey(_ proposal: RoutineProposal, target: PersonalInboxTarget) throws -> String {
     let scope = target.boundary
     guard target.isCurrent, let service = target.entry.connection.towerNpub,
@@ -2685,7 +2570,8 @@ enum MacRoutineExecution {
         guard let scopeID = model.navigation.value.groups.flatMap(\.channels).first(where: {
           $0.workspaceId == scope.workspaceId && $0.id == proposal.channel
         })?.scopeId else { throw FreshCoreError("routine_scope_mismatch") }
-        try await runtime.declareManualRun(proposal, fingerprint: binding.label("verified_fingerprint"), scopeID: scopeID,
+        try await runtime.declareManualRun(proposal, fingerprint: binding.label("verified_fingerprint"),
+          machinePublicKey: binding.label("public_key"), scopeID: scopeID,
           inputs: inputs, post: postToChat)
       } else {
         try await runtime.requestManualRun(proposal, decision: decision, inputs: inputs, post: postToChat)
@@ -2748,20 +2634,7 @@ enum MacRoutineExecution {
       return Data()
     }
     if record["owner_manual"] == .bool(true) {
-      guard let queued else { return try await AgentRoutineSetup.executeOwnerManual(request) }
-      let claimed = try await runtime.claimDeclaration(queued, sign: AgentRoutineSetup.manualReceipt)
-      let result: Data
-      do {
-        try Task.checkCancellation()
-        guard target.isCurrent, model.isUnlocked, model.agentAccount != nil else { throw FreshCoreError("workspace_unavailable") }
-        result = try await AgentRoutineSetup.executeOwnerManual(request)
-      }
-      catch {
-        try await runtime.finishDeclaration(claimed, result: nil, sign: AgentRoutineSetup.manualReceipt)
-        throw error
-      }
-      try await runtime.finishDeclaration(claimed, result: result, sign: AgentRoutineSetup.manualReceipt)
-      return result
+      return try await AgentRoutineSetup.executeOwnerManual(request)
     }
     if legacy { return try await RoutineSetup.execute(request) }
     return try await AgentRoutineSetup.execute(request)
@@ -2811,7 +2684,6 @@ private struct RoutineRunPanel: View {
   }
   private var launchKey: String { (model.selectedWorkspaceBoundary?.id ?? "") + proposal.version }
   private var launches: RoutineLaunchState { .shared }
-  @State private var watch = false
   @State private var confirmSchedule = false
   @State private var enabledKey: String?
 
@@ -3043,24 +2915,6 @@ private struct RoutineRunPanel: View {
           } catch { scheduleMessage = "Cannot check this schedule. Unlock Ambulando and start Agents." }
         }
       }
-      if !elsewhere, let scope = model.selectedWorkspaceBoundary, proposal.payload["triggers"]?.values?.contains(where: {
-        ["api", "nstack_event"].contains($0.label("kind"))
-      }) == true {
-        let key = scope.id + proposal.digest
-        let watches = MacRoutineWatches.shared
-        if watches.active(key) {
-          Button("Stop automatic runs") { watches.stop(key) }
-          Text(watches.messages[key] ?? "Checking access…")
-        } else if schema?.names.isEmpty != true {
-          Text("Automatic runs require a version without manual inputs.").foregroundStyle(.secondary)
-        } else {
-          Button("Enable automatic runs…") { watch = true }
-            .confirmationDialog("Allow API and event triggers until lock or quit?",
-              isPresented: $watch) {
-              Button("Enable on this Mac") { watches.start(proposal, model: model, key: key) }
-            }
-        }
-      }
       if working { ProgressView().controlSize(.small) }
     }.disabled(working)
   }
@@ -3159,82 +3013,4 @@ private final class RoutineLaunchState {
   static let shared = RoutineLaunchState()
   var active = Set<String>()
   var messages = [String: String]()
-}
-
-/// Automation consent lives only for this unlocked session. The server's
-/// admission key survives process restarts and is checked before any work.
-@MainActor @Observable
-final class MacRoutineWatches {
-  static let shared = MacRoutineWatches()
-  private var watches = [String: Task<Void, Never>]()
-  private(set) var messages = [String: String]()
-
-  func active(_ key: String) -> Bool { watches[key] != nil }
-
-  func stop(_ key: String) {
-    watches.removeValue(forKey: key)?.cancel()
-    messages[key] = nil
-  }
-
-  func stopAll() {
-    for key in Array(watches.keys) { stop(key) }
-  }
-
-  func start(_ proposal: RoutineProposal, model: AppModel, key: String) {
-    guard let scope = model.selectedWorkspaceBoundary,
-      let target = model.personalInboxTarget(workspaceId: scope.workspaceId), target.isCurrent,
-      let runtime = target.typed, target.entry.connection.towerNpub != nil,
-      !active(key) else { return }
-    let start = Date()
-    let triggers = proposal.payload["triggers"]?.values ?? []
-    watches[key] = Task {
-      var seen = Set<String>()
-      while !Task.isCancelled && model.isUnlocked && target.isCurrent {
-        do {
-          for trigger in triggers {
-            try Task.checkCancellation()
-            let kind = trigger.label("kind")
-            let raw = Data(trigger.label("config_json").utf8)
-            let config = try CoreJSON.parse(raw)
-            var source = UUID().uuidString.lowercased()
-            switch kind {
-            case "api": break
-            case "nstack_event":
-              var pageCursor: String?
-              var event: String?
-              repeat {
-                let page = try await runtime.routineHistory(channel: proposal.channel, cursor: pageCursor)
-                for item in page["items"]?.values ?? [] {
-                  guard let admission = item["admission"], let time = ChatTime.date(admission.label("recorded_at")),
-                    time >= start, admission["subject_id"] == config["subject_id"],
-                    admission["version_id"] == config["version_id"],
-                    let id = item["completion"]?.text, !seen.contains(id) else { continue }
-                  event = id
-                }
-                pageCursor = page["next_cursor"]?.text
-                if let last = page["items"]?.values?.last?["admission"],
-                   let date = ChatTime.date(last.label("recorded_at")), date < start { break }
-                try Task.checkCancellation()
-              } while pageCursor != nil && event == nil
-              guard let event else { continue }
-              source = event
-            default: continue
-            }
-            _ = try await MacRoutineExecution.launch(proposal, target: target, model: model,
-              inputs: Data("{}".utf8), source: source, trigger: kind,
-              subject: config[kind == "api" ? "actor_id" : "subject_id"]?.text,
-              sourceVersion: config["version_id"]?.text)
-            if kind == "nstack_event" { seen.insert(source) }
-          }
-          try Task.checkCancellation()
-          messages[key] = "Listening on this Mac until stopped, locked or quit."
-        } catch {
-          if Task.isCancelled { return }
-          messages[key] = "Waiting for verified access. Check Recent Runs for interrupted work."
-        }
-        do { try await Task.sleep(for: .seconds(30)) } catch { return }
-      }
-      if !Task.isCancelled { stop(key) }
-    }
-  }
 }

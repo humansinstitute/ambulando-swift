@@ -1493,18 +1493,14 @@ extension RoutineEngineTests {
                 XCTFail("Ordinary chat signer accepted invalid input")
             } catch LocalAgentError.message { }
         }
-        let answer = String(repeating: "x", count: 100000)
-        let destination = id()
-        var result: RoutineObject = ["state": "succeeded", "post_to_chat": true, "output_step_id": "final",
-            "scope_id": destination, "delivery": ["scope_id": destination, "body": answer],
-            "steps": ["final": ["agent": identity.npub, "result": answer, "state": "succeeded"]]]
-        let chat = try RoutineChat(scope: scope, occurrence: id(), result: result)
-        let message = try await client.postRoutineChat(chat, binding: binding) { true }
-        XCTAssertEqual(message, prior)
-        result["delivery"] = ["scope_id": destination, "body": "changed"]
-        XCTAssertThrowsError(try RoutineChat(scope: scope, occurrence: id(), result: result))
-        result["state"] = "failed"
-        XCTAssertThrowsError(try RoutineChat(scope: scope, occurrence: id(), result: result))
+        let mentions: [[String: String]] = [["type": "agent", "npub": npub(7), "label": "Rick"]]
+        let sig = try identity.chatInstructionSignature(body: "@[Rick](mention:agent:\(npub(7))) done",
+            workspaceId: workspace, channelId: channel, threadId: nil, mentions: mentions)
+        let nostrEvent = try XCTUnwrap(sig["nostr_event"] as? [String: Any])
+        let tags = try XCTUnwrap(nostrEvent["tags"] as? [[String]])
+        let expectedHash = LocalAgentIdentity.canonicalMentionsSha256(mentions)
+        XCTAssertTrue(tags.contains(["mentions_sha256", expectedHash]))
+        XCTAssertEqual(expectedHash, SHA256Hex.of("[{\"type\":\"agent\",\"npub\":\"\(npub(7))\"}]"))
     }
 
     func testLongPostRetryWithoutRepeatingAgent() async throws {
