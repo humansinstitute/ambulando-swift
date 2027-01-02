@@ -308,7 +308,6 @@ public actor PiDurableRunner {
         routineOnly: Bool = false,
         routineSave: String? = nil,
         remote: Bool = false,
-        confineWritesToGrants: Bool = false,
         instructions: String? = nil,
         history: [[String: String]] = [],
         onHostTool: (@Sendable (String, [String: Any]) async throws -> String)? = nil,
@@ -326,7 +325,7 @@ public actor PiDurableRunner {
         defer { try? FileManager.default.removeItem(at: scratch) }
 
         if let routineSave {
-            guard routineOnly, confineWritesToGrants, provider.mode.usesRouter,
+            guard routineOnly, provider.mode.usesRouter,
                   ["initial", "repair"].contains(routineSave) else { throw RoutineError.unsupportedAuthority }
         }
         if routineOnly {
@@ -337,7 +336,7 @@ public actor PiDurableRunner {
         }
         let internetAllowedNow = internetGrant.isCurrentlyAllowed()
         let readOnlyPaths = folders.filter { $0.mode == .readOnly }.map(\.canonicalPath)
-        let unrestricted = provider.unrestrictedLocalExecution && !confineWritesToGrants && !remote
+        let unrestricted = provider.unrestrictedLocalExecution && !routineOnly && !remote
         let profile = try MinimalKernelPolicy.runnerProfile(
             internetAllowed: internetAllowedNow, unrestricted: unrestricted,
             readOnly: readOnlyPaths, readWrite: folders.filter { $0.mode == .readWrite }.map(\.canonicalPath),
@@ -391,7 +390,7 @@ public actor PiDurableRunner {
         let runSpec: [String: Any] = [
             "routineOnly": routineOnly,
             "routineSave": routineSave ?? "",
-            "routineStep": routineActivity != nil || confineWritesToGrants,
+            "routineStep": routineActivity != nil || routineOnly,
             "managedTinfoil": provider.mode == .managedTinfoil,
             "managedCallLimit": provider.managedCallLimit,
             "model": [

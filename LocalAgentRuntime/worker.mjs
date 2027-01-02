@@ -11,7 +11,7 @@
 import { managedBridge } from './managed.mjs';
 import { createInterface } from 'node:readline';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
@@ -523,9 +523,6 @@ async function executeRun(spec, gatewayPort) {
     }));
   }
 
-  // Give structured tools an early read-only error. Seatbelt enforces every
-  // operation, including subprocesses and paths that change after this check.
-  const readOnly = (spec.folders || []).filter(g => g.mode === 'read_only').map(g => realpathSync(g.path));
   const bashDefaultSec = spec.bashTimeoutSec || 60;
   const localExtension = defineExtension({
     name: 'ambulando-local-agent',
@@ -551,15 +548,6 @@ async function executeRun(spec, gatewayPort) {
         inactivity.progress();
         const block = turn?.beforeTool(call);
         if (block) return block;
-        if (readOnly.length && (call.name === 'write' || call.name === 'edit')) {
-          const path = resolve(workDir, call.arguments?.path || '.');
-          const target = existsSync(path) ? realpathSync(path) : path;
-          if (readOnly.some(root => target === root || target.startsWith(root + '/'))) {
-            turn?.outcome(false);
-            toolStats.blocked += 1;
-            return { block: 'Write denied by read-only folder grant.' };
-          }
-        }
         if (call.name === 'web_fetch') {
           if (!isInternetCurrentlyAllowed()) {
             const denied = 'Direct internet access is off, expired, or revoked. Ask the user to approve Always, 24 hours, or 7 days in Settings.';

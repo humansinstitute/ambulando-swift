@@ -4,7 +4,7 @@ import Testing
 
 @Suite(.serialized)
 struct CLISDKAdapterTests {
-    private func run(remoteInternet: Bool? = nil, routine: Bool = false, kind: BYOCLIKind = .codex, script: String? = nil, executable: String? = nil, prompt: String = "-test",
+    private func run(remote: Bool = false, routine: Bool = false, kind: BYOCLIKind = .codex, script: String? = nil, executable: String? = nil, prompt: String = "-test",
                      approveAll: Bool = false, readOnly: [String]? = nil, readWrite: [String] = [],
                      timeout: Duration = .seconds(3), saved: String? = nil, cancelWhenThinking: Bool = false) async throws -> (CLISDKRunOutput, [String]) {
         let fm = FileManager.default
@@ -42,7 +42,7 @@ struct CLISDKAdapterTests {
         defer { pair.continuation.finish() }
         let observe: (@Sendable (RoutineActivity, UUID?) -> Void)? = routine ? { @Sendable _, _ in } : nil
         let result = try await adapter.run(jobId: UUID().uuidString, kind: kind,
-            remoteInternet: remoteInternet, approveAll: approveAll, executableOverride: executable ?? cli.path, prompt: prompt, workDir: work.path,
+            remote: remote, internetAllowed: !remote, approveAll: approveAll, executableOverride: executable ?? cli.path, prompt: prompt, workDir: work.path,
             readOnlyFolders: readOnly ?? [canonicalFilesystemPath(work.appendingPathComponent("readonly").path)],
             readWriteFolders: [canonicalFilesystemPath(work.path)] + readWrite, routineActivity: observe, progress: pair.continuation)
         pair.continuation.finish()
@@ -50,7 +50,7 @@ struct CLISDKAdapterTests {
     }
 
     @Test func remoteInstructionsStayOutOfArguments() async throws {
-        let (result, _) = try await run(remoteInternet: false, script: """
+        let (result, _) = try await run(remote: true, script: """
         case "$*" in *private-example*) exit 1 ;; esac
         test "$(/bin/cat)" = private-example || exit 2
         echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
@@ -97,11 +97,11 @@ struct CLISDKAdapterTests {
         """)
         #expect(result.text == "override blocked")
 
-        for kind in [nil] + BYOCLIKind.allCases.map(Optional.some) {
+        do {
             let profile = MinimalKernelPolicy.seatbeltProfile(internetAllowed: true,
                 readOnlyFolders: [home.appendingPathComponent("readonly").path],
                 hostPrivateRoot: home.appendingPathComponent("private").path,
-                trustedClaude: kind == .claudeCode, realHome: home.path)
+                realHome: home.path)
             let script = """
             if cat Library/Keychains/login.keychain-db >/dev/null 2>&1; then exit 5; fi
             if (echo change > Library/Keychains/login.keychain-db) 2>/dev/null; then exit 6; fi
@@ -114,7 +114,7 @@ struct CLISDKAdapterTests {
             exit "$status"
             """
             let status = try execute("/usr/bin/sandbox-exec", ["-p", profile, "/bin/sh", "-c", script, "probe"] + files)
-            #expect(status == (kind == .claudeCode ? 0 : 1))
+            #expect(status == 1)
         }
 
         // A login startup file can retarget the launcher after initial discovery.
@@ -342,31 +342,10 @@ struct CLISDKAdapterTests {
             #expect(gone?.0 == 44)
         }
         let home = try #require(ClaudeLogin.current?.home)
-        func profile(_ trusted: Bool) -> String {
-            MinimalKernelPolicy.seatbeltProfile(internetAllowed: true, readOnlyFolders: [],
-                hostPrivateRoot: home + "/private-fixture", trustedClaude: trusted, realHome: home)
-        }
-        let current = profile(true)
-        let old = current.split(separator: "\n").filter { !$0.contains("process-path") }.joined(separator: "\n")
-        try #require(try security(lookup).1 == password + "\n")
-        #expect(try security(lookup, profile: old).0 == 44)
-        #expect(try security(lookup, profile: profile(false)).0 != 0)
-        #expect(try security(lookup, profile: current).1 == password + "\n")
-    }
-
-    @Test func emptyLoginConfigWithStartupChatter() async throws {
-        let fm = FileManager.default
-        let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? fm.removeItem(at: home) }
-        try fm.createDirectory(at: home, withIntermediateDirectories: true)
-        try "echo noise; echo warning >&2; unset CLAUDE_CONFIG_DIR XDG_CONFIG_HOME".write(
-            to: home.appendingPathComponent(".zshrc"), atomically: true, encoding: .utf8)
-        let login = ClaudeLogin(home: home.path, user: "fixture", shell: "/bin/zsh")
         let profile = MinimalKernelPolicy.seatbeltProfile(internetAllowed: true, readOnlyFolders: [],
-            hostPrivateRoot: home.path + "/vault", realHome: home.path)
-        let probe = try #require(try login.probe(profile: profile, base: ["HOME": home.path, "PATH": "/bin:/usr/bin"]))
-        let values = await login.read(probe)
-        #expect(values?.keys.sorted() == ["PATH"])
+            hostPrivateRoot: home + "/private-fixture", realHome: home)
+        try #require(try security(lookup).1 == password + "\n")
+        #expect(try security(lookup, profile: profile).0 != 0)
     }
 
     @Test func nodeFailureIsNotLoginFailure() async throws {
@@ -423,7 +402,6 @@ struct CLISDKAdapterTests {
         let untrusted = workspace.appendingPathComponent("claude")
         try fm.copyItem(at: cli, to: untrusted)
         #expect(!login.installed(untrusted.path))
-        #expect(login.activeNVM(on: workspace.path + ":" + bin.path) == cli.path)
         let escaped = home.appendingPathComponent(".local/bin/claude")
         try fm.createDirectory(at: escaped.deletingLastPathComponent(), withIntermediateDirectories: true)
         try fm.createSymbolicLink(at: escaped, withDestinationURL: untrusted)
@@ -440,7 +418,6 @@ struct CLISDKAdapterTests {
         #expect(entries.last?.event.pairedNode == true)
         #expect(entries.first?.event.reason == .authentication)
         #expect(entries.last?.event.reason == .login_fallback)
-        #expect(entries.last?.event.customConfig == false)
         let logs = String(describing: try db.recentLogs())
         #expect(!logs.contains("synthetic") && !logs.contains(home.path))
     }

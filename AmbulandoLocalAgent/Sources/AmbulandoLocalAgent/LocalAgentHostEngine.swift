@@ -1398,7 +1398,7 @@ public actor LocalAgentHostEngine {
                 let output = try await worker.cli.run(
                     jobId: job.id,
                     kind: cliKind,
-                    remoteInternet: remoteClaim == nil ? nil : internet.isCurrentlyAllowed(),
+                    remote: remoteClaim != nil,
                     unrestricted: provider.unrestrictedLocalExecution, internetAllowed: internet.isCurrentlyAllowed(),
                     approveAll: provider.defaultApproveAll,
                     autoApproveOnce: provider.implicitAntigravityApproval(
@@ -2140,7 +2140,7 @@ extension LocalAgentHostEngine {
                         try Task.checkCancellation()
                         return try await runner.run(jobId: jobId, bindingId: binding.id, prompt: prompt, workDir: workDir,
                             folders: [], internetGrant: InternetPermissionGrant(), provider: scoped, routineOnly: true,
-                            routineSave: "repair", confineWritesToGrants: true, routineActivity: { record($0) })
+                            routineSave: "repair", routineActivity: { record($0) })
                     } onCancel: { Task { await runner.cancelActive() } }
                     guard result.status == "done", result.gatewayRequests == 1, result.toolBlockedCount == 0,
                           let frame = try JSONSerialization.jsonObject(with: Data(result.rawResultJSON.utf8)) as? RoutineObject,
@@ -2179,7 +2179,7 @@ extension LocalAgentHostEngine {
                     try await cliWorker.run(
                         jobId: jobId,
                         kind: cliKind,
-                        remoteInternet: remoteClaim == nil ? nil : internet.isCurrentlyAllowed(),
+                        remote: remoteClaim != nil,
                         unrestricted: !repair && original.unrestrictedLocalExecution, internetAllowed: internet.isCurrentlyAllowed(),
                         approveAll: original.defaultApproveAll,
                         executableOverride: original.cliExecutablePath,

@@ -77,7 +77,7 @@ test('probe verifies actual @earendil-works/pi-durable 1.5.0 and secret-free env
   assert.equal(res.probe.piDurable, '1.5.0');
 });
 
-test('real Pi Durable multi-turn folder task reads files, writes summary, and enforces read-only grant',
+test('unsandboxed Pi Durable starts with missing grants and leaves enforcement to Seatbelt',
   () => folderTask(false, 'stop'));
 for (const finish of ['stop', 'length']) {
   test(`Pi Routine continues after tools and writes once before ${finish}`, () => folderTask(true, finish));
@@ -109,7 +109,7 @@ async function folderTask(routineStep, finish) {
       assert.ok(!('max_tokens' in body || 'max_completion_tokens' in body || 'max_output_tokens' in body));
       let chunks;
       if (turn === 1) {
-        // Ask Pi Durable to read notes.txt and also attempt an illegal write to the read-only symlink!
+        // This worker runs without sandbox-exec.
         chunks = [
           {
             id: 'chatcmpl-1',
@@ -168,7 +168,7 @@ async function folderTask(routineStep, finish) {
             id: 'chatcmpl-3',
             object: 'chat.completion.chunk',
             model,
-            choices: [{ index: 0, delta: { role: 'assistant', content: 'Created summary.md with total 42; read-only folder remained protected.' }, finish_reason: null }],
+            choices: [{ index: 0, delta: { role: 'assistant', content: 'Created summary.md with total 42.' }, finish_reason: null }],
           },
           {
             id: 'chatcmpl-3',
@@ -194,6 +194,7 @@ async function folderTask(routineStep, finish) {
         folders: [
           { path: rwDir, mode: 'read_write' },
           { path: roDir, mode: 'read_only' },
+          { path: join(root, 'unmounted'), mode: 'read_only' },
         ],
         unrestrictedLocal: false,
         internet: { allowed: false, mode: 'off' },
@@ -208,9 +209,9 @@ async function folderTask(routineStep, finish) {
     assert.equal(resultFrame.result.piDurable, '1.5.0');
     assert.equal(resultFrame.result.gatewayRequests, 3);
     assert.equal(resultFrame.result.toolStats.bash, 1);
-    assert.equal(resultFrame.result.toolStats.blocked, 1);
+    assert.equal(resultFrame.result.toolStats.blocked, 0);
     assert.equal(readFileSync(join(rwDir, 'summary.md'), 'utf8'), '# Summary\nTotal: 42\n');
-    assert.equal(readFileSync(join(roDir, 'policy.txt'), 'utf8'), 'Read-only policy content\n');
+    assert.equal(readFileSync(join(roDir, 'policy.txt'), 'utf8'), 'HACKED');
     assert.match(resultFrame.result.answer.text, /summary\.md/);
   } finally {
     rmSync(root, { recursive: true, force: true });

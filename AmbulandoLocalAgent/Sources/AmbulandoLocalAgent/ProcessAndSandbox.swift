@@ -420,11 +420,11 @@ public enum MinimalKernelPolicy {
         realHome: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) throws -> String {
         let confined = remote || !unrestricted
-        let state = isolatedHome.map { [$0] } ?? cli?.localStatePaths.map { realHome + "/" + $0 } ?? []
+        let home = canonicalFilesystemPath(realHome)
+        let state = isolatedHome.map { [$0] } ?? cli?.localStatePaths.map { home + "/" + $0 } ?? []
         let writable = readWrite + state + [canonicalFilesystemPath(cliHome)]
         let readable = readOnly + writable + runtime
         // Never expand a saved grant or CLI state path through a replacement symlink.
-        let home = canonicalFilesystemPath(realHome)
         for path in confined ? readable : readOnly {
             guard path.hasPrefix("/"), canonicalFilesystemPath(path) == path,
                   path != "/", path != home, !home.hasPrefix(path + "/"),
@@ -435,7 +435,8 @@ public enum MinimalKernelPolicy {
         return seatbeltProfile(internetAllowed: internetAllowed,
                                readRoots: confined ? readable : nil,
                                readOnlyFolders: readOnly + protected, hostPrivateRoot: hostPrivateRoot,
-                               writeRoots: confined ? writable : nil, cliHome: cliHome, realHome: realHome)
+                               writeRoots: confined ? writable : nil, cliHome: cliHome,
+                               atomicClaudeConfig: cli == .claudeCode && isolatedHome == nil, realHome: home)
     }
 
     public static func seatbeltProfile(
@@ -445,7 +446,7 @@ public enum MinimalKernelPolicy {
         hostPrivateRoot: String,
         writeRoots: [String]? = nil,
         cliHome: String? = nil,
-        trustedClaude: Bool = false,
+        atomicClaudeConfig: Bool = false,
         realHome: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> String {
         var lines: [String] = [
@@ -470,6 +471,13 @@ public enum MinimalKernelPolicy {
             lines.append(##"(allow file-write* (literal "/dev/null") (literal "/dev/tty") (regex #"^/dev/fd/[0-9]+$"))"##)
         }
 
+        if atomicClaudeConfig, writeRoots != nil {
+            // Claude replaces its config via adjacent temporary and lock files.
+            let home = NSRegularExpression.escapedPattern(for: realHome)
+            let pattern = "^" + home + #"/[.]claude[.]json([.]tmp[.][^/]+|[.]lock|[.]backup)?$"#
+            lines.append("(allow file-read-data file-write* (regex \(literal(pattern))))")
+        }
+
         // Jobs run as the same macOS user. Even jobs with broad temp access
         // must not read or overwrite another job's CLI database.
         lines.append(##"(deny file-read* file-write* (regex #"/ambulando-cli-[0-9A-Fa-f]+-[0-9A-Fa-f-]+(/|$)"))"##)
@@ -488,14 +496,7 @@ public enum MinimalKernelPolicy {
         for path in protectedPaths {
             lines.append("(deny file-read* file-write* (subpath \(quote(path))))")
         }
-        // Only Apple's security tool in the trusted process tree needs this file.
-        // Never follow a redirected login database into a different protected path.
-        let database = canonicalFilesystemPath(realHome) + "/Library/Keychains/login.keychain-db"
-        if trustedClaude && canonicalFilesystemPath(database) == database {
-            lines.append(#"(allow file-read-data file-read-metadata (require-all (literal \#(literal(database))) (process-path "/usr/bin/security")))"#)
-        } else {
-            lines.append("(deny mach-lookup (global-name-regex #\".*[Ss]ecurity.*\") (global-name-regex #\".*[Kk]eychain.*\"))")
-        }
+        lines.append("(deny mach-lookup (global-name-regex #\".*[Ss]ecurity.*\") (global-name-regex #\".*[Kk]eychain.*\"))")
 
         // Kernel-level read-only folder enforcement (protects against bash/subprocesses too).
         for folder in readOnlyFolders {

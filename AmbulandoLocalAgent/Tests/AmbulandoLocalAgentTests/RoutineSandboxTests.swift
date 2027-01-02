@@ -212,7 +212,7 @@ final class RoutineSandboxTests: XCTestCase {
         XCTAssertTrue(toolResults.contains("synthetic-ro-42"), "granted read-only file must be readable")
         XCTAssertFalse(toolResults.contains("synthetic-outside-canary"), "read tool must not reach ungranted folders")
         XCTAssertTrue(toolResults.contains("operation not permitted") || toolResults.contains("EPERM"))
-        XCTAssertTrue(toolResults.contains("read-only folder grant"))
+        XCTAssertTrue(toolResults.range(of: #"(?i)(EPERM|operation not permitted)[^\n]*tool-pwned[.]txt"#, options: .regularExpression) != nil)
         XCTAssertFalse(toolResults.contains("synthetic-private-canary"))
         XCTAssertEqual(try String(contentsOf: ws.readWrite.appendingPathComponent("summary.md"), encoding: .utf8), "Total 42\n")
         XCTAssertFalse(FileManager.default.fileExists(atPath: ws.readOnly.appendingPathComponent("tool-pwned.txt").path))

@@ -72,19 +72,31 @@ public actor CLISDKAdapter {
 
     // An npm launcher needs its own package metadata and bundled binary.
     // Never grant its bin directory, an entire Node installation or unrelated packages.
-    static func runtimePaths(kind: BYOCLIKind, executable: String) -> [String] {
+    static func runtimePaths(kind: BYOCLIKind, executable: String, home: String) -> [String] {
         let target = canonicalFilesystemPath(executable)
-        let entry: String
+        guard target.hasPrefix(canonicalFilesystemPath(home) + "/"),
+              let segment = target.range(of: "/node_modules/", options: .backwards) else { return [target] }
+        let name: String
+        let platform: String
         switch kind {
-        case .codex: entry = "/node_modules/@openai/codex/bin/codex.js"
-        case .claudeCode: entry = "/node_modules/@anthropic-ai/claude-code/cli.js"
-        case .openCode: entry = "/node_modules/opencode-ai/bin/opencode"
+        case .codex: (name, platform) = ("@openai/codex", "codex")
+        case .claudeCode: (name, platform) = ("@anthropic-ai/claude-code", "claude-code")
+        case .openCode: (name, platform) = ("opencode-ai", "opencode")
         case .antigravity: return [target]
         }
-        guard target.hasSuffix(entry) else { return [target] }
-        let parent = URL(fileURLWithPath: target).deletingLastPathComponent()
-        let package = kind == .claudeCode ? parent : parent.deletingLastPathComponent()
-        return [package.path]
+        let package = String(target[..<segment.upperBound]) + name
+        guard target.hasPrefix(package + "/") else { return [target] }
+        let parent = URL(fileURLWithPath: package).deletingLastPathComponent().path
+        var paths = [package]
+        for arch in ["arm64", "x64"] {
+            let sibling = parent + "/" + platform + "-darwin-" + arch
+            var directory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: sibling, isDirectory: &directory),
+               directory.boolValue, canonicalFilesystemPath(sibling) == sibling {
+                paths.append(sibling)
+            }
+        }
+        return paths
     }
 
     // Only allow fixed categories into durable replies. Errors may contain tokens or private paths.
@@ -142,7 +154,7 @@ public actor CLISDKAdapter {
     public func run(
         jobId: String,
         kind: BYOCLIKind,
-        remoteInternet: Bool? = nil,
+        remote: Bool = false,
         unrestricted: Bool = false,
         internetAllowed: Bool = true,
         approveAll: Bool = false,
@@ -224,9 +236,8 @@ public actor CLISDKAdapter {
             }
         }
 
-        let privateInput = remoteInternet != nil
         var arguments = args
-        if privateInput {
+        if remote {
             guard kind == .codex || kind == .claudeCode, arguments.suffix(2) == ["--", prompt] else {
                 throw LocalAgentError.message("This CLI does not support private input.")
             }
@@ -260,14 +271,14 @@ public actor CLISDKAdapter {
         // Avoid running shell startup files or inheriting custom config paths.
         let target = kind == .claudeCode ? login?.trustedTarget(executable) : nil
         env["TMPDIR"] = cliHome.path
-        var runtime = Self.runtimePaths(kind: kind, executable: target ?? executable)
+        var runtime = Self.runtimePaths(kind: kind, executable: target ?? executable, home: home)
         let pairedNode = !bin.contains(":") && FileManager.default.isExecutableFile(atPath: bin + "/node")
         if pairedNode {
             runtime.append(canonicalFilesystemPath(bin + "/node"))
         }
         var profile = try MinimalKernelPolicy.runnerProfile(
-            internetAllowed: remoteInternet ?? internetAllowed, unrestricted: unrestricted,
-            remote: privateInput, readOnly: readOnlyFolders, readWrite: readWriteFolders,
+            internetAllowed: internetAllowed, unrestricted: unrestricted,
+            remote: remote, readOnly: readOnlyFolders, readWrite: readWriteFolders,
             runtime: runtime, cli: kind, isolatedHome: isolated?.path,
             protected: protected, hostPrivateRoot: hostPrivateRoot.path, cliHome: cliHome.path, realHome: home)
         if isolated != nil {
@@ -276,7 +287,7 @@ public actor CLISDKAdapter {
         if kind == .claudeCode {
             let source: RuntimeEvent.Reason = installedClaude ? .login_fallback : .limited_environment
             db.recordRuntime(.init(stage: .setup, reason: source, cli: kind,
-                                   pairedNode: pairedNode, customConfig: env["CLAUDE_CONFIG_DIR"] != nil))
+                                   pairedNode: pairedNode))
         }
         if pairedNode {
             env["PATH"] = bin + ":" + (env["PATH"] ?? "/usr/bin:/bin")
@@ -306,7 +317,7 @@ public actor CLISDKAdapter {
         if kind == .antigravity {
             acp = AntigravityTurn(process: proc, directory: canonicalFilesystemPath(workDir), prompt: prompt, approveAll: approveAll, autoApproveOnce: autoApproveOnce)
         } else {
-            if privateInput && !proc.send(prompt, bounded: true) {
+            if remote && !proc.send(prompt, bounded: true) {
                 proc.closeInput()
                 _ = await proc.terminate()
                 activeProcess = nil

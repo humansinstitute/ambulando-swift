@@ -16,16 +16,59 @@ final class FolderConfinementTests: XCTestCase {
         XCTAssertTrue(try decoder.decode(ProviderConfiguration.self, from: encoder.encode(config)).unrestrictedLocalExecution)
     }
 
-    func testLauncherRuntimePaths() {
-        let modules = "/Users/fixture/.nvm/versions/node/v22/lib/node_modules"
-        for (kind, name, entry) in [(BYOCLIKind.codex, "@openai/codex", "bin/codex.js"),
-                                    (.claudeCode, "@anthropic-ai/claude-code", "cli.js"),
-                                    (.openCode, "opencode-ai", "bin/opencode")] {
-            let package = modules + "/" + name
-            let launcher = package + "/" + entry
-            XCTAssertEqual(CLISDKAdapter.runtimePaths(kind: kind, executable: launcher), [package])
-            XCTAssertEqual(CLISDKAdapter.runtimePaths(kind: .antigravity, executable: launcher), [launcher])
+    func testLauncherRuntimePaths() throws {
+        let fm = FileManager.default
+        let home = canonicalFilesystemPath(fm.temporaryDirectory.path) + "/" + UUID().uuidString
+        defer { try? fm.removeItem(atPath: home) }
+        for base in ["/.nvm/versions/node/v22/lib", "/.bun/install/global"] {
+            let modules = home + base + "/node_modules/"
+            for (kind, name, binary) in [(BYOCLIKind.codex, "@openai/codex", "@openai/codex"),
+                                         (.claudeCode, "@anthropic-ai/claude-code", "@anthropic-ai/claude-code"),
+                                         (.openCode, "opencode-ai", "opencode")] {
+                let package = modules + name
+                let sibling = modules + binary + "-darwin-arm64"
+                try fm.createDirectory(atPath: sibling, withIntermediateDirectories: true)
+                for entry in ["/cli.js", "/bin/launcher.exe", "/bin/launcher"] {
+                    let paths = CLISDKAdapter.runtimePaths(kind: kind, executable: package + entry, home: home)
+                    XCTAssertEqual(paths, [package, sibling])
+                }
+            }
         }
+        let system = "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js"
+        XCTAssertEqual(CLISDKAdapter.runtimePaths(kind: .codex, executable: system, home: home),
+                       [canonicalFilesystemPath(system)])
+    }
+
+    func testClaudeAtomicConfigThroughHomeAlias() throws {
+        let fm = FileManager.default
+        let root = canonicalFilesystemPath(fm.temporaryDirectory.path) + "/" + UUID().uuidString
+        defer { try? fm.removeItem(atPath: root) }
+        let home = root + "/home.test+1"
+        try fm.createDirectory(atPath: home + "/.claude", withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: root + "/alias", withDestinationPath: home)
+        let profile = try MinimalKernelPolicy.runnerProfile(internetAllowed: false,
+            readOnly: [], readWrite: [], runtime: [], cli: .claudeCode,
+            hostPrivateRoot: root + "/vault", cliHome: root + "/scratch", realHome: root + "/alias")
+        XCTAssertTrue(profile.contains(home + "/.claude"))
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+        proc.arguments = ["-p", profile, "/bin/sh", "-ec", """
+            echo ok > .claude.json.tmp.123
+            mv .claude.json.tmp.123 .claude.json
+            cat .claude.json
+            for file in evil.txt .bashrc .claude.json.other; do
+                if echo bad > "$file"; then exit 1; fi
+            done
+            """]
+        proc.currentDirectoryURL = URL(fileURLWithPath: home)
+        proc.environment = ["LC_ALL": "C", "PATH": "/bin:/usr/bin"]
+        let output = Pipe()
+        proc.standardError = output
+        try proc.run()
+        proc.waitUntilExit()
+        let errors = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        XCTAssertEqual(proc.terminationStatus, 0, errors)
+        XCTAssertEqual(errors.components(separatedBy: "Operation not permitted").count, 4, errors)
     }
 
     func testRunnerProfiles() throws {
@@ -46,7 +89,8 @@ final class FolderConfinementTests: XCTestCase {
                 XCTAssertEqual(profile, MinimalKernelPolicy.seatbeltProfile(
                     internetAllowed: false, readRoots: confined ? ["/ro"] + writes + ["/runtime"] : nil,
                     readOnlyFolders: ["/ro"], hostPrivateRoot: "/vault",
-                    writeRoots: confined ? writes : nil, cliHome: "/scratch", realHome: home))
+                    writeRoots: confined ? writes : nil, cliHome: "/scratch",
+                    atomicClaudeConfig: cli == .claudeCode, realHome: home))
             }
         }
     }

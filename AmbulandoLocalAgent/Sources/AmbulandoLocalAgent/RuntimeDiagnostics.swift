@@ -30,7 +30,7 @@ struct RuntimeEvent: Codable, Sendable {
         case job, shell, setup, attestation, inference, response
     }
     enum Reason: String, Codable, Sendable {
-        case login_shell, login_fallback, limited_environment, node_runtime
+        case login_fallback, limited_environment, node_runtime
         case started, turn_summary, completed, failed, cancelled, timeout, worker_idle_timeout, permission, sandbox, unavailable
         case managed_attestation_failed, managed_transport_failed, managed_tinfoil_unconfigured
         case network, dns, tls, disconnected, signing, invalid_request, http, invalid_response
@@ -48,7 +48,6 @@ struct RuntimeEvent: Codable, Sendable {
     enum ClaudeFrame: String, Codable, Sendable { case assistant, error, result }
     var frame: ClaudeFrame? = nil
     var pairedNode: Bool? = nil
-    var customConfig: Bool? = nil
     var metrics: ManagedTurnMetrics? = nil
 
     var detail: String {
@@ -149,10 +148,9 @@ public struct RuntimeDiagnostics: Codable, Sendable {
             let event = row.event
             let runner = event.cli?.rawValue ?? event.provider?.rawValue ?? ""
             let exit = event.exit.map { " exit=\($0)" } ?? ""
-            let config = event.customConfig.map { " customConfig=\($0)" } ?? ""
             let frame = event.frame.map { " frame=\($0.rawValue)" } ?? ""
             let node = event.pairedNode.map { " pairedNode=\($0)" } ?? ""
-            lines.append("  \(row.time.ISO8601Format()) \(runner) \(event.detail)\(exit)\(config)\(node)\(frame)")
+            lines.append("  \(row.time.ISO8601Format()) \(runner) \(event.detail)\(exit)\(node)\(frame)")
         }
         return lines.joined(separator: "\n")
     }
