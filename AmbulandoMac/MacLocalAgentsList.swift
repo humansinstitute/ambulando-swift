@@ -36,7 +36,7 @@ enum MacAgentTab: String, CaseIterable {
 
 struct MacAgentSelection: Hashable {
     enum Source: Hashable {
-        case agent(String), local(String), account(String), workspace(String), activity
+        case encrypted(String), agent(String), local(String), account(String), workspace(String), activity
     }
     let account: String?
     let workspace: String
@@ -57,6 +57,7 @@ struct MacLocalAgentsSection: View {
     let selected: MacAgentSelection.Source?
     let select: (MacAgentSelection.Source) -> Void
     /// The unified roster renders rows itself; this section then shows only helper state.
+    var roster: AgentControlDecryptedSnapshot? = nil
     var showsRows = true
     @State private var hovered: String?
     private var agent: MacLocalAgentBridge { ui.localAgent }
@@ -67,7 +68,7 @@ struct MacLocalAgentsSection: View {
                 Text(agent.device.map { "On this Mac · \($0.name)" } ?? "On this Mac")
                     .font(.amb(.footnote).weight(.semibold)).foregroundStyle(Amb.mutedForeground)
             }
-            if let account = model.agentAccount { MacPairButton(account: account).id(account) }
+            if let account = model.agentAccount { MacPairButton(account: account, roster: roster).id(account) }
             MacAgentDefinitionApprovals()
             MacAgentDefinitionOffer()
             if agent.reachability != .connected { helperCard }
@@ -639,11 +640,28 @@ private struct MacPairButton: View {
     @Environment(AppModel.self) private var model
     @Environment(MacUI.self) private var ui
     let account: String
+    let roster: AgentControlDecryptedSnapshot?
     @State private var busy = false
     @State private var status = ""
 
     var body: some View {
-        Button(busy ? "Pairing…" : "Pair this Mac") {
+        let bridge = ui.localAgent
+        let saved = bridge.controlPlanePairing
+        let pairing = MacPairingStatusKind.resolve(
+            currentOrigin: model.connection?.origin, currentOwnerNpub: model.connection?.signerNpub,
+            localDeviceNpub: bridge.device?.deviceNpub,
+            helperConnected: bridge.rootClient != nil && (bridge.controlPlanePairingStatus != nil || saved != nil),
+            savedOrigin: saved?.origin, savedOwnerNpub: saved?.ownerNpub,
+            syncRunning: bridge.controlPlanePairingStatus?.running, snapshot: roster)
+        if let label = pairing.statusLabel { Text(label).font(.caption) }
+        if let title = pairing.actionTitle {
+            pairButton(title)
+        }
+        if !status.isEmpty { Text(status).font(.caption) }
+    }
+
+    private func pairButton(_ title: String) -> some View {
+        Button(busy ? "Pairing…" : title) {
             busy = true
             status = ""
             Task {
@@ -656,7 +674,6 @@ private struct MacPairButton: View {
             }
         }
         .disabled(busy || ui.localAgent.rootClient == nil)
-        if !status.isEmpty { Text(status).font(.caption) }
     }
 
     private func pair() async throws {
@@ -706,8 +723,7 @@ private struct MacPairButton: View {
               try await host.device().deviceNpub == key else { return }
         try check()
         await ui.localAgent.refresh()
-        status = result.running ? "Pairing saved. Sync loop started. Connection unverified."
-            : "Pairing saved. Sync isn’t running. Retry to start it."
+        status = ""
     }
 }
 

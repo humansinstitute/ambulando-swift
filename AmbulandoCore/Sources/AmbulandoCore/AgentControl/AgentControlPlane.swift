@@ -335,28 +335,32 @@ public actor AgentControlPlane {
                 var reportedPayload: AgentControlReportedPayload?
                 var reportedSigner: String?
                 if !agent.isReportedStale, let repEnc = agent.reportedEnc, let repSig = agent.reportedSig, agent.reportedRev > 0 {
-                    let verifiedDevice = try AgentControlCrypto.verifySlotProof(
-                        repSig,
-                        envelope: repEnc,
-                        ownerNpub: targetOwner,
-                        slot: .reported,
-                        subjectId: agent.agentId,
-                        epoch: repEnc.epoch,
-                        rev: agent.reportedRev,
-                        deviceNpub: agent.deviceNpub,
-                        expectedSignerNpub: agent.deviceNpub
-                    )
-                    if repEnc.epoch == snapshot.currentEpoch {
-                        let repAAD = try AgentControlAAD(
+                    do {
+                        let verifiedDevice = try AgentControlCrypto.verifySlotProof(
+                            repSig,
+                            envelope: repEnc,
                             ownerNpub: targetOwner,
-                            epoch: repEnc.epoch,
                             slot: .reported,
                             subjectId: agent.agentId,
-                            rev: agent.reportedRev
+                            epoch: repEnc.epoch,
+                            rev: agent.reportedRev,
+                            deviceNpub: agent.deviceNpub,
+                            expectedSignerNpub: agent.deviceNpub
                         )
-                        let repPlain = try AgentControlCrypto.open(repEnc, key: key, aad: repAAD)
-                        reportedPayload = try JSONDecoder().decode(AgentControlReportedPayload.self, from: repPlain)
-                        reportedSigner = verifiedDevice
+                        if repEnc.epoch == snapshot.currentEpoch {
+                            let repAAD = try AgentControlAAD(
+                                ownerNpub: targetOwner,
+                                epoch: repEnc.epoch,
+                                slot: .reported,
+                                subjectId: agent.agentId,
+                                rev: agent.reportedRev
+                            )
+                            let repPlain = try AgentControlCrypto.open(repEnc, key: key, aad: repAAD)
+                            reportedPayload = try JSONDecoder().decode(AgentControlReportedPayload.self, from: repPlain)
+                            reportedSigner = verifiedDevice
+                        }
+                    } catch {
+                        failures.append(.init(slot: .reported, subjectId: agent.agentId, reason: error.localizedDescription))
                     }
                 }
                 decryptedAgents.append(

@@ -25,6 +25,11 @@ struct AgentsView: View {
     @State private var tick = Date()
     @State private var tab = MacAgentTab.overview
     @State private var filter = AgentFilter.all
+    @State private var rosterAccount: String?
+    @State private var verifiedRoster: AgentControlDecryptedSnapshot?
+    @State private var rosterVerifiedAt: Date?
+    @State private var rosterFailed = false
+    @State private var refreshRequest = 0
     #endif
     @State private var reviewing = false
 
@@ -444,10 +449,103 @@ extension AgentsView {
         }
     }
 
+    private struct RosterRequest: Equatable {
+        let account: String?
+        let engine: ObjectIdentifier?
+        let refresh: Int
+    }
+
+    private var roster: AgentControlDecryptedSnapshot? {
+        guard let account = model.agentAccount, rosterAccount == account else { return nil }
+        return verifiedRoster
+    }
+
+    private func refreshRoster() async {
+        rosterVerifiedAt = nil
+        let account = model.agentAccount
+        if rosterAccount != account {
+            verifiedRoster = nil
+            rosterFailed = false
+            rosterAccount = account
+            if ui.agentSelection?.account != account { ui.agentSelection = nil }
+        }
+        guard !sample, let account, let connection = model.connection, let sync = model.sync,
+              let origin = try? TowerOrigin(connection.origin),
+              MacPairingStatusKind.canonicalHTTPSOrigin(connection.origin) != nil else { return }
+        let client = TowerClient(origin: origin, transport: sync.transport, signer: sync.identity)
+        let plane = AgentControlPlane(client: client, identity: sync.identity, signerNpub: connection.signerNpub)
+        func current() -> Bool {
+            !Task.isCancelled && model.agentAccount == account && model.sync?.engine === sync.engine
+        }
+        while current() {
+            do {
+                let next = try await plane.fetchSnapshot()
+                guard current() else { return }
+                verifiedRoster = next
+                rosterVerifiedAt = Date()
+                rosterFailed = false
+            } catch {
+                guard current() else { return }
+                rosterVerifiedAt = nil
+                rosterFailed = true
+            }
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+        }
+    }
+
+    @ViewBuilder private func deviceRows(_ rows: [UnifiedAgent]) -> some View {
+        if let roster {
+            let local = ui.localAgent.device?.deviceNpub
+            if !roster.verificationFailures.isEmpty {
+                Text("Some records couldn’t be verified. Only verified details are shown.").font(.caption)
+            }
+            ForEach(AgentControlViewRules.activeDevices(in: roster, localDeviceNpub: local), id: \.record.deviceNpub) { device in
+                let key = device.record.deviceNpub
+                let agents = AgentControlViewRules.visibleAgents(in: roster, deviceNpub: key,
+                    filter: filter, query: query, localDeviceNpub: local,
+                    currentWorkspaceId: workspace.id, memberKeys: snapshot.value.memberKeys)
+                if !agents.isEmpty || (filter == .all && query.isEmpty) {
+                    let name = device.metadata?.name ?? String(key.prefix(14))
+                    Text(key == local ? "This Mac · " + name : name).font(.headline)
+                    Text(AgentControlViewRules.deviceStatusLabel(device)).font(.caption).foregroundStyle(.secondary)
+                    ForEach(agents, id: \.record.agentId) { agent in
+                        Button {
+                            if key == local, let host = ui.localAgent.agents.first(where: { $0.controlPlaneAgentId == agent.record.agentId }),
+                               rows.contains(where: { $0.local?.id == host.id }) {
+                                select(.local(host.id))
+                            } else { select(.encrypted(agent.record.agentId)) }
+                        } label: {
+                            VStack(alignment: .leading) {
+                                Text(agent.desired.name).bold()
+                                Text(AgentControlViewRules.agentStatusLabel(agent)).font(.caption)
+                            }.frame(maxWidth: .infinity, alignment: .leading).padding(8).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
     var macPage: some View {
         let now = ServerClock.shared.now(origin: model.connection.flatMap { try? TowerOrigin($0.origin).description })
         let value = snapshot.value
+        // Keep cached rows visible, but expire pairing authority after two missed polls.
+        let currentRoster = rosterVerifiedAt.map { tick.timeIntervalSince($0) < 60 } == true ? roster : nil
         let rows = unifiedRows(value, now: tick)
+        let keys = roster.map(AgentControlViewRules.activeAgentKeys) ?? []
+        let localKey = ui.localAgent.device?.deviceNpub
+        let paired = roster?.devices.contains { $0.record.deviceNpub == localKey && !$0.record.isRevoked } == true
+        let localIDs = Set((roster?.agents ?? []).filter {
+            paired && $0.record.deviceNpub == localKey && $0.effectiveState != .removed
+        }.map { $0.record.agentId })
+        let grouped = Set(ui.localAgent.agents.compactMap { host -> String? in
+            guard let id = host.controlPlaneAgentId, localIDs.contains(id) else { return nil }
+            return host.id
+        })
+        let remaining = rows.filter { row in
+            if let id = row.local?.id { return !grouped.contains(id) }
+            return !keys.contains(row.id)
+        }
         let current = resolve(rows)
         return VStack(spacing: 0) {
             HStack(spacing: 12) {
@@ -471,16 +569,29 @@ extension AgentsView {
             MacAgentsColumns {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        if accountReady || sample {
-                            MacLocalAgentsSection(query: query, selected: selection, select: select, showsRows: false)
+                        if model.agentAccount != nil && !sample {
+                            HStack {
+                                Text("Paired devices").bold()
+                                Spacer()
+                                Button("Refresh") { refreshRequest += 1 }
+                            }
+                            if rosterAccount == model.agentAccount && rosterFailed {
+                                Text(roster == nil ? "Encrypted roster unavailable." : "Refresh failed. Showing the last verified roster.").font(.caption)
+                            }
+                            deviceRows(rows)
                         }
-                        if !sample { MacRemoteAgentsSection() }
-                        if ui.accountAgents.unavailable && accountReady {
+                        if accountReady || sample {
+                            MacLocalAgentsSection(query: query, selected: selection, select: select, roster: currentRoster, showsRows: false)
+                        }
+                        if !sample, let account = model.agentAccount { MacRemoteAgentsSection(adoptedKeys: keys).id(account) }
+                        if ui.accountAgents.unavailable && accountReady && remaining.contains(where: { $0.owned != nil }) {
                             Text("Sync unavailable. Saved changes stay on this Mac until reconnection.")
                                 .font(.amb(.caption)).foregroundStyle(.secondary)
                         }
-                        MacUnifiedAgentList(rows: rows, filter: filter, query: query,
-                                            now: tick, selected: current?.id) { select(.agent($0)) }
+                        if !remaining.isEmpty || roster == nil {
+                            MacUnifiedAgentList(rows: remaining, filter: filter, query: query,
+                                                now: tick, selected: current?.id) { select(.agent($0)) }
+                        }
                         Button("All activity") { select(.activity) }
                             .accessibilityIdentifier("agents.allActivity")
                     }.padding(12)
@@ -502,11 +613,24 @@ extension AgentsView {
         }
         .background(Amb.background)
         .navigationTitle("Agents")
+        .task(id: RosterRequest(account: model.agentAccount, engine: model.sync.map { ObjectIdentifier($0.engine) }, refresh: refreshRequest)) {
+            await refreshRoster()
+        }
         .task(id: model.context) { start(); model.openAgents(workspace, channelIds: channelIds) }
     }
 
     @ViewBuilder private func detail(_ row: UnifiedAgent?, _ value: AgentsSnapshot, now: Date) -> some View {
-        if let row {
+        if case .encrypted(let id) = selection, let roster,
+           let agent = roster.agents.first(where: { $0.record.agentId == id && $0.effectiveState != .removed }),
+           let device = roster.devices.first(where: { $0.record.deviceNpub == agent.record.deviceNpub && !$0.record.isRevoked }) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(agent.desired.name).font(.title2.bold())
+                Text(device.metadata?.name ?? device.record.deviceNpub)
+                Text(AgentControlViewRules.agentStatusLabel(agent))
+                if let about = agent.desired.about { Text(about) }
+                if let key = agent.reported?.agentNpub { Text(key).textSelection(.enabled) }
+            }.padding(20)
+        } else if let row {
             let tabs = row.owned != nil ? [MacAgentTab.overview, .access, .activity, .advanced] : row.sections.compactMap { MacAgentTab(rawValue: $0.rawValue) }
             let shown = tabs.contains(tab) ? tab : .overview
             panel(row, tabs: tabs, shown: shown, value: value, now: now)

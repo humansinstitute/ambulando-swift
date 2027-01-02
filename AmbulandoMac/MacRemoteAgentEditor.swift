@@ -128,9 +128,17 @@ struct MacRemoteAgentsSection: View {
         }
     }
 
+    var adoptedKeys: Set<String> = []
+
+    private var legacyAgents: [RemoteAgentView] {
+        (editor.snapshot?.agents ?? []).filter { agent in
+            guard let npub = agent.status?.agentNpub, let key = NostrKeys.publicKeyHex(npub: npub) else { return true }
+            return !adoptedKeys.contains(key.lowercased())
+        }
+    }
+
     private var visible: Bool {
-        guard let snapshot = editor.snapshot else { return editor.note != nil }
-        return snapshot.canEdit
+        editor.snapshot?.canEdit == true && !legacyAgents.isEmpty
     }
 
     var body: some View {
@@ -152,7 +160,7 @@ struct MacRemoteAgentsSection: View {
     private var content: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Set up on enrolled machines").font(.amb(.footnote).weight(.semibold)).foregroundStyle(Amb.mutedForeground)
+                Text("Legacy agents").font(.amb(.footnote).weight(.semibold)).foregroundStyle(Amb.mutedForeground)
                 Spacer()
                 Button { Task { await editor.refresh(model, reads: ui?.agentDefinitions.reads, force: true) } } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.borderless).help("Refresh agent settings").accessibilityIdentifier("agents.remote.refresh")
@@ -162,7 +170,7 @@ struct MacRemoteAgentsSection: View {
                     .accessibilityIdentifier("agents.remote.note")
             }
             if let snapshot = editor.snapshot {
-                ForEach(snapshot.agents) { agent in row(agent, snapshot) }
+                ForEach(legacyAgents) { agent in row(agent, snapshot) }
                 HStack {
                     Button("Create agent on a machine…") { sheet = .create(RemoteAgentDraft()) }
                         .disabled(!snapshot.canEdit).accessibilityIdentifier("agents.remote.create")

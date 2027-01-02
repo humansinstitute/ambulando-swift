@@ -57,6 +57,7 @@ final class MacLocalAgentBridge {
     private(set) var agents: [LocalAgentSummary] = []
     private(set) var device: LocalDeviceIdentity?
     private(set) var controlPlanePairing: AgentControlPairing?
+    private(set) var controlPlanePairingStatus: HostPairingStatus?
     private var client: LocalAgentHostClient? { rootClient?.scoped(to: selectedAgentId) }
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var refreshGeneration = 0
@@ -246,7 +247,7 @@ final class MacLocalAgentBridge {
         pollTask?.cancel(); pollTask = nil
         refreshGeneration += 1
         refreshTask?.cancel(); refreshTask = nil
-        rootClient = nil; state = nil; agents = []; controlPlanePairing = nil; reachability = .notStarted; loginItem = nil
+        rootClient = nil; state = nil; agents = []; controlPlanePairing = nil; controlPlanePairingStatus = nil; reachability = .notStarted; loginItem = nil
         refreshRegistrationStatus()
     }
 
@@ -446,7 +447,7 @@ final class MacLocalAgentBridge {
         refreshRegistrationStatus()
         guard let descriptor = Self.loadDescriptor() else {
             rootClient = nil; clientPort = 0; connectedHelperBundlePath = nil
-            loginItem = nil; controlPlanePairing = nil
+            loginItem = nil; controlPlanePairing = nil; controlPlanePairingStatus = nil
             reachability = optedIn ? .unreachable("The agent helper is not running.") : .notStarted
             return
         }
@@ -461,7 +462,13 @@ final class MacLocalAgentBridge {
             let rows = try await helper.agents()
             let machine = try await helper.device()
             let registration = try? await helper.loginItemStatus()
-            let pairing: AgentControlPairing? = (try? await helper.controlPlanePairing()) ?? nil
+            let pairingStatus = try? await helper.pairingStatus()
+            let pairing: AgentControlPairing?
+            if let pairingStatus {
+                pairing = pairingStatus.saved
+            } else {
+                pairing = (try? await helper.controlPlanePairing()) ?? nil
+            }
             let requested = selected.flatMap { id in rows.contains { $0.id == id } ? id : nil }
             let snapshot = try await helper.scoped(to: requested).state()
             guard !Task.isCancelled, generation == refreshGeneration, selected == selectedAgentId else { return }
@@ -470,6 +477,7 @@ final class MacLocalAgentBridge {
             if agents != rows { agents = rows }
             if device != machine { device = machine }
             if loginItem != registration { loginItem = registration }
+            if controlPlanePairingStatus != pairingStatus { controlPlanePairingStatus = pairingStatus }
             if controlPlanePairing != pairing { controlPlanePairing = pairing }
             if selected != requested { selectedAgentId = requested }
             // The helper timestamps every health read, including idle polls.
@@ -480,7 +488,7 @@ final class MacLocalAgentBridge {
             if reachability != .connected { reachability = .connected }
         } catch {
             guard !Task.isCancelled, generation == refreshGeneration, selected == selectedAgentId else { return }
-            rootClient = nil; clientPort = 0; connectedHelperBundlePath = nil; controlPlanePairing = nil
+            rootClient = nil; clientPort = 0; connectedHelperBundlePath = nil; controlPlanePairing = nil; controlPlanePairingStatus = nil
             reachability = .unreachable("The agent helper is not answering (\(Self.describe(error))).")
         }
     }

@@ -1,7 +1,7 @@
 import Foundation
 import Network
 
-public struct HostPairingStatus: Codable, Sendable {
+public struct HostPairingStatus: Codable, Sendable, Equatable {
     public let hostVersion: String
     public let supportsBoundPairing: Bool
     public let saved: AgentControlPairing?

@@ -105,6 +105,7 @@ import Testing
         var agents: [String: AgentControlAgentRecord] = [:]
         var cursor: Int64 = 0
         var recordedRequests: [(method: String, path: String, body: Data?)] = []
+        var invalidReportFor: String?
         var forceTamperStateOnGet: [String: AgentControlAgentState] = [:]
 
         func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -152,14 +153,15 @@ import Testing
 
                 if method == "GET", path == "/api/v5/agent-control" {
                     let exposedAgents = agents.values.map { row -> AgentControlAgentRecord in
-                        if let tampered = forceTamperStateOnGet[row.agentId] {
+                        let corrupt = row.agentId == invalidReportFor
+                        if let tampered = forceTamperStateOnGet[row.agentId] ?? (corrupt ? row.state : nil) {
                             return AgentControlAgentRecord(
-                                agentId: row.agentId, deviceNpub: row.deviceNpub, agentNpub: row.agentNpub,
+                                agentId: row.agentId, deviceNpub: row.deviceNpub, agentNpub: corrupt ? owner : row.agentNpub,
                                 state: tampered, desiredEnc: row.desiredEnc, desiredSig: row.desiredSig,
                                 desiredSignerNpub: row.desiredSignerNpub, desiredResealedByNpub: row.desiredResealedByNpub,
                                 desiredOriginSig: row.desiredOriginSig, desiredRev: row.desiredRev,
-                                reportedEnc: row.reportedEnc, reportedSig: row.reportedSig,
-                                reportedRev: row.reportedRev, reportedStale: row.reportedStale
+                                reportedEnc: corrupt ? row.desiredEnc : row.reportedEnc, reportedSig: corrupt ? row.desiredSig : row.reportedSig,
+                                reportedRev: corrupt ? 1 : row.reportedRev, reportedStale: corrupt ? false : row.reportedStale
                             )
                         }
                         return row
@@ -394,6 +396,53 @@ import Testing
         )
         let beforeRot = try await ownerCP.fetchSnapshot()
         let pendingBefore = try #require(beforeRot.agents.first { $0.record.agentId == pendingId })
+        let matches = AgentControlViewRules.visibleAgents(in: beforeRot, deviceNpub: deviceA.npub,
+            filter: .all, query: "scout", localDeviceNpub: deviceB.npub, currentWorkspaceId: nil, memberKeys: [])
+        #expect(matches.map { $0.record.agentId } == [pendingId])
+        #expect(AgentControlViewRules.visibleAgents(in: beforeRot, deviceNpub: deviceA.npub,
+            filter: .thisDevice, query: "", localDeviceNpub: deviceB.npub, currentWorkspaceId: nil, memberKeys: []).isEmpty)
+        func pairing(_ snapshot: AgentControlDecryptedSnapshot?, _ running: Bool?, _ account: String, key: String? = deviceB.npub) -> MacPairingStatusKind {
+            .resolve(currentOrigin: "https://example.org", currentOwnerNpub: owner.npub, localDeviceNpub: key,
+                     helperConnected: true, savedOrigin: "https://example.org", savedOwnerNpub: account,
+                     syncRunning: running, snapshot: snapshot)
+        }
+        #expect(pairing(beforeRot, true, owner.npub) == .pairedAndSyncing)
+        #expect(pairing(beforeRot, false, owner.npub) == .pairedSyncStopped)
+        #expect(pairing(beforeRot, nil, owner.npub) == .verifiedSyncUnknown)
+        #expect(pairing(beforeRot, true, reader.npub) == .pairedDifferentAccount(origin: "https://example.org"))
+        let failed = AgentControlDecryptedSnapshot(ownerNpub: owner.npub, currentEpoch: beforeRot.currentEpoch,
+            policyRev: beforeRot.policyRev, delegationPolicy: beforeRot.delegationPolicy, devices: [],
+            agents: [], cursor: beforeRot.cursor, verificationFailures: [.init(slot: .device, subjectId: deviceB.npub, reason: "invalid")])
+        let host = try #require(beforeRot.devices.first { $0.record.deviceNpub == deviceB.npub })
+        func snapshotWith(_ devices: [AgentControlDecryptedDevice]) -> AgentControlDecryptedSnapshot {
+            .init(ownerNpub: owner.npub, currentEpoch: beforeRot.currentEpoch, policyRev: beforeRot.policyRev,
+                  delegationPolicy: beforeRot.delegationPolicy, devices: devices, agents: [], cursor: beforeRot.cursor)
+        }
+        let noMetadata = snapshotWith([.init(record: host.record, metadata: nil, metadataPlaintext: nil, verifiedSignerNpub: nil)])
+        for running in [true, false] {
+            for state in [pairing(nil, running, owner.npub), pairing(failed, running, owner.npub),
+                          pairing(noMetadata, running, owner.npub), pairing(beforeRot, running, owner.npub, key: nil)] {
+                #expect(state == .savedUnknown(running: running))
+                #expect(state.actionTitle == nil)
+                #expect(state.statusLabel?.contains("Server status unavailable") == true)
+            }
+        }
+        let missing = pairing(snapshotWith([]), false, owner.npub)
+        #expect(missing == .pairedNotFoundOnServer)
+        #expect(missing.actionTitle == "Re-pair this Mac")
+        #expect(pairing(failed, true, owner.npub).actionTitle == nil)
+        #expect(AgentControlViewRules.visibleAgents(in: beforeRot, deviceNpub: deviceB.npub,
+            filter: .all, query: "scout", localDeviceNpub: deviceB.npub, currentWorkspaceId: nil, memberKeys: []).isEmpty)
+        server.invalidReportFor = pendingId
+        let partial = try await ownerCP.fetchSnapshot()
+        server.invalidReportFor = nil
+        let retained = try #require(partial.agents.first { $0.record.agentId == pendingId })
+        #expect(retained.desired == pendingBefore.desired)
+        #expect(retained.reported == nil)
+        #expect(partial.verificationFailures.contains { $0.slot == .reported && $0.subjectId == pendingId })
+        #expect(AgentControlViewRules.activeAgentKeys(in: partial).isEmpty)
+        #expect(AgentControlViewRules.visibleAgents(in: partial, deviceNpub: deviceA.npub,
+            filter: .all, query: owner.npub, localDeviceNpub: nil, currentWorkspaceId: nil, memberKeys: []).isEmpty)
         let originalEventId = pendingBefore.record.desiredSig.id
         #expect(pendingBefore.originSignerNpub == cos.npub)
         #expect(pendingBefore.originEventId == originalEventId)
@@ -401,6 +450,16 @@ import Testing
 
         // 4. Rotate epoch 1 -> 2 (revoke reader & deviceB, omit devices array so surviving deviceA goes stale).
         let snapEpoch2 = try await ownerCP.rotate(revokeDevices: [deviceB.npub], nextDelegates: [cosRule], resealDevices: false)
+        let stale = pairing(snapEpoch2, false, owner.npub, key: deviceA.npub)
+        #expect(stale == .savedUnknown(running: false))
+        #expect(stale.actionTitle == nil)
+        let revoked = pairing(snapEpoch2, true, owner.npub)
+        #expect(revoked == .pairedRevokedOnServer)
+        #expect(revoked.actionTitle == nil)
+        let activeDevices = Set(AgentControlViewRules.activeDevices(in: snapEpoch2).map { $0.record.deviceNpub })
+        #expect(AgentControlViewRules.replacesLegacy(state: .active, device: deviceA.npub, activeDevices: activeDevices))
+        #expect(!AgentControlViewRules.replacesLegacy(state: .removed, device: deviceA.npub, activeDevices: activeDevices))
+        #expect(!AgentControlViewRules.replacesLegacy(state: .active, device: deviceB.npub, activeDevices: activeDevices))
         for key in [deviceA.npub, deviceB.npub] {
             await #expect(throws: AgentControlClientError.accessRevoked) {
                 _ = try await ownerCP.pairDevice(deviceNpub: key, metadata: .init(name: "Retry", hostVersion: "2"))
